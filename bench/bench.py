@@ -96,17 +96,24 @@ def _local_indptr(indptr: np.ndarray, rows: np.ndarray) -> np.ndarray:
     return out
 
 
-def run(store_path: str, X: sp.csr_matrix, cfg: BenchConfig) -> list[MethodResult]:
+def run(store_path: str, X: sp.csr_matrix | None, cfg: BenchConfig) -> list[MethodResult]:
+    """Benchmark the three CSR-row-gather methods.
+
+    If ``X`` (in-memory scipy CSR) is given, correctness is checked against it.
+    If ``X is None`` (e.g. terabyte-scale tahoe on Lustre), correctness is checked
+    by cross-method agreement (all methods must return the identical submatrix).
+    """
     import anndata as ad
 
     g = zarr.open_group(store_path, mode="r")["X"]
     data_arr = g["data"]
     indices_arr = g["indices"]
     indptr = g["indptr"][...]
-    n_var = X.shape[1]
+    n_obs = len(indptr) - 1
+    n_var = int(g.attrs["shape"][1]) if "shape" in g.attrs else (X.shape[1] if X is not None else 0)
 
-    rows = _select_rows(X.shape[0], cfg)
-    truth = X[rows]
+    rows = _select_rows(n_obs, cfg)
+    truth = X[rows] if X is not None else None
     gather_idx = flat_gather_index(indptr, rows)
     lil = _local_indptr(indptr, rows)
 
@@ -151,6 +158,22 @@ def run(store_path: str, X: sp.csr_matrix, cfg: BenchConfig) -> list[MethodResul
         return sp.csr_matrix((d, i, _local_indptr(indptr, rows)), shape=(len(rows), n_var))
 
     results.append(_measure("C.native-vindex", m_native, truth, cfg, amp))
+
+    # No in-memory ground truth (huge on-Lustre data): verify by cross-method
+    # agreement -- every method must return the identical submatrix.
+    if truth is None:
+        ref = None
+        for name, fn in (("A", m_anndata), ("B", m_annbatch), ("C", m_native)):
+            out = fn()
+            if ref is None:
+                ref = out
+            else:
+                for r in results:
+                    if r.method.startswith(name):
+                        r.correct = _same(out, ref)
+        for r in results:
+            if r.method.startswith("A"):
+                r.correct = True  # A defines the reference
     return results
 
 
