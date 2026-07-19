@@ -121,6 +121,17 @@ def run(store_path: str, X: sp.csr_matrix | None, cfg: BenchConfig) -> list[Meth
     shard_len = int(data_arr.shards[0]) if data_arr.shards else None
     amp = amplification(gather_idx, int(data_arr.shape[0]), chunk_len, shard_len)
 
+    # COLD first-touch: the ONLY truly-cold read is the first access to this store on a fresh
+    # node (Lustre client cache cannot be dropped without root). Time the native gather here,
+    # before any method warms the data; everything after this is warm + same-rows for all methods.
+    with count_fallbacks() as _fb:
+        _t0 = time.perf_counter()
+        _ = data_arr.get_coordinate_selection(gather_idx)
+        _cold_ms = (time.perf_counter() - _t0) * 1e3
+    print(f"[cold] native first-touch gather (data array, fresh node): {_cold_ms:.1f} ms  "
+          f"fallbacks={_fb[0]}  chunks_touched={amp.chunks_touched} shards_touched={amp.shards_touched}")
+    print("[cold] (only this first read is truly cold; the warm table below is same-rows, all methods)\n")
+
     results: list[MethodResult] = []
     d_async = data_arr._async_array
     i_async = indices_arr._async_array
@@ -211,7 +222,8 @@ def _measure(name, fn, truth, cfg: BenchConfig, amp) -> MethodResult:
     try:
         with count_fallbacks() as fb:
             got = fn()
-        correct = _same(got, truth)
+        # truth is None for huge on-disk data -> correctness set later by cross-method agreement.
+        correct = _same(got, truth) if truth is not None else False
         med, mn, std = _timeit(fn, cfg.repeats)
         return MethodResult(
             method=name,

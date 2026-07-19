@@ -1,44 +1,87 @@
-"""Run the vindex benchmark on a freshly-written sharded CSR store."""
+"""Run the vindex benchmark.
+
+Two data sources:
+  --store PATH   : an existing anndata zarr (its X is CSR) -- e.g. a real tahoe plate on Lustre.
+                   Correctness is checked by cross-method agreement (no in-memory ground truth).
+  (default)      : generate a sharded CSR store with annbatch write_sharded defaults.
+
+Trustworthiness controls (per adversarial review):
+- records the zarrs-python git SHA + dirty state and the resolved thread budget, so a number is
+  never misattributed to an unknown build / thread count;
+- pins thread pools equally for all methods (set the *_NUM_THREADS env before launching python,
+  and zarr threading.max_workers here);
+- reports a single COLD first-touch read (first access on a fresh node) separately from the WARM
+  median -- honest framing on a shared Lustre node where caches cannot be dropped without root.
+"""
 
 from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 
-from _data import make_sparse_csr, write_sharded_csr
-from bench import BenchConfig, format_table, run
+import zarr
+
+
+def _git_sha() -> str:
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        sha = subprocess.check_output(["git", "-C", here, "rev-parse", "--short", "HEAD"], text=True).strip()
+        dirty = subprocess.check_output(["git", "-C", here, "status", "--porcelain"], text=True).strip()
+        return f"{sha}{'-dirty' if dirty else ''}"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def _thread_env() -> dict:
+    keys = ["RAYON_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMBA_NUM_THREADS", "MKL_NUM_THREADS"]
+    return {k: os.environ.get(k, "unset") for k in keys}
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
+    p.add_argument("--store", default=None, help="existing anndata zarr (X is CSR); e.g. a tahoe plate")
     p.add_argument("--n-obs", type=int, default=50_000)
     p.add_argument("--n-var", type=int, default=5_000)
     p.add_argument("--density", type=float, default=0.02)
-    p.add_argument("--n-rows", type=int, default=256)
-    p.add_argument("--pattern", default="random", choices=["random", "contiguous", "clustered"])
-    p.add_argument("--shard-size", default="4MB")
-    p.add_argument("--repeats", type=int, default=7)
+    p.add_argument("--n-rows", type=int, default=1024)
+    p.add_argument("--pattern", default="random", choices=["random", "contiguous", "clustered", "duplicate"])
+    p.add_argument("--shard-size", default="1GB")
+    p.add_argument("--repeats", type=int, default=25)
+    p.add_argument("--max-threads", type=int, default=None, help="zarr threading.max_workers (match SLURM -c)")
     p.add_argument("--tmp", default=os.environ.get("BENCH_TMP", "/tmp/vindex_bench"))
-    p.add_argument("--reuse", action="store_true", help="reuse existing store if present")
+    p.add_argument("--reuse", action="store_true")
     args = p.parse_args()
 
-    os.makedirs(args.tmp, exist_ok=True)
-    store = os.path.join(args.tmp, f"csr_{args.n_obs}x{args.n_var}_d{args.density}_s{args.shard_size}.zarr")
+    if args.max_threads:
+        zarr.config.set({"threading.max_workers": args.max_threads})
 
-    X = make_sparse_csr(args.n_obs, args.n_var, args.density, seed=1)
-    if args.reuse and os.path.exists(store):
-        print(f"[reuse] {store}")
+    from bench import BenchConfig, format_table, run
+
+    print(f"[env] zarrs_git={_git_sha()} threads={_thread_env()} "
+          f"zarr.max_workers={zarr.config.get('threading.max_workers', None)}")
+
+    if args.store:
+        store = args.store
+        X = None
+        print(f"[data] store={store} (cross-method correctness; no in-memory truth)")
     else:
-        info = write_sharded_csr(store, X, shard_size=args.shard_size)
-        print(
-            f"[data] {info.n_obs}x{info.n_var} nnz={info.nnz} avg_nnz/row={info.nnz/info.n_obs:.1f} "
-            f"chunks={info.data_chunks} shards={info.data_shards} idx_dtype={info.indices_dtype}"
-        )
+        from _data import make_sparse_csr, write_sharded_csr
+
+        os.makedirs(args.tmp, exist_ok=True)
+        store = os.path.join(args.tmp, f"csr_{args.n_obs}x{args.n_var}_d{args.density}_s{args.shard_size}.zarr")
+        X = make_sparse_csr(args.n_obs, args.n_var, args.density, seed=1)
+        if not (args.reuse and os.path.exists(store)):
+            info = write_sharded_csr(store, X, shard_size=args.shard_size)
+            print(f"[data] {info.n_obs}x{info.n_var} nnz={info.nnz} avg_nnz/row={info.nnz/info.n_obs:.1f} "
+                  f"chunks={info.data_chunks} shards={info.data_shards} idx_dtype={info.indices_dtype}")
 
     cfg = BenchConfig(n_rows=args.n_rows, repeats=args.repeats, pattern=args.pattern)
     print(f"[bench] pattern={cfg.pattern} n_rows={cfg.n_rows} repeats={cfg.repeats}\n")
     results = run(store, X, cfg)
     print(format_table(results))
+    print("\n[note] B.annbatch-multibasic reads data+indices concurrently (asyncio.gather); "
+          "A and C read sequentially -> B is flattered. Native (C) figures are a conservative bound.")
 
 
 if __name__ == "__main__":
