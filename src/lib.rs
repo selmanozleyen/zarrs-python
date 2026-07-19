@@ -120,7 +120,9 @@ impl CodecPipelineImpl {
         codec_options: &CodecOptions,
     ) -> PyResult<()> {
         let array_shape = &item.shape;
-        let chunk_subset = &item.chunk_subset;
+        // The write path does not support coordinate (vectorized) selections;
+        // the python wrapper only emits them for reads.
+        let chunk_subset = item.chunk_subset.as_subset()?;
         if !chunk_subset.inbounds_shape(bytemuck::must_cast_slice(array_shape)) {
             return Err(PyErr::new::<PyValueError, _>(format!(
                 "chunk subset ({chunk_subset}) is out of bounds for array shape ({array_shape:?})"
@@ -203,6 +205,79 @@ impl CodecPipelineImpl {
             std::slice::from_raw_parts_mut(array_data, array_len)
         };
         Ok(UnsafeCellSlice::new(output))
+    }
+
+    /// Native vectorized (coordinate) indexing for a single chunk item.
+    ///
+    /// Decodes the scattered elements requested by `item.chunk_subset` from the
+    /// chunk (in indexer order, natively via zarrs) and scatters them into the
+    /// flat `output` buffer at the positions given by `item.subset`. Supports
+    /// 1-D arrays (the CSR `data`/`indices` case); higher-dimensional
+    /// coordinate selections fall back on the python side.
+    fn coordinate_gather_into(
+        &self,
+        item: &ChunkItem,
+        output: UnsafeCellSlice<u8>,
+        partial_decoder_cache: &HashMap<StoreKey, Arc<dyn ArrayPartialDecoderTraits>>,
+        codec_options: &CodecOptions,
+    ) -> PyResult<()> {
+        use crate::chunk_item::Selection;
+
+        if item.array_shape.len() != 1 {
+            return Err(PyErr::new::<PyValueError, _>(
+                "native coordinate indexing is only supported for 1-D arrays".to_string(),
+            ));
+        }
+        let item_size = self
+            .data_type
+            .fixed_size()
+            .ok_or("variable length data type not supported")
+            .map_py_err::<PyTypeError>()?;
+
+        let partial_decoder = partial_decoder_cache.get(&item.key).ok_or_else(|| {
+            PyRuntimeError::new_err(format!("Partial decoder not found for key: {}", item.key))
+        })?;
+
+        // Decode the requested chunk elements in indexer order.
+        let decoded = match &item.chunk_subset {
+            Selection::Coords(coords) => {
+                let indexer: Vec<Vec<u64>> = coords.iter().map(|&i| vec![i]).collect();
+                partial_decoder.partial_decode(&indexer, codec_options)
+            }
+            Selection::Subset(subset) => partial_decoder.partial_decode(subset, codec_options),
+        }
+        .map_codec_err()?;
+        let bytes = decoded.into_fixed().map_py_err::<PyRuntimeError>()?;
+
+        // The flat output position for each decoded element.
+        let out_positions: Cow<[u64]> = match &item.subset {
+            Selection::Coords(coords) => Cow::Borrowed(coords.as_slice()),
+            Selection::Subset(subset) => {
+                let start = subset.start()[0];
+                Cow::Owned((start..start + subset.num_elements()).collect())
+            }
+        };
+
+        let n = out_positions.len();
+        if bytes.len() != n * item_size {
+            return Err(PyRuntimeError::new_err(format!(
+                "coordinate decode produced {} bytes, expected {}",
+                bytes.len(),
+                n * item_size
+            )));
+        }
+        for (k, &pos) in out_positions.iter().enumerate() {
+            let src = k * item_size;
+            let dst = (pos as usize) * item_size;
+            let out = unsafe {
+                // SAFETY: coordinate selections partition the output -- each output
+                // position is written by exactly one element of one chunk item, so
+                // the writes are disjoint across the concurrent iteration.
+                output.index_mut(dst..dst + item_size)
+            };
+            out.copy_from_slice(&bytes[src..src + item_size]);
+        }
+        Ok(())
     }
 }
 
@@ -331,6 +406,18 @@ impl CodecPipelineImpl {
             // For variable length data types, need a codepath with non `_into` methods.
             // Collect all the subsets and copy into value on the Python side?
             let update_chunk_subset = |item: ChunkItem| {
+                // Native vectorized/coordinate indexing: the selection into the
+                // chunk and/or the output is a scattered list of indices rather
+                // than a contiguous box. Gather natively instead of falling back.
+                if item.chunk_subset.is_coords() || item.subset.is_coords() {
+                    return self.coordinate_gather_into(
+                        &item,
+                        output,
+                        &partial_decoder_cache,
+                        &codec_options,
+                    );
+                }
+                let out_subset = item.subset.as_subset()?.clone();
                 let mut output_view = unsafe {
                     // TODO: Is the following correct?
                     //       can we guarantee that when this function is called from Python with arbitrary arguments?
@@ -343,7 +430,7 @@ impl CodecPipelineImpl {
                             .ok_or("variable length data type not supported")
                             .map_py_err::<PyTypeError>()?,
                         bytemuck::must_cast_slice(&item.array_shape),
-                        item.subset.clone(),
+                        out_subset,
                     )
                     .map_py_err::<PyRuntimeError>()?
                 };
@@ -373,7 +460,11 @@ impl CodecPipelineImpl {
                     let partial_decoder = partial_decoder_cache.get(key).ok_or_else(|| {
                         PyRuntimeError::new_err(format!("Partial decoder not found for key: {key}"))
                     })?;
-                    partial_decoder.partial_decode_into(&item.chunk_subset, target, &codec_options)
+                    partial_decoder.partial_decode_into(
+                        item.chunk_subset.as_subset()?,
+                        target,
+                        &codec_options,
+                    )
                 }
                 .map_codec_err()
             };
@@ -423,7 +514,7 @@ impl CodecPipelineImpl {
                 InputValue::Array(input) => {
                     let chunk_subset_bytes = input
                         .extract_array_subset(
-                            &item.subset,
+                            item.subset.as_subset()?,
                             bytemuck::must_cast_slice(&item.array_shape),
                             &self.data_type,
                         )

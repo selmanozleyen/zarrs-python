@@ -4,6 +4,7 @@ use pyo3::{PyErr, PyResult, PyTypeInfo};
 use zarrs::array::CodecError;
 
 use crate::ChunkItem;
+use crate::chunk_item::Selection;
 
 pub(crate) trait PyErrExt<T> {
     fn map_py_err<PE: PyTypeInfo>(self) -> PyResult<T>;
@@ -38,6 +39,12 @@ impl<T> PyCodecErrExt<T> for Result<T, CodecError> {
 }
 
 pub fn is_whole_chunk(item: &ChunkItem) -> bool {
-    item.chunk_subset.start().iter().all(|&o| o == 0)
-        && item.chunk_subset.shape() == bytemuck::must_cast_slice::<_, u64>(&item.shape)
+    match &item.chunk_subset {
+        Selection::Subset(chunk_subset) => {
+            chunk_subset.start().iter().all(|&o| o == 0)
+                && chunk_subset.shape() == bytemuck::must_cast_slice::<_, u64>(&item.shape)
+        }
+        // A coordinate (vectorized) selection is never a whole-chunk read.
+        Selection::Coords(_) => false,
+    }
 }

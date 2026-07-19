@@ -41,8 +41,8 @@ class FillValueNoneError(Exception):
 # This is a (mostly) copy of the function from zarr.core.indexing that fixes:
 #   DeprecationWarning: Conversion of an array with ndim > 0 to a scalar is deprecated
 # TODO: Upstream this fix
-def make_slice_selection(selection: tuple[np.ndarray | float]) -> list[slice]:
-    ls: list[slice] = []
+def make_slice_selection(selection: tuple[np.ndarray | float]) -> list[slice | np.ndarray]:
+    ls: list[slice | np.ndarray] = []
     for dim_selection in selection:
         if is_integer(dim_selection):
             ls.append(slice(int(dim_selection), int(dim_selection) + 1, 1))
@@ -52,11 +52,16 @@ def make_slice_selection(selection: tuple[np.ndarray | float]) -> list[slice]:
                 ls.append(
                     slice(int(dim_selection.item()), int(dim_selection.item()) + 1, 1)
                 )
+            elif (np.diff(dim_selection) == 1).all():
+                # A contiguous, unit-stride run collapses to a slice, keeping the
+                # fast contiguous-subset path in the Rust pipeline.
+                ls.append(slice(int(dim_selection[0]), int(dim_selection[-1]) + 1, 1))
             else:
-                diff = np.diff(dim_selection)
-                if (diff != 1).any() and (diff != 0).any():
-                    raise DiscontiguousArrayError(diff)
-                ls.append(slice(dim_selection[0], dim_selection[-1] + 1, 1))
+                # A non-contiguous integer selection (scattered / repeated /
+                # descending) is kept as coordinates for native vectorized
+                # indexing in the Rust pipeline (int64, C-contiguous for the
+                # numpy->Rust hand-off).
+                ls.append(np.ascontiguousarray(dim_selection, dtype=np.int64))
         else:
             ls.append(dim_selection)
     return ls
@@ -174,6 +179,35 @@ def make_chunk_info_for_rust_with_indices(
         # Convert the selector tuples to ones that only have slices i.e., `i: int` replaced by slice(i, i+1)
         out_selection_as_slices = selector_tuple_to_slice_selection(out_selection)
         chunk_selection_as_slices = selector_tuple_to_slice_selection(chunk_selection)
+
+        # Native vectorized (coordinate) indexing: a non-contiguous integer
+        # selection is kept as an int64 array by `make_slice_selection`. For 1-D
+        # arrays (the CSR `data`/`indices` gather) hand the coordinates straight
+        # to the Rust pipeline. Higher-dimensional coordinate selections are not
+        # supported natively and fall back to zarr-python.
+        chunk_has_coords = any(
+            isinstance(s, np.ndarray) for s in chunk_selection_as_slices
+        )
+        out_has_coords = any(isinstance(s, np.ndarray) for s in out_selection_as_slices)
+        if chunk_has_coords or out_has_coords:
+            if (
+                len(chunk_selection_as_slices) == 1
+                and len(out_selection_as_slices) == 1
+                and len(shape) == 1
+            ):
+                chunk_info_with_indices.append(
+                    ChunkItem(
+                        key=byte_getter.path,
+                        chunk_subset=chunk_selection_as_slices,
+                        chunk_shape=chunk_spec.shape,
+                        subset=out_selection_as_slices,
+                        shape=list(shape),
+                    )
+                )
+                continue
+            raise UnsupportedVIndexingError(
+                "multi-dimensional coordinate indexing is not supported natively"
+            )
         # Because `chunk_selection_as_slices` contains only slices, certain types of vindex-ing are not going to be able to be processed by the zarrs pipeline.
         # Thus we get the shapes of the input selector and the the converted-to-slices selector to check if they differ.
         # If they differ, then the indexing operation is not supported because it is not describe-able as slices.
