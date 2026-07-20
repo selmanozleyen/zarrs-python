@@ -170,11 +170,25 @@ def run(store_path: str, X: sp.csr_matrix | None, cfg: BenchConfig) -> list[Meth
 
     results.append(_measure("C.native-vindex", m_native, truth, cfg, amp))
 
+    # C2. native coordinate gather but reading data+indices CONCURRENTLY
+    #     (asyncio.gather, like annbatch) instead of sequentially. Isolates the
+    #     concurrency lever: C2 vs B compares the vindex primitive vs annbatch's
+    #     slice-coalescing with the SAME I/O-overlap structure. This is what an
+    #     async-aware anndata get_compressed_vectors would do natively.
+    def m_native_concurrent():
+        gi = flat_gather_index(indptr, rows)
+        out_d = np.empty(gi.size, dtype=data_arr.dtype)
+        out_i = np.empty(gi.size, dtype=indices_arr.dtype)
+        asyncio.run(_read_coords_concurrent(d_async, i_async, gi, out_d, out_i))
+        return sp.csr_matrix((out_d, out_i, _local_indptr(indptr, rows)), shape=(len(rows), n_var))
+
+    results.append(_measure("C2.native-concurrent", m_native_concurrent, truth, cfg, amp))
+
     # No in-memory ground truth (huge on-Lustre data): verify by cross-method
     # agreement -- every method must return the identical submatrix.
     if truth is None:
         ref = None
-        for name, fn in (("A", m_anndata), ("B", m_annbatch), ("C", m_native)):
+        for name, fn in (("A", m_anndata), ("B", m_annbatch), ("C.", m_native), ("C2", m_native_concurrent)):
             out = fn()
             if ref is None:
                 ref = out
@@ -207,6 +221,21 @@ async def _read_multibasic(d_async, i_async, slices, out_d, out_i):
     await asyncio.gather(
         d_async._get_selection(idx_d, prototype=proto, out=proto.nd_buffer(out_d)),
         i_async._get_selection(idx_i, prototype=proto, out=proto.nd_buffer(out_i)),
+    )
+
+
+def _coord_indexer(arr_async, gather_idx):
+    return zarr.core.indexing.CoordinateIndexer(
+        (gather_idx,), arr_async.metadata.shape, arr_async._chunk_grid
+    )
+
+
+async def _read_coords_concurrent(d_async, i_async, gather_idx, out_d, out_i):
+    """Native coordinate gather of data+indices CONCURRENTLY (I/O overlap)."""
+    proto = default_buffer_prototype()
+    await asyncio.gather(
+        d_async._get_selection(_coord_indexer(d_async, gather_idx), prototype=proto, out=proto.nd_buffer(out_d)),
+        i_async._get_selection(_coord_indexer(i_async, gather_idx), prototype=proto, out=proto.nd_buffer(out_i)),
     )
 
 
