@@ -14,29 +14,13 @@ Two things a skeptical reviewer demands beyond wall-clock:
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass
 
 import numpy as np
 
-
-@contextlib.contextmanager
-def count_fallbacks():
-    """Yield a 1-element list whose [0] is the number of python-zarr fallbacks."""
-    from zarr.core.codec_pipeline import BatchedCodecPipeline
-
-    counter = [0]
-    orig = BatchedCodecPipeline.read
-
-    async def counting_read(self, *args, **kwargs):
-        counter[0] += 1
-        return await orig(self, *args, **kwargs)
-
-    BatchedCodecPipeline.read = counting_read
-    try:
-        yield counter
-    finally:
-        BatchedCodecPipeline.read = orig
+# Canonical fallback counter lives in the zarrs package so both this bench and
+# cf-train's loadbench import the same implementation.
+from zarrs.testing import count_fallbacks  # noqa: F401 (re-exported for callers)
 
 
 def flat_gather_index(indptr: np.ndarray, rows: np.ndarray) -> np.ndarray:

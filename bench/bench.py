@@ -18,6 +18,7 @@ python-fallback count, and engine-independent read amplification (chunks/shards)
 from __future__ import annotations
 
 import asyncio
+import functools
 import time
 from dataclasses import dataclass
 
@@ -96,6 +97,25 @@ def _local_indptr(indptr: np.ndarray, rows: np.ndarray) -> np.ndarray:
     return out
 
 
+def _rebuild_csr(out_d, out_i, indptr, rows, n_var):
+    """Assemble the gathered data/indices buffers into the CSR row submatrix."""
+    return sp.csr_matrix((out_d, out_i, _local_indptr(indptr, rows)), shape=(len(rows), n_var))
+
+
+@functools.cache
+def _zarr_le_316() -> bool:
+    from importlib.metadata import version
+
+    from packaging.version import Version
+
+    return Version(version("zarr")) <= Version("3.1.6")
+
+
+def _chunk_grid(arr_async):
+    """chunk_grid accessor matching annbatch's version guard (renamed in zarr 3.1.7)."""
+    return arr_async.metadata.chunk_grid if _zarr_le_316() else arr_async._chunk_grid
+
+
 def run(store_path: str, X: sp.csr_matrix | None, cfg: BenchConfig) -> list[MethodResult]:
     """Benchmark the three CSR-row-gather methods.
 
@@ -156,7 +176,7 @@ def run(store_path: str, X: sp.csr_matrix | None, cfg: BenchConfig) -> list[Meth
         out_d = np.empty(gi.size, dtype=data_arr.dtype)
         out_i = np.empty(gi.size, dtype=indices_arr.dtype)
         asyncio.run(_read_multibasic(d_async, i_async, slices, out_d, out_i))
-        return sp.csr_matrix((out_d, out_i, _local_indptr(indptr, rows)), shape=(len(rows), n_var))
+        return _rebuild_csr(out_d, out_i, indptr, rows, n_var)
 
     results.append(_measure("B.annbatch-multibasic", m_annbatch, truth, cfg, amp))
 
@@ -166,7 +186,7 @@ def run(store_path: str, X: sp.csr_matrix | None, cfg: BenchConfig) -> list[Meth
         gi = flat_gather_index(indptr, rows)
         d = data_arr.get_coordinate_selection(gi)
         i = indices_arr.get_coordinate_selection(gi)
-        return sp.csr_matrix((d, i, _local_indptr(indptr, rows)), shape=(len(rows), n_var))
+        return _rebuild_csr(d, i, indptr, rows, n_var)
 
     results.append(_measure("C.native-vindex", m_native, truth, cfg, amp))
 
@@ -180,7 +200,7 @@ def run(store_path: str, X: sp.csr_matrix | None, cfg: BenchConfig) -> list[Meth
         out_d = np.empty(gi.size, dtype=data_arr.dtype)
         out_i = np.empty(gi.size, dtype=indices_arr.dtype)
         asyncio.run(_read_coords_concurrent(d_async, i_async, gi, out_d, out_i))
-        return sp.csr_matrix((out_d, out_i, _local_indptr(indptr, rows)), shape=(len(rows), n_var))
+        return _rebuild_csr(out_d, out_i, indptr, rows, n_var)
 
     results.append(_measure("C2.native-concurrent", m_native_concurrent, truth, cfg, amp))
 
@@ -206,11 +226,9 @@ def _make_multibasic(arr_async, slices):
     from annbatch.utils import MultiBasicIndexer
 
     meta = arr_async.metadata
+    cg = _chunk_grid(arr_async)  # hoist out of the per-slice comprehension
     return MultiBasicIndexer(
-        [
-            zarr.core.indexing.BasicIndexer((sl,), shape=meta.shape, chunk_grid=arr_async._chunk_grid)
-            for sl in slices
-        ]
+        [zarr.core.indexing.BasicIndexer((sl,), shape=meta.shape, chunk_grid=cg) for sl in slices]
     )
 
 
@@ -226,7 +244,7 @@ async def _read_multibasic(d_async, i_async, slices, out_d, out_i):
 
 def _coord_indexer(arr_async, gather_idx):
     return zarr.core.indexing.CoordinateIndexer(
-        (gather_idx,), arr_async.metadata.shape, arr_async._chunk_grid
+        (gather_idx,), arr_async.metadata.shape, _chunk_grid(arr_async)
     )
 
 

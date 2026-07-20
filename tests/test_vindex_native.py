@@ -13,38 +13,17 @@ now); that path is asserted here too.
 
 from __future__ import annotations
 
-import contextlib
+import functools
 
 import numpy as np
 import pytest
 import zarr
 from zarr.storage import LocalStore
 
+from zarrs.testing import count_fallbacks as _count_fallbacks
 
-@contextlib.contextmanager
-def count_fallbacks():
-    """Yield [n] = number of python-zarr fallbacks (reads AND writes) during the block."""
-    from zarr.core.codec_pipeline import BatchedCodecPipeline
-
-    counter = [0]
-    orig_read = BatchedCodecPipeline.read
-    orig_write = BatchedCodecPipeline.write
-
-    async def counting_read(self, *args, **kwargs):
-        counter[0] += 1
-        return await orig_read(self, *args, **kwargs)
-
-    async def counting_write(self, *args, **kwargs):
-        counter[0] += 1
-        return await orig_write(self, *args, **kwargs)
-
-    BatchedCodecPipeline.read = counting_read
-    BatchedCodecPipeline.write = counting_write
-    try:
-        yield counter
-    finally:
-        BatchedCodecPipeline.read = orig_read
-        BatchedCodecPipeline.write = orig_write
+# These tests exercise reads and one write; count both.
+count_fallbacks = functools.partial(_count_fallbacks, writes=True)
 
 
 def _make_1d(tmp_path, *, sharded: bool, n: int = 10_000, chunk: int = 64, shard: int = 512):
