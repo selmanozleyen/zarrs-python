@@ -99,6 +99,47 @@ def test_contiguous_run_still_slice_fast_path(tmp_path):
     assert fb[0] == 0
 
 
+def _make_2d_dense(tmp_path, *, n: int = 4000, ncol: int = 256, chunk: int = 64, shard: int = 512):
+    store = LocalStore(str(tmp_path / "d.zarr"))
+    arr = zarr.create_array(
+        store=store, shape=(n, ncol), chunks=(chunk, ncol), shards=(shard, ncol), dtype="float32"
+    )
+    data = np.arange(n * ncol, dtype="float32").reshape(n, ncol)
+    arr[:] = data
+    return arr, data
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["sorted", "unsorted", "duplicate"],
+)
+def test_dense_row_gather_native(tmp_path, pattern):
+    """dense[rows] (2-D, scattered rows on axis 0, full columns) serves natively."""
+    arr, data = _make_2d_dense(tmp_path)
+    rng = np.random.default_rng(0)
+    if pattern == "sorted":
+        rows = np.sort(rng.choice(arr.shape[0], 200, replace=False))
+    elif pattern == "unsorted":
+        rows = rng.choice(arr.shape[0], 200, replace=False)
+    else:
+        rows = np.sort(rng.integers(0, arr.shape[0], 200))
+
+    with count_fallbacks() as fb:
+        got = arr[rows]
+
+    np.testing.assert_array_equal(got, data[rows])
+    assert fb[0] == 0, f"dense row gather ({pattern}) fell back instead of native"
+
+
+def test_dense_int_drop_falls_back(tmp_path):
+    """An integer index that DROPS an axis (dim mismatch) must fall back, not misdecode."""
+    arr, data = _make_2d_dense(tmp_path, n=64, ncol=64, chunk=32, shard=64)
+    with count_fallbacks(writes=True) as fb:
+        got = arr.oindex[3, np.array([0, 40, 7])]  # int row (dropped) + discontiguous cols
+    np.testing.assert_array_equal(got, data[3][[0, 40, 7]])
+    assert fb[0] >= 1, "int-drop 2-D indexing should fall back to python-zarr"
+
+
 def test_scattered_write_falls_back(tmp_path):
     """Native coord indexing is read-only; a scattered WRITE must use the fallback and be correct."""
     arr, data = _make_1d(tmp_path, sharded=True)

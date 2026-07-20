@@ -173,44 +173,56 @@ class RustChunkInfo:
     write_empty_chunks: bool
 
 
-def _coordinate_run_items(
-    chunk_coords: np.ndarray, out_sel: slice | np.ndarray
-) -> Iterable[tuple[list, list]]:
-    """Split a per-chunk coordinate selection into contiguous-run SLICE items.
+def _as_axis_indices(sel: slice | np.ndarray) -> np.ndarray:
+    if isinstance(sel, slice):
+        return np.arange(sel.start or 0, sel.stop, dtype=np.int64)
+    return np.ascontiguousarray(sel).ravel()
 
-    Yields ``(chunk_subset, subset)`` pairs, one per maximal run of consecutive input
-    indices. Each becomes its OWN ``ChunkItem`` so the Rust pipeline parallelizes the
-    runs across its thread pool (like annbatch's ``MultiBasicIndexer``), instead of one
-    coarse per-shard coordinate item whose runs are decoded serially. A run whose OUTPUT
-    positions are also contiguous (the sorted CSR case) becomes a pure slice->slice item
-    that hits the existing fast ``decode_into`` path; a scattered-output run keeps the
-    coordinate (scatter) output.
+
+def _row_gather_run_items(
+    chunk_sel: list, out_sel: list
+) -> list[tuple[list, list]] | None:
+    """Split a per-chunk "gather on ONE axis" selection into contiguous-run SLICE items.
+
+    Handles the 1-D CSR data/indices gather AND the N-D dense row gather
+    (``dense[rows]`` -> coords on axis 0, full slices on the other axes). Exactly one
+    axis may carry a coordinate array (in the chunk and/or the output selection); the
+    rest must be slices, else returns ``None`` (fall back to zarr-python).
+
+    Coalesces maximal runs where BOTH the input index and the output position are
+    consecutive, so every emitted item is a pure slice->slice ``ChunkItem``: it takes
+    the existing zero-copy ``decode_into`` fast path AND the pipeline parallelizes the
+    runs across its threads (like annbatch's ``MultiBasicIndexer``). A single element is
+    itself a length-1 slice, so scattered/unsorted/duplicate selections are still
+    expressed purely as slices -- no coarse per-shard item, no serial run loop, no
+    manual scatter.
     """
-    if isinstance(chunk_coords, slice):
-        c = np.arange(chunk_coords.start or 0, chunk_coords.stop, dtype=np.int64)
-    else:
-        c = np.ascontiguousarray(chunk_coords).ravel()
+    coord_axes = {i for i, s in enumerate(chunk_sel) if isinstance(s, np.ndarray)}
+    coord_axes |= {i for i, s in enumerate(out_sel) if isinstance(s, np.ndarray)}
+    if len(coord_axes) != 1:
+        return None  # >1 advanced axis (true N-D vindex) -> fall back
+    ax = next(iter(coord_axes))
+    if ax >= len(chunk_sel) or ax >= len(out_sel):
+        return None  # dimensionality mismatch (e.g. a dropped int axis)
+    c = _as_axis_indices(chunk_sel[ax])
+    o = _as_axis_indices(out_sel[ax])
     n = len(c)
-    if n == 0:
-        return
-    breaks = np.flatnonzero(np.diff(c) != 1) + 1
+    if n == 0 or len(o) != n:
+        return None
+    # Break a run wherever input OR output stops being consecutive -> both ends are
+    # contiguous ranges on this axis, i.e. plain slices.
+    breaks = np.flatnonzero((np.diff(c) != 1) | (np.diff(o) != 1)) + 1
     starts = np.concatenate([[0], breaks])
     ends = np.concatenate([breaks, [n]])
-    out_is_slice = isinstance(out_sel, slice)
-    o = None if out_is_slice else np.ascontiguousarray(out_sel).ravel()
+    items: list[tuple[list, list]] = []
     for s, e in zip(starts, ends):
         s, e = int(s), int(e)
-        chunk_sub = [slice(int(c[s]), int(c[e - 1]) + 1)]  # contiguous input range
-        if out_is_slice:
-            base = out_sel.start or 0
-            sub: list = [slice(base + s, base + e)]
-        else:
-            osub = o[s:e]
-            if len(osub) > 1 and (np.diff(osub) == 1).all():
-                sub = [slice(int(osub[0]), int(osub[-1]) + 1)]
-            else:
-                sub = [np.ascontiguousarray(osub, dtype=np.int64)]
-        yield chunk_sub, sub
+        chunk_item = list(chunk_sel)
+        out_item = list(out_sel)
+        chunk_item[ax] = slice(int(c[s]), int(c[e - 1]) + 1)
+        out_item[ax] = slice(int(o[s]), int(o[e - 1]) + 1)
+        items.append((chunk_item, out_item))
+    return items
 
 
 def make_chunk_info_for_rust_with_indices(
@@ -249,42 +261,55 @@ def make_chunk_info_for_rust_with_indices(
         if chunk_has_coords or out_has_coords:
             if (
                 allow_coords
+                and os.environ.get("ZARRS_VINDEX_COARSE") == "1"
                 and len(chunk_selection_as_slices) == 1
                 and len(out_selection_as_slices) == 1
                 and len(shape) == 1
             ):
-                if os.environ.get("ZARRS_VINDEX_COARSE") == "1":
-                    # OLD path (for controlled A/B on one node): one coarse coordinate
-                    # item per shard; the Rust coordinate_gather_into decodes its runs
-                    # in a sequential loop.
-                    chunk_info_with_indices.append(
-                        ChunkItem(
-                            key=byte_getter.path,
-                            chunk_subset=chunk_selection_as_slices,
-                            chunk_shape=chunk_spec.shape,
-                            subset=out_selection_as_slices,
-                            shape=list(shape),
-                        )
+                # OLD 1-D path (kept for the controlled A/B toggle): one coarse
+                # coordinate item per shard, runs decoded serially in Rust.
+                chunk_info_with_indices.append(
+                    ChunkItem(
+                        key=byte_getter.path,
+                        chunk_subset=chunk_selection_as_slices,
+                        chunk_shape=chunk_spec.shape,
+                        subset=out_selection_as_slices,
+                        shape=list(shape),
                     )
-                    continue
-                # Emit one SLICE item per contiguous run so the pipeline parallelizes
-                # them (fine-grained, like annbatch) instead of one coarse serial item.
-                for chunk_sub, sub in _coordinate_run_items(
-                    chunk_selection_as_slices[0], out_selection_as_slices[0]
-                ):
-                    chunk_info_with_indices.append(
-                        ChunkItem(
-                            key=byte_getter.path,
-                            chunk_subset=chunk_sub,
-                            chunk_shape=chunk_spec.shape,
-                            subset=sub,
-                            shape=list(shape),
-                        )
-                    )
+                )
                 continue
-            raise UnsupportedVIndexingError(
-                "multi-dimensional coordinate indexing is not supported natively"
-            )
+            # Gather on ONE axis (1-D CSR data/indices, or N-D dense row gather):
+            # emit one pure-slice item per contiguous run so the pipeline parallelizes
+            # them and each takes the fast decode_into path. Restricted to the clean
+            # gather signature -- no dropped (integer) axes, and chunk/out/array
+            # dimensionalities all agree; anything else (int-drop, broadcast N-D vindex)
+            # falls back. None => not this pattern.
+            run_items = None
+            if (
+                allow_coords
+                and not drop_axes
+                and len(chunk_selection_as_slices)
+                == len(out_selection_as_slices)
+                == len(shape)
+            ):
+                run_items = _row_gather_run_items(
+                    chunk_selection_as_slices, out_selection_as_slices
+                )
+            if run_items is None:
+                raise UnsupportedVIndexingError(
+                    "coordinate indexing pattern not supported natively"
+                )
+            for chunk_sub, sub in run_items:
+                chunk_info_with_indices.append(
+                    ChunkItem(
+                        key=byte_getter.path,
+                        chunk_subset=chunk_sub,
+                        chunk_shape=chunk_spec.shape,
+                        subset=sub,
+                        shape=list(shape),
+                    )
+                )
+            continue
         # Because `chunk_selection_as_slices` contains only slices, certain types of vindex-ing are not going to be able to be processed by the zarrs pipeline.
         # Thus we get the shapes of the input selector and the the converted-to-slices selector to check if they differ.
         # If they differ, then the indexing operation is not supported because it is not describe-able as slices.
