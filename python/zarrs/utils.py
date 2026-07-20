@@ -43,6 +43,11 @@ class FillValueNoneError(Exception):
 # TODO: Upstream this fix
 def make_slice_selection(selection: tuple[np.ndarray | float]) -> list[slice | np.ndarray]:
     ls: list[slice | np.ndarray] = []
+    # For a 1-D selection a repeated-index run (all step-0) must stay coordinates
+    # (e.g. a[[7,7,7]] wants 3 elements). For a multi-D selection the constant axis
+    # of a cartesian advanced index (e.g. the [0,0,0] col of a[[1,2,3],0]) collapses
+    # to a slice, which the cartesian product reproduces correctly.
+    is_1d = len(selection) == 1
     for dim_selection in selection:
         if is_integer(dim_selection):
             ls.append(slice(int(dim_selection), int(dim_selection) + 1, 1))
@@ -54,25 +59,32 @@ def make_slice_selection(selection: tuple[np.ndarray | float]) -> list[slice | n
                 )
             else:
                 diff = np.diff(dim_selection)
-                if (diff != 1).any() and (diff != 0).any():
-                    # A genuinely non-contiguous integer selection (scattered) is
-                    # kept as coordinates for native vectorized indexing in the
-                    # Rust pipeline (int64, C-contiguous for the numpy->Rust
-                    # hand-off). NB: a run that is all step-1 OR all step-0
-                    # (repeated same index, e.g. the constant dim of a cartesian
-                    # advanced index like ``a[[1,2,3], 0]``) still collapses to a
-                    # slice below, preserving the historical fast path.
-                    ls.append(np.ascontiguousarray(dim_selection, dtype=np.int64))
-                else:
+                is_contiguous = (diff == 1).all()
+                is_repeated = (diff == 0).all()
+                if is_contiguous or (is_repeated and not is_1d):
+                    # Contiguous run, or a multi-D cartesian constant axis: collapse
+                    # to a slice, keeping the fast contiguous-subset path.
                     ls.append(slice(int(dim_selection[0]), int(dim_selection[-1]) + 1, 1))
+                else:
+                    # Genuinely non-contiguous (scattered), or a 1-D repeated gather:
+                    # keep as coordinates for native vectorized indexing in Rust
+                    # (int64, C-contiguous for the numpy->Rust hand-off).
+                    ls.append(np.ascontiguousarray(dim_selection, dtype=np.int64))
         else:
             ls.append(dim_selection)
     return ls
 
 
-def selector_tuple_to_slice_selection(selector_tuple: SelectorTuple) -> list[slice]:
+def selector_tuple_to_slice_selection(
+    selector_tuple: SelectorTuple,
+) -> list[slice | np.ndarray]:
     if isinstance(selector_tuple, slice):
         return [selector_tuple]
+    # A bare 1-D integer array is a single coordinate dimension (e.g. the scattered
+    # OUT positions of an unsorted coordinate read). Wrap it so it is treated as one
+    # selector, not iterated element-by-element into many 1-length slices.
+    if isinstance(selector_tuple, np.ndarray):
+        return make_slice_selection((selector_tuple,))
     if all(isinstance(s, slice) for s in selector_tuple):
         return list(selector_tuple)
     return make_slice_selection(selector_tuple)
