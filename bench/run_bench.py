@@ -30,7 +30,14 @@ def _git_sha() -> str:
         dirty = subprocess.check_output(["git", "-C", here, "status", "--porcelain"], text=True).strip()
         return f"{sha}{'-dirty' if dirty else ''}"
     except Exception:  # noqa: BLE001
-        return "unknown"
+        pass
+    # Fallback for non-git checkouts (e.g. rsync'd to a cluster without .git): a committed marker.
+    marker = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".build_sha")
+    try:
+        with open(marker) as f:
+            return f.read().strip() + "-nogit"
+    except OSError:
+        return os.environ.get("ZARRS_BUILD_SHA", "unknown")
 
 
 def _thread_env() -> dict:

@@ -20,8 +20,8 @@ use unsafe_cell_slice::UnsafeCellSlice;
 use utils::is_whole_chunk;
 use zarrs::array::{
     ArrayBytes, ArrayBytesDecodeIntoTarget, ArrayBytesFixedDisjointView, ArrayMetadata,
-    ArrayPartialDecoderTraits, ArrayToBytesCodecTraits, CodecChain, CodecOptions, DataType,
-    FillValue, StoragePartialDecoder, copy_fill_value_into, update_array_bytes,
+    ArrayPartialDecoderTraits, ArraySubset, ArrayToBytesCodecTraits, CodecChain, CodecOptions,
+    DataType, FillValue, StoragePartialDecoder, copy_fill_value_into, update_array_bytes,
 };
 use zarrs::config::global_config;
 use zarrs::convert::array_metadata_v2_to_v3;
@@ -238,18 +238,7 @@ impl CodecPipelineImpl {
             PyRuntimeError::new_err(format!("Partial decoder not found for key: {}", item.key))
         })?;
 
-        // Decode the requested chunk elements in indexer order.
-        let decoded = match &item.chunk_subset {
-            Selection::Coords(coords) => {
-                let indexer: Vec<Vec<u64>> = coords.iter().map(|&i| vec![i]).collect();
-                partial_decoder.partial_decode(&indexer, codec_options)
-            }
-            Selection::Subset(subset) => partial_decoder.partial_decode(subset, codec_options),
-        }
-        .map_codec_err()?;
-        let bytes = decoded.into_fixed().map_py_err::<PyRuntimeError>()?;
-
-        // The flat output position for each decoded element.
+        // The flat output position for each requested element (parallel to the chunk selection).
         let out_positions: Cow<[u64]> = match &item.subset {
             Selection::Coords(coords) => Cow::Borrowed(coords.as_slice()),
             Selection::Subset(subset) => {
@@ -258,24 +247,50 @@ impl CodecPipelineImpl {
             }
         };
 
-        let n = out_positions.len();
-        if bytes.len() != n * item_size {
-            return Err(PyRuntimeError::new_err(format!(
-                "coordinate decode produced {} bytes, expected {}",
-                bytes.len(),
-                n * item_size
-            )));
-        }
-        for (k, &pos) in out_positions.iter().enumerate() {
-            let src = k * item_size;
-            let dst = (pos as usize) * item_size;
-            let out = unsafe {
-                // SAFETY: coordinate selections partition the output -- each output
-                // position is written by exactly one element of one chunk item, so
-                // the writes are disjoint across the concurrent iteration.
-                output.index_mut(dst..dst + item_size)
-            };
-            out.copy_from_slice(&bytes[src..src + item_size]);
+        // SAFETY (used below): coordinate selections partition the output -- each output position is
+        // written by exactly one element of one chunk item, so writes are disjoint across the
+        // concurrent iteration.
+        let scatter = |bytes: &[u8], out_slice: &[u64]| {
+            for (j, &pos) in out_slice.iter().enumerate() {
+                let dst = (pos as usize) * item_size;
+                let out = unsafe { output.index_mut(dst..dst + item_size) };
+                out.copy_from_slice(&bytes[j * item_size..j * item_size + item_size]);
+            }
+        };
+
+        match &item.chunk_subset {
+            Selection::Coords(coords) => {
+                // Coalesce maximal runs of consecutive indices and decode each run as a CONTIGUOUS
+                // range (one partial_decode per run) instead of one gather per element. For a CSR
+                // row gather each row's nnz are contiguous in the flat array, so this collapses
+                // ~nnz single-element gathers into ~one range read per row -- matching annbatch's
+                // MultiBasicIndexer coalescing, but natively in Rust.
+                let mut k = 0usize;
+                while k < coords.len() {
+                    let run_start = coords[k];
+                    let mut run_len = 1usize;
+                    while k + run_len < coords.len()
+                        && coords[k + run_len] == coords[k + run_len - 1] + 1
+                    {
+                        run_len += 1;
+                    }
+                    let subset =
+                        ArraySubset::new_with_ranges(&[run_start..run_start + run_len as u64]);
+                    let decoded = partial_decoder
+                        .partial_decode(&subset, codec_options)
+                        .map_codec_err()?;
+                    let bytes = decoded.into_fixed().map_py_err::<PyRuntimeError>()?;
+                    scatter(&bytes, &out_positions[k..k + run_len]);
+                    k += run_len;
+                }
+            }
+            Selection::Subset(subset) => {
+                let decoded = partial_decoder
+                    .partial_decode(subset, codec_options)
+                    .map_codec_err()?;
+                let bytes = decoded.into_fixed().map_py_err::<PyRuntimeError>()?;
+                scatter(&bytes, &out_positions);
+            }
         }
         Ok(())
     }
