@@ -247,9 +247,43 @@ impl CodecPipelineImpl {
             }
         };
 
-        // SAFETY (used below): coordinate selections partition the output -- each output position is
-        // written by exactly one element of one chunk item, so writes are disjoint across the
-        // concurrent iteration.
+        let array_shape_u64: &[u64] = bytemuck::must_cast_slice(&item.array_shape);
+
+        // Are the output positions out_positions[k..k+len] a contiguous ascending run?
+        // (True for a sorted CSR gather: a run of consecutive input coords maps to a
+        // consecutive slice of the output.) Returns the output start if so.
+        let out_run_start = |k: usize, len: usize| -> Option<u64> {
+            let start = out_positions[k];
+            (1..len)
+                .all(|j| out_positions[k + j] == start + j as u64)
+                .then_some(start)
+        };
+
+        // Decode a contiguous input range straight into a contiguous output view (no scatter),
+        // matching annbatch's decode_into. Output positions must be the contiguous run [out_start..).
+        let decode_into_run = |in_start: u64, out_start: u64, len: u64| -> PyResult<()> {
+            let mut view = unsafe {
+                // SAFETY: coordinate selections partition the output, so this run's output range is
+                // disjoint from every other run/chunk-item processed concurrently.
+                ArrayBytesFixedDisjointView::new(
+                    output,
+                    item_size,
+                    array_shape_u64,
+                    ArraySubset::new_with_ranges(&[out_start..out_start + len]),
+                )
+                .map_py_err::<PyRuntimeError>()?
+            };
+            let target = ArrayBytesDecodeIntoTarget::Fixed(&mut view);
+            partial_decoder
+                .partial_decode_into(
+                    &ArraySubset::new_with_ranges(&[in_start..in_start + len]),
+                    target,
+                    codec_options,
+                )
+                .map_codec_err()
+        };
+
+        // SAFETY as above: disjoint output positions across runs/items.
         let scatter = |bytes: &[u8], out_slice: &[u64]| {
             for (j, &pos) in out_slice.iter().enumerate() {
                 let dst = (pos as usize) * item_size;
@@ -258,13 +292,29 @@ impl CodecPipelineImpl {
             }
         };
 
+        // Decode the contiguous input range [in_start, in_start+len) for out_positions[k..k+len]:
+        // straight into the output view when those positions are contiguous, else via scatter.
+        let decode_run = |k: usize, in_start: u64, len: usize| -> PyResult<()> {
+            if let Some(out_start) = out_run_start(k, len) {
+                decode_into_run(in_start, out_start, len as u64)
+            } else {
+                let bytes = partial_decoder
+                    .partial_decode(
+                        &ArraySubset::new_with_ranges(&[in_start..in_start + len as u64]),
+                        codec_options,
+                    )
+                    .map_codec_err()?
+                    .into_fixed()
+                    .map_py_err::<PyRuntimeError>()?;
+                scatter(&bytes, &out_positions[k..k + len]);
+                Ok(())
+            }
+        };
+
         match &item.chunk_subset {
             Selection::Coords(coords) => {
-                // Coalesce maximal runs of consecutive indices and decode each run as a CONTIGUOUS
-                // range (one partial_decode per run) instead of one gather per element. For a CSR
-                // row gather each row's nnz are contiguous in the flat array, so this collapses
-                // ~nnz single-element gathers into ~one range read per row -- matching annbatch's
-                // MultiBasicIndexer coalescing, but natively in Rust.
+                // Coalesce maximal runs of consecutive indices; decode each run as one contiguous
+                // range (matching annbatch's MultiBasicIndexer coalescing), natively in Rust.
                 let mut k = 0usize;
                 while k < coords.len() {
                     let run_start = coords[k];
@@ -274,22 +324,12 @@ impl CodecPipelineImpl {
                     {
                         run_len += 1;
                     }
-                    let subset =
-                        ArraySubset::new_with_ranges(&[run_start..run_start + run_len as u64]);
-                    let decoded = partial_decoder
-                        .partial_decode(&subset, codec_options)
-                        .map_codec_err()?;
-                    let bytes = decoded.into_fixed().map_py_err::<PyRuntimeError>()?;
-                    scatter(&bytes, &out_positions[k..k + run_len]);
+                    decode_run(k, run_start, run_len)?;
                     k += run_len;
                 }
             }
             Selection::Subset(subset) => {
-                let decoded = partial_decoder
-                    .partial_decode(subset, codec_options)
-                    .map_codec_err()?;
-                let bytes = decoded.into_fixed().map_py_err::<PyRuntimeError>()?;
-                scatter(&bytes, &out_positions);
+                decode_run(0, subset.start()[0], subset.num_elements() as usize)?;
             }
         }
         Ok(())
