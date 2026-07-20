@@ -56,6 +56,12 @@ def main() -> None:
     p.add_argument("--shard-size", default="1GB")
     p.add_argument("--repeats", type=int, default=25)
     p.add_argument("--max-threads", type=int, default=None, help="zarr threading.max_workers (match SLURM -c)")
+    p.add_argument("--http-latency-ms", type=float, default=None,
+                   help="serve the store over a local HTTP object-store that sleeps this many ms "
+                        "per GET (EXPERIMENTAL: hits zarrs Rust HTTP-client friction for sharded arrays)")
+    p.add_argument("--read-latency-ms", type=float, default=None,
+                   help="add this many ms to every array read (async _get_selection) -> reproduces "
+                        "the cluster's latency-bound regime where data+indices concurrency matters")
     p.add_argument("--tmp", default=os.environ.get("BENCH_TMP", "/tmp/vindex_bench"))
     p.add_argument("--reuse", action="store_true")
     args = p.parse_args()
@@ -85,7 +91,28 @@ def main() -> None:
 
     cfg = BenchConfig(n_rows=args.n_rows, repeats=args.repeats, pattern=args.pattern)
     print(f"[bench] pattern={cfg.pattern} n_rows={cfg.n_rows} repeats={cfg.repeats}\n")
-    results = run(store, X, cfg)
+
+    if args.read_latency_ms is not None:
+        from _latency_store import inject_read_latency
+
+        print(f"[latency] +{args.read_latency_ms}ms per array read (async _get_selection)")
+        with inject_read_latency(args.read_latency_ms):
+            results = run(store, X, cfg)
+    elif args.http_latency_ms is not None:
+        # Serve the on-disk store over a latency-injecting HTTP object-store and read through it.
+        from _latency_store import LatencyServer
+        from zarr.storage import FsspecStore
+
+        tmp_root = args.tmp if not args.store else os.path.dirname(store)
+        rel = os.path.relpath(store, tmp_root)
+        with LatencyServer(tmp_root, args.http_latency_ms) as srv:
+            url = srv.url(rel)
+            print(f"[http] latency={args.http_latency_ms}ms/GET url={url}")
+            store_obj = FsspecStore.from_url(url, read_only=True)
+            results = run(store_obj, X, cfg)
+    else:
+        results = run(store, X, cfg)
+
     print(format_table(results))
     print("\n[note] B.annbatch-multibasic reads data+indices concurrently (asyncio.gather); "
           "A and C read sequentially -> B is flattered. Native (C) figures are a conservative bound.")
