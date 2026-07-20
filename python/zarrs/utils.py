@@ -173,6 +173,46 @@ class RustChunkInfo:
     write_empty_chunks: bool
 
 
+def _coordinate_run_items(
+    chunk_coords: np.ndarray, out_sel: slice | np.ndarray
+) -> Iterable[tuple[list, list]]:
+    """Split a per-chunk coordinate selection into contiguous-run SLICE items.
+
+    Yields ``(chunk_subset, subset)`` pairs, one per maximal run of consecutive input
+    indices. Each becomes its OWN ``ChunkItem`` so the Rust pipeline parallelizes the
+    runs across its thread pool (like annbatch's ``MultiBasicIndexer``), instead of one
+    coarse per-shard coordinate item whose runs are decoded serially. A run whose OUTPUT
+    positions are also contiguous (the sorted CSR case) becomes a pure slice->slice item
+    that hits the existing fast ``decode_into`` path; a scattered-output run keeps the
+    coordinate (scatter) output.
+    """
+    if isinstance(chunk_coords, slice):
+        c = np.arange(chunk_coords.start or 0, chunk_coords.stop, dtype=np.int64)
+    else:
+        c = np.ascontiguousarray(chunk_coords).ravel()
+    n = len(c)
+    if n == 0:
+        return
+    breaks = np.flatnonzero(np.diff(c) != 1) + 1
+    starts = np.concatenate([[0], breaks])
+    ends = np.concatenate([breaks, [n]])
+    out_is_slice = isinstance(out_sel, slice)
+    o = None if out_is_slice else np.ascontiguousarray(out_sel).ravel()
+    for s, e in zip(starts, ends):
+        s, e = int(s), int(e)
+        chunk_sub = [slice(int(c[s]), int(c[e - 1]) + 1)]  # contiguous input range
+        if out_is_slice:
+            base = out_sel.start or 0
+            sub: list = [slice(base + s, base + e)]
+        else:
+            osub = o[s:e]
+            if len(osub) > 1 and (np.diff(osub) == 1).all():
+                sub = [slice(int(osub[0]), int(osub[-1]) + 1)]
+            else:
+                sub = [np.ascontiguousarray(osub, dtype=np.int64)]
+        yield chunk_sub, sub
+
+
 def make_chunk_info_for_rust_with_indices(
     batch_info: Iterable[
         tuple[ByteGetter | ByteSetter, ArraySpec, SelectorTuple, SelectorTuple, bool]
@@ -213,15 +253,20 @@ def make_chunk_info_for_rust_with_indices(
                 and len(out_selection_as_slices) == 1
                 and len(shape) == 1
             ):
-                chunk_info_with_indices.append(
-                    ChunkItem(
-                        key=byte_getter.path,
-                        chunk_subset=chunk_selection_as_slices,
-                        chunk_shape=chunk_spec.shape,
-                        subset=out_selection_as_slices,
-                        shape=list(shape),
+                # Emit one SLICE item per contiguous run so the pipeline parallelizes
+                # them (fine-grained, like annbatch) instead of one coarse serial item.
+                for chunk_sub, sub in _coordinate_run_items(
+                    chunk_selection_as_slices[0], out_selection_as_slices[0]
+                ):
+                    chunk_info_with_indices.append(
+                        ChunkItem(
+                            key=byte_getter.path,
+                            chunk_subset=chunk_sub,
+                            chunk_shape=chunk_spec.shape,
+                            subset=sub,
+                            shape=list(shape),
+                        )
                     )
-                )
                 continue
             raise UnsupportedVIndexingError(
                 "multi-dimensional coordinate indexing is not supported natively"
