@@ -71,8 +71,9 @@ def main() -> None:
 
     from bench import BenchConfig, format_table, run
 
-    print(f"[env] zarrs_git={_git_sha()} threads={_thread_env()} "
-          f"zarr.max_workers={zarr.config.get('threading.max_workers', None)}")
+    coarse = os.environ.get("ZARRS_VINDEX_COARSE") == "1"
+    print(f"[env] zarrs_git={_git_sha()} vindex_mode={'COARSE(per-shard)' if coarse else 'PERRUN(per-run)'} "
+          f"threads={_thread_env()} zarr.max_workers={zarr.config.get('threading.max_workers', None)}")
 
     if args.store:
         store = args.store

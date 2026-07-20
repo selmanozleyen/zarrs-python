@@ -253,6 +253,20 @@ def make_chunk_info_for_rust_with_indices(
                 and len(out_selection_as_slices) == 1
                 and len(shape) == 1
             ):
+                if os.environ.get("ZARRS_VINDEX_COARSE") == "1":
+                    # OLD path (for controlled A/B on one node): one coarse coordinate
+                    # item per shard; the Rust coordinate_gather_into decodes its runs
+                    # in a sequential loop.
+                    chunk_info_with_indices.append(
+                        ChunkItem(
+                            key=byte_getter.path,
+                            chunk_subset=chunk_selection_as_slices,
+                            chunk_shape=chunk_spec.shape,
+                            subset=out_selection_as_slices,
+                            shape=list(shape),
+                        )
+                    )
+                    continue
                 # Emit one SLICE item per contiguous run so the pipeline parallelizes
                 # them (fine-grained, like annbatch) instead of one coarse serial item.
                 for chunk_sub, sub in _coordinate_run_items(
