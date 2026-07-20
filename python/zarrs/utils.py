@@ -52,16 +52,19 @@ def make_slice_selection(selection: tuple[np.ndarray | float]) -> list[slice | n
                 ls.append(
                     slice(int(dim_selection.item()), int(dim_selection.item()) + 1, 1)
                 )
-            elif (np.diff(dim_selection) == 1).all():
-                # A contiguous, unit-stride run collapses to a slice, keeping the
-                # fast contiguous-subset path in the Rust pipeline.
-                ls.append(slice(int(dim_selection[0]), int(dim_selection[-1]) + 1, 1))
             else:
-                # A non-contiguous integer selection (scattered / repeated /
-                # descending) is kept as coordinates for native vectorized
-                # indexing in the Rust pipeline (int64, C-contiguous for the
-                # numpy->Rust hand-off).
-                ls.append(np.ascontiguousarray(dim_selection, dtype=np.int64))
+                diff = np.diff(dim_selection)
+                if (diff != 1).any() and (diff != 0).any():
+                    # A genuinely non-contiguous integer selection (scattered) is
+                    # kept as coordinates for native vectorized indexing in the
+                    # Rust pipeline (int64, C-contiguous for the numpy->Rust
+                    # hand-off). NB: a run that is all step-1 OR all step-0
+                    # (repeated same index, e.g. the constant dim of a cartesian
+                    # advanced index like ``a[[1,2,3], 0]``) still collapses to a
+                    # slice below, preserving the historical fast path.
+                    ls.append(np.ascontiguousarray(dim_selection, dtype=np.int64))
+                else:
+                    ls.append(slice(int(dim_selection[0]), int(dim_selection[-1]) + 1, 1))
         else:
             ls.append(dim_selection)
     return ls
@@ -164,6 +167,8 @@ def make_chunk_info_for_rust_with_indices(
     ],
     drop_axes: tuple[int, ...],
     shape: tuple[int, ...],
+    *,
+    allow_coords: bool = True,
 ) -> RustChunkInfo:
     is_constant = shape == ()
     chunk_info_with_indices: list[ChunkItem] = []
@@ -191,7 +196,8 @@ def make_chunk_info_for_rust_with_indices(
         out_has_coords = any(isinstance(s, np.ndarray) for s in out_selection_as_slices)
         if chunk_has_coords or out_has_coords:
             if (
-                len(chunk_selection_as_slices) == 1
+                allow_coords
+                and len(chunk_selection_as_slices) == 1
                 and len(out_selection_as_slices) == 1
                 and len(shape) == 1
             ):
