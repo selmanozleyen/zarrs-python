@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
-zarrs = { version = "0.23.6", features = ["async", "zlib", "pcodec", "bz2"] }
+zarrs = { version = "0.23.13", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
 # fix for https://stackoverflow.com/questions/76593417/package-openssl-was-not-found-in-the-pkg-config-search-path
@@ -26,6 +26,13 @@ itertools = "0.14.0"
 bytemuck = { version = "1.24.0", features = ["must_cast"] }
 pyo3-object_store = "0.7.0" # object_store 0.12
 zarrs_object_store = "0.5.0" # object_store 0.12
+
+# TEMPORARY: file_handle_cache_size (zarrs PR #422) is merged upstream but only on
+# zarrs main (0.24.0-dev), which carries an unrelated codec-trait refactor. To get #422
+# on the stable 0.23.13 base we vendor zarrs_filesystem 0.3.9 + just the #422 patch.
+# Drop this patch and bump `zarrs` once a release containing #422 lands. See vendor/README.md.
+[patch.crates-io]
+zarrs_filesystem = { path = "vendor/zarrs_filesystem" }
 
 [profile.release]
 lto = true
