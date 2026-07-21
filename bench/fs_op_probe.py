@@ -27,10 +27,25 @@ def main() -> None:
     p.add_argument("--store", required=True)
     p.add_argument("--n-rows", type=int, default=1024)
     p.add_argument("--max-threads", type=int, default=6)
+    p.add_argument(
+        "--file-handle-cache-size",
+        type=int,
+        default=None,
+        help="Override codec_pipeline.file_handle_cache_size (0 disables). "
+        "Leave unset to use the pipeline default. The A/B knob for #422.",
+    )
     args = p.parse_args()
     zarr.config.set({"threading.max_workers": args.max_threads})
+    if args.file_handle_cache_size is not None:
+        zarr.config.set(
+            {"codec_pipeline.file_handle_cache_size": args.file_handle_cache_size}
+        )
 
-    print(f"[probe] zarrs={im.version('zarrs')} file={zarrs.__file__}", flush=True)
+    print(
+        f"[probe] zarrs={im.version('zarrs')} file={zarrs.__file__} "
+        f"file_handle_cache_size={args.file_handle_cache_size}",
+        flush=True,
+    )
     g = zarr.open_group(args.store, mode="r")["X"]
     data = g["data"]
     indptr = g["indptr"][...]
