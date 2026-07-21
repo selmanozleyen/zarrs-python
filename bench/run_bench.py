@@ -64,15 +64,21 @@ def main() -> None:
                         "the cluster's latency-bound regime where data+indices concurrency matters")
     p.add_argument("--tmp", default=os.environ.get("BENCH_TMP", "/tmp/vindex_bench"))
     p.add_argument("--reuse", action="store_true")
+    p.add_argument("--file-handle-cache-size", type=int, default=None,
+                   help="override codec_pipeline.file_handle_cache_size (0=off); the fd-cache "
+                        "(zarrs #422) A/B knob. Unset = pipeline default.")
     args = p.parse_args()
 
     if args.max_threads:
         zarr.config.set({"threading.max_workers": args.max_threads})
+    if args.file_handle_cache_size is not None:
+        zarr.config.set({"codec_pipeline.file_handle_cache_size": args.file_handle_cache_size})
 
     from bench import BenchConfig, format_table, run
 
     coarse = os.environ.get("ZARRS_VINDEX_COARSE") == "1"
     print(f"[env] zarrs_git={_git_sha()} vindex_mode={'COARSE(per-shard)' if coarse else 'PERRUN(per-run)'} "
+          f"fd_cache={args.file_handle_cache_size} "
           f"threads={_thread_env()} zarr.max_workers={zarr.config.get('threading.max_workers', None)}")
 
     if args.store:
