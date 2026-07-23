@@ -214,8 +214,10 @@ class ZarrsCodecPipeline(CodecPipeline):
             if self.impl is None:
                 raise UnsupportedMetadataError()
             self._raise_error_on_unsupported_batch_dtype(batch_info)
+            # Native coordinate (vectorized) indexing is read-only for now; force
+            # scattered writes onto the python-zarr fallback.
             chunks_desc = make_chunk_info_for_rust_with_indices(
-                batch_info, drop_axes, value.shape
+                batch_info, drop_axes, value.shape, allow_coords=False
             )
         except (
             UnsupportedMetadataError,

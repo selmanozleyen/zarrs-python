@@ -41,8 +41,13 @@ class FillValueNoneError(Exception):
 # This is a (mostly) copy of the function from zarr.core.indexing that fixes:
 #   DeprecationWarning: Conversion of an array with ndim > 0 to a scalar is deprecated
 # TODO: Upstream this fix
-def make_slice_selection(selection: tuple[np.ndarray | float]) -> list[slice]:
-    ls: list[slice] = []
+def make_slice_selection(selection: tuple[np.ndarray | float]) -> list[slice | np.ndarray]:
+    ls: list[slice | np.ndarray] = []
+    # For a 1-D selection a repeated-index run (all step-0) must stay coordinates
+    # (e.g. a[[7,7,7]] wants 3 elements). For a multi-D selection the constant axis
+    # of a cartesian advanced index (e.g. the [0,0,0] col of a[[1,2,3],0]) collapses
+    # to a slice, which the cartesian product reproduces correctly.
+    is_1d = len(selection) == 1
     for dim_selection in selection:
         if is_integer(dim_selection):
             ls.append(slice(int(dim_selection), int(dim_selection) + 1, 1))
@@ -53,18 +58,38 @@ def make_slice_selection(selection: tuple[np.ndarray | float]) -> list[slice]:
                     slice(int(dim_selection.item()), int(dim_selection.item()) + 1, 1)
                 )
             else:
-                diff = np.diff(dim_selection)
-                if (diff != 1).any() and (diff != 0).any():
-                    raise DiscontiguousArrayError(diff)
-                ls.append(slice(dim_selection[0], dim_selection[-1] + 1, 1))
+                # "each element == previous + 1" (contiguous) / "== previous"
+                # (repeated), computed by shifted-slice comparison rather than
+                # np.diff: it never subtracts, so it is correct on any integer
+                # dtype (unsigned included -- no underflow to reason about) and
+                # is measurably faster at the small per-chunk sizes seen here.
+                prev, nxt = dim_selection[:-1], dim_selection[1:]
+                is_contiguous = (nxt == prev + 1).all()
+                is_repeated = (nxt == prev).all()
+                if is_contiguous or (is_repeated and not is_1d):
+                    # Contiguous run, or a multi-D cartesian constant axis: collapse
+                    # to a slice, keeping the fast contiguous-subset path.
+                    ls.append(slice(int(dim_selection[0]), int(dim_selection[-1]) + 1, 1))
+                else:
+                    # Genuinely non-contiguous (scattered), or a 1-D repeated gather:
+                    # keep as coordinates; `_row_gather_run_items` coalesces them into
+                    # contiguous slice runs before they reach Rust.
+                    ls.append(np.ascontiguousarray(dim_selection))
         else:
             ls.append(dim_selection)
     return ls
 
 
-def selector_tuple_to_slice_selection(selector_tuple: SelectorTuple) -> list[slice]:
+def selector_tuple_to_slice_selection(
+    selector_tuple: SelectorTuple,
+) -> list[slice | np.ndarray]:
     if isinstance(selector_tuple, slice):
         return [selector_tuple]
+    # A bare 1-D integer array is a single coordinate dimension (e.g. the scattered
+    # OUT positions of an unsorted coordinate read). Wrap it so it is treated as one
+    # selector, not iterated element-by-element into many 1-length slices.
+    if isinstance(selector_tuple, np.ndarray):
+        return make_slice_selection((selector_tuple,))
     if all(isinstance(s, slice) for s in selector_tuple):
         return list(selector_tuple)
     return make_slice_selection(selector_tuple)
@@ -153,12 +178,68 @@ class RustChunkInfo:
     write_empty_chunks: bool
 
 
+def _as_axis_indices(sel: slice | np.ndarray) -> np.ndarray:
+    if isinstance(sel, slice):
+        return np.arange(sel.start or 0, sel.stop, dtype=np.int64)
+    return np.ascontiguousarray(sel).ravel()
+
+
+def _row_gather_run_items(
+    chunk_sel: list, out_sel: list
+) -> list[tuple[list, list]] | None:
+    """Split a per-chunk "gather on ONE axis" selection into contiguous-run SLICE items.
+
+    Handles the 1-D CSR data/indices gather AND the N-D dense row gather
+    (``dense[rows]`` -> coords on axis 0, full slices on the other axes). Exactly one
+    axis may carry a coordinate array (in the chunk and/or the output selection); the
+    rest must be slices, else returns ``None`` (fall back to zarr-python).
+
+    Coalesces maximal runs where BOTH the input index and the output position are
+    consecutive, so every emitted item is a pure slice->slice ``ChunkItem``: it takes
+    the existing zero-copy ``decode_into`` fast path AND the pipeline parallelizes the
+    runs across its threads (like annbatch's ``MultiBasicIndexer``). A single element is
+    itself a length-1 slice, so scattered/unsorted/duplicate selections are still
+    expressed purely as slices -- no coarse per-shard item, no serial run loop, no
+    manual scatter.
+    """
+    coord_axes = {i for i, s in enumerate(chunk_sel) if isinstance(s, np.ndarray)}
+    coord_axes |= {i for i, s in enumerate(out_sel) if isinstance(s, np.ndarray)}
+    if len(coord_axes) != 1:
+        return None  # >1 advanced axis (true N-D vindex) -> fall back
+    ax = next(iter(coord_axes))
+    if ax >= len(chunk_sel) or ax >= len(out_sel):
+        return None  # dimensionality mismatch (e.g. a dropped int axis)
+    c = _as_axis_indices(chunk_sel[ax])
+    o = _as_axis_indices(out_sel[ax])
+    n = len(c)
+    if n == 0 or len(o) != n:
+        return None
+    # Break a run wherever input OR output stops being consecutive -> both ends are
+    # contiguous ranges on this axis, i.e. plain slices. Shifted-slice comparison
+    # (next == prev + 1) rather than np.diff: no subtraction, so dtype-agnostic
+    # (unsigned-safe) and faster at these small sizes.
+    breaks = np.flatnonzero((c[1:] != c[:-1] + 1) | (o[1:] != o[:-1] + 1)) + 1
+    starts = np.concatenate([[0], breaks])
+    ends = np.concatenate([breaks, [n]])
+    items: list[tuple[list, list]] = []
+    for s, e in zip(starts, ends):
+        s, e = int(s), int(e)
+        chunk_item = list(chunk_sel)
+        out_item = list(out_sel)
+        chunk_item[ax] = slice(int(c[s]), int(c[e - 1]) + 1)
+        out_item[ax] = slice(int(o[s]), int(o[e - 1]) + 1)
+        items.append((chunk_item, out_item))
+    return items
+
+
 def make_chunk_info_for_rust_with_indices(
     batch_info: Iterable[
         tuple[ByteGetter | ByteSetter, ArraySpec, SelectorTuple, SelectorTuple, bool]
     ],
     drop_axes: tuple[int, ...],
     shape: tuple[int, ...],
+    *,
+    allow_coords: bool = True,
 ) -> RustChunkInfo:
     is_constant = shape == ()
     chunk_info_with_indices: list[ChunkItem] = []
@@ -174,6 +255,50 @@ def make_chunk_info_for_rust_with_indices(
         # Convert the selector tuples to ones that only have slices i.e., `i: int` replaced by slice(i, i+1)
         out_selection_as_slices = selector_tuple_to_slice_selection(out_selection)
         chunk_selection_as_slices = selector_tuple_to_slice_selection(chunk_selection)
+
+        # Native vectorized (coordinate) indexing: a non-contiguous integer
+        # selection is kept as an index array by `make_slice_selection`. Such a
+        # single-advanced-axis gather (the CSR `data`/`indices` case, or a dense
+        # row gather) is coalesced into contiguous slice runs below so it serves
+        # natively through the ordinary slice pipeline. Higher-dimensional
+        # coordinate selections are not supported natively and fall back.
+        chunk_has_coords = any(
+            isinstance(s, np.ndarray) for s in chunk_selection_as_slices
+        )
+        out_has_coords = any(isinstance(s, np.ndarray) for s in out_selection_as_slices)
+        if chunk_has_coords or out_has_coords:
+            # Gather on ONE axis (1-D CSR data/indices, or N-D dense row gather):
+            # emit one pure-slice item per contiguous run so the pipeline parallelizes
+            # them and each takes the fast decode_into path. Restricted to the clean
+            # gather signature -- no dropped (integer) axes, and chunk/out/array
+            # dimensionalities all agree; anything else (int-drop, broadcast N-D vindex)
+            # falls back. None => not this pattern.
+            run_items = None
+            if (
+                allow_coords
+                and not drop_axes
+                and len(chunk_selection_as_slices)
+                == len(out_selection_as_slices)
+                == len(shape)
+            ):
+                run_items = _row_gather_run_items(
+                    chunk_selection_as_slices, out_selection_as_slices
+                )
+            if run_items is None:
+                raise UnsupportedVIndexingError(
+                    "coordinate indexing pattern not supported natively"
+                )
+            for chunk_sub, sub in run_items:
+                chunk_info_with_indices.append(
+                    ChunkItem(
+                        key=byte_getter.path,
+                        chunk_subset=chunk_sub,
+                        chunk_shape=chunk_spec.shape,
+                        subset=sub,
+                        shape=list(shape),
+                    )
+                )
+            continue
         # Because `chunk_selection_as_slices` contains only slices, certain types of vindex-ing are not going to be able to be processed by the zarrs pipeline.
         # Thus we get the shapes of the input selector and the the converted-to-slices selector to check if they differ.
         # If they differ, then the indexing operation is not supported because it is not describe-able as slices.
