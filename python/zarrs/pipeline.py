@@ -63,10 +63,13 @@ def get_codec_pipeline_impl(
             num_threads=config.get("threading.max_workers", None),
             direct_io=config.get("codec_pipeline.direct_io", False),
             # Reuse open file handles across partial reads (LRU); collapses per-read
-            # open/stat on sharded gathers. Counts toward ulimit -n, so keep it below
-            # the process's open-file limit. 0 disables. (zarrs FilesystemStore only.)
+            # open/stat on sharded gathers, which is a large win on network filesystems
+            # (Lustre/NFS). Opt-in (0 = disabled) like direct_io, because cached handles
+            # count toward the process open-file limit (ulimit -n). Enable with e.g.
+            # zarr.config.set({"codec_pipeline.file_handle_cache_size": 512}).
+            # (zarrs FilesystemStore only.)
             file_handle_cache_size=config.get(
-                "codec_pipeline.file_handle_cache_size", 512
+                "codec_pipeline.file_handle_cache_size", 0
             ),
         )
     except TypeError as e:
