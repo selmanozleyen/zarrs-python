@@ -296,37 +296,42 @@ impl CodecPipelineImpl {
             return Ok(());
         };
 
-        // Assemble partial decoders ahead of time and in parallel
-        let partial_chunk_items = chunk_descriptions
-            .iter()
-            .filter(|item| !(is_whole_chunk(item)))
-            .unique_by(|item| item.key.clone())
-            .collect::<Vec<_>>();
-        let mut partial_decoder_cache: HashMap<StoreKey, Arc<dyn ArrayPartialDecoderTraits>> =
-            HashMap::new();
-        if !partial_chunk_items.is_empty() {
-            let key_decoder_pairs =
-                iter_concurrent_limit!(chunk_concurrent_limit, partial_chunk_items, map, |item| {
-                    let storage_handle = Arc::new(StorageHandle::new(self.store.clone()));
-                    let input_handle = StoragePartialDecoder::new(storage_handle, item.key.clone());
-                    let partial_decoder = self
-                        .codec_chain
-                        .clone()
-                        .partial_decoder(
-                            Arc::new(input_handle),
-                            &item.shape,
-                            &self.data_type,
-                            &self.fill_value,
-                            &codec_options,
-                        )
-                        .map_codec_err()?;
-                    Ok((item.key.clone(), partial_decoder))
-                })
-                .collect::<PyResult<Vec<_>>>()?;
-            partial_decoder_cache.extend(key_decoder_pairs);
-        }
-
         py.detach(move || {
+            // Assemble partial decoders ahead of time and in parallel.
+            // Done INSIDE py.detach: constructing a partial decoder reads the chunk/shard
+            // index, which on a high-latency store blocks for a while. Holding the GIL
+            // across those reads stalls every other Python thread (e.g. dataloader
+            // prefetch); this only touches Rust state, so the GIL is not needed.
+            let partial_chunk_items = chunk_descriptions
+                .iter()
+                .filter(|item| !(is_whole_chunk(item)))
+                .unique_by(|item| item.key.clone())
+                .collect::<Vec<_>>();
+            let mut partial_decoder_cache: HashMap<StoreKey, Arc<dyn ArrayPartialDecoderTraits>> =
+                HashMap::new();
+            if !partial_chunk_items.is_empty() {
+                let key_decoder_pairs =
+                    iter_concurrent_limit!(chunk_concurrent_limit, partial_chunk_items, map, |item| {
+                        let storage_handle = Arc::new(StorageHandle::new(self.store.clone()));
+                        let input_handle =
+                            StoragePartialDecoder::new(storage_handle, item.key.clone());
+                        let partial_decoder = self
+                            .codec_chain
+                            .clone()
+                            .partial_decoder(
+                                Arc::new(input_handle),
+                                &item.shape,
+                                &self.data_type,
+                                &self.fill_value,
+                                &codec_options,
+                            )
+                            .map_codec_err()?;
+                        Ok((item.key.clone(), partial_decoder))
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                partial_decoder_cache.extend(key_decoder_pairs);
+            }
+
             // FIXME: the `decode_into` methods only support fixed length data types.
             // For variable length data types, need a codepath with non `_into` methods.
             // Collect all the subsets and copy into value on the Python side?
