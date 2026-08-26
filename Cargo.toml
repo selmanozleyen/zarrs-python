@@ -31,3 +31,10 @@ zarrs_object_store = "0.5.0" # object_store 0.12
 
 [profile.release]
 lto = true
+
+# The blosc block-dedup gate lives in the zarrs crate, not here, so the crate has to
+# come from a checkout rather than the registry. build_venv.sh places that checkout at
+# this path and refuses to build if it is missing -- a patch that silently resolved
+# from crates.io would build stock zarrs while the run claimed the branch.
+[patch.crates-io]
+zarrs = { path = "../zarrs-crate/zarrs" }
