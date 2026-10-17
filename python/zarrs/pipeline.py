@@ -34,6 +34,7 @@ from .utils import (
     UnsupportedVIndexingError,
     chunk_info_for_read,
     make_chunk_info_for_rust_with_indices,
+    sorted_rows_batch,
 )
 
 
@@ -227,12 +228,18 @@ class ZarrsCodecPipeline(CodecPipeline):
         # FIXME: Error if array is not in host memory
         if not out.dtype.isnative:
             raise RuntimeError("Non-native byte order not supported")
+        batch_info = list(batch_info)
+        # An unsorted index array on axis 0: read the rows in storage order, then scatter.
+        rows = sorted_rows_batch(batch_info)
         try:
             if self.impl is None:
                 raise UnsupportedMetadataError()
             self._raise_error_on_unsupported_batch_dtype(batch_info)
             chunks_desc = chunk_info_for_read(
-                batch_info, drop_axes, out.shape, self._inner_chunk_shape
+                rows[0] if rows else batch_info,
+                drop_axes,
+                out.shape,
+                self._inner_chunk_shape,
             )
         except FALLBACK_TO_ZARR_PYTHON:
             if self.python_impl is None:
@@ -241,12 +248,15 @@ class ZarrsCodecPipeline(CodecPipeline):
             return None
         else:
             out: NDArrayLike = out.as_ndarray_like()
+            target = out if rows is None else np.empty_like(out)
             await asyncio.to_thread(
                 self.impl.retrieve_chunk_items_and_apply_index,
                 chunks_desc.chunk_info_with_indices,
-                out,
+                target,
                 *_read_config(),
             )
+            if rows is not None:
+                out[rows[1]] = target
             return None
 
     async def read_runs(

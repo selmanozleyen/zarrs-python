@@ -406,6 +406,54 @@ def _chunk_unit_args(
     return pushes
 
 
+def sorted_rows_batch(batch_info: BatchInfo) -> tuple[list, np.ndarray] | None:
+    """The batch with axis 0 read in storage order, and the output row of each row read.
+
+    For an unsorted index array zarr groups the indices by chunk, keeps the caller's order
+    within each chunk, and carries that order as an output index array; the read path serves
+    neither. Each entry's indices are sorted here and written to output ranges of a temporary,
+    which the caller scatters afterwards. None unless axis 0 of every entry is an index array.
+    """
+    entries, positions, start = [], [], 0
+    ranges: dict[bytes, slice] = {}
+    for byte_getter, chunk_spec, chunk_sel, out_sel, is_complete in batch_info:
+        # An orthogonal read has a tuple of output selectors; a coordinate read, one array
+        # whose positions pair element for element with every index array of the chunk.
+        coordinate = isinstance(out_sel, np.ndarray)
+        out_axis = out_sel if coordinate else (out_sel[0] if isinstance(out_sel, tuple) and out_sel else None)
+        chunk = chunk_sel if isinstance(chunk_sel, tuple) else (chunk_sel,)
+        if not (
+            isinstance(out_axis, np.ndarray)
+            and out_axis.ndim == 1
+            and out_axis.dtype.kind in "iu"
+            and chunk
+            and isinstance(chunk[0], np.ndarray)
+            and chunk[0].shape == out_axis.shape
+        ):
+            return None
+        order = np.argsort(chunk[0], kind="stable")
+        rows = out_axis[order]
+        # Entries on other chunks of the trailing axes read the same rows: one range for all.
+        key = rows.tobytes()
+        if key not in ranges:
+            ranges[key] = slice(start, start + rows.size)
+            positions.append(rows)
+            start += rows.size
+        if coordinate:
+            chunk_rows = tuple(
+                s[order] if isinstance(s, np.ndarray) and s.shape == order.shape else s
+                for s in chunk
+            )
+            out_rows = ranges[key]
+        else:
+            chunk_rows = (chunk[0][order], *chunk[1:])
+            out_rows = (ranges[key], *out_sel[1:])
+        entries.append((byte_getter, chunk_spec, chunk_rows, out_rows, is_complete))
+    if not entries:
+        return None
+    return entries, np.concatenate(positions)
+
+
 def chunk_info_for_read(
     batch_info: BatchInfo,
     drop_axes: tuple[int, ...],
