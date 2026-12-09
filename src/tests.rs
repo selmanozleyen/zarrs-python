@@ -30,39 +30,6 @@ fn test_nparray_to_unsafe_cell_slice_empty() -> PyResult<()> {
     })
 }
 
-/// The raw path copies stored bytes verbatim, so it needs them in this machine's order.
-#[test]
-fn test_raw_is_refused_for_a_foreign_byte_order() {
-    let meta = |inner: &str| {
-        format!(
-            r#"{{"codecs":[{{"name":"sharding_indexed","configuration":{{"codecs":[{inner}]}}}}]}}"#
-        )
-    };
-    let bytes_with = |endian: &str| {
-        meta(&format!(
-            r#"{{"name":"bytes","configuration":{{"endian":"{endian}"}}}}"#
-        ))
-    };
-
-    assert_eq!(
-        crate::inner_chunk_is_raw(&bytes_with("little")),
-        cfg!(target_endian = "little")
-    );
-    assert_eq!(
-        crate::inner_chunk_is_raw(&bytes_with("big")),
-        cfg!(target_endian = "big")
-    );
-    // No `endian` means little.
-    assert_eq!(
-        crate::inner_chunk_is_raw(&meta(r#"{"name":"bytes"}"#)),
-        cfg!(target_endian = "little")
-    );
-    assert!(!crate::inner_chunk_is_raw(&meta(
-        r#"{"name":"bytes"},{"name":"crc32c"}"#
-    )));
-    assert!(!crate::inner_chunk_is_raw(&meta(r#"{"configuration":{}}"#)));
-}
-
 /// Each item's boxes as (chunk box start, chunk box shape, output box start).
 #[allow(clippy::type_complexity)]
 fn boxes_of(handle: &crate::chunk_item::ChunkItems) -> Vec<(String, Vec<(Vec<u64>, Vec<u64>, Vec<u64>)>)> {
@@ -181,19 +148,6 @@ fn test_push_runs_splits_runs_per_shard_in_one_call() -> PyResult<()> {
         );
         Ok(())
     })
-}
-
-/// An unsharded `bytes`-only array is raw too; a compressed one is not.
-#[test]
-fn test_unsharded_bytes_is_raw() {
-    let meta = |codecs: &str| format!(r#"{{"codecs":[{codecs}]}}"#);
-    assert_eq!(
-        crate::inner_chunk_is_raw(&meta(r#"{"name":"bytes"}"#)),
-        cfg!(target_endian = "little")
-    );
-    assert!(!crate::inner_chunk_is_raw(&meta(
-        r#"{"name":"bytes"},{"name":"zstd"}"#
-    )));
 }
 
 /// Few runs, or long ones, are read as byte ranges; many short ones read the whole chunk.

@@ -27,8 +27,6 @@ struct Level {
 pub(crate) struct ShardInfo {
     /// Outermost first; empty when not sharded.
     levels: Vec<Level>,
-    /// The innermost chunk shape, `None` when not sharded.
-    pub subchunk_shape: Option<ChunkShape>,
     /// The codecs that decode an innermost chunk.
     pub inner_chain: Arc<CodecChainBound>,
 }
@@ -63,12 +61,15 @@ impl ShardInfo {
             levels.push(step.0);
             current = step.1;
         }
-        let subchunk_shape = levels.last().map(|level| level.subchunk_shape.clone());
         Some(Self {
             levels,
-            subchunk_shape,
             inner_chain: current,
         })
+    }
+
+    /// The innermost chunk shape, `None` when not sharded.
+    pub fn subchunk_shape(&self) -> Option<&ChunkShape> {
+        self.levels.last().map(|level| &level.subchunk_shape)
     }
 
     pub fn depth(&self) -> usize {

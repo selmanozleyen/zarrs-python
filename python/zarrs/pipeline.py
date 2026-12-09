@@ -16,7 +16,7 @@ from zarr.core.config import config
 from zarr.core.metadata import ArrayMetadata, ArrayV2Metadata, ArrayV3Metadata
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Iterable, Iterator
     from typing import Self
 
     from zarr.abc.store import ByteGetter, ByteSetter, Store
@@ -42,10 +42,6 @@ class UnsupportedDataTypeError(Exception):
 
 
 class UnsupportedMetadataError(Exception):
-    pass
-
-
-class UnsupportedRangeReadError(Exception):
     pass
 
 
@@ -232,7 +228,7 @@ class ZarrsCodecPipeline(CodecPipeline):
             if self.impl is None:
                 raise UnsupportedMetadataError()
             self._raise_error_on_unsupported_batch_dtype(batch_info)
-            chunks_desc = chunk_info_for_read(
+            items = chunk_info_for_read(
                 batch_info, drop_axes, out.shape, self._inner_chunk_shape
             )
         except FALLBACK_TO_ZARR_PYTHON:
@@ -244,7 +240,7 @@ class ZarrsCodecPipeline(CodecPipeline):
             out: NDArrayLike = out.as_ndarray_like()
             await asyncio.to_thread(
                 self.impl.retrieve_chunk_items_and_apply_index,
-                chunks_desc.chunk_info_with_indices,
+                items,
                 out,
                 *_read_config(),
             )
@@ -259,42 +255,22 @@ class ZarrsCodecPipeline(CodecPipeline):
         **kwargs: Any,
     ) -> None:
         """Read the product of runs on every axis into `out`, or defer to zarr's default."""
-        buffer = out.as_ndarray_like() if hasattr(out, "as_ndarray_like") else out
-        try:
-            read = self.plan_runs(store_path, metadata, runs, buffer)
-        except UnsupportedRangeReadError:
-            await super().read_runs(store_path, metadata, runs, out, **kwargs)
-            return
-        await asyncio.to_thread(read)
-
-    def plan_runs(
-        self,
-        store_path: StorePath,
-        metadata: ArrayMetadata,
-        runs: tuple[tuple[np.ndarray, np.ndarray], ...],
-        out: np.ndarray,
-    ) -> Callable[[], None]:
-        """Check the read now and return a call that does it.
-
-        Raises `UnsupportedRangeReadError`, before anything is read, for an array not served.
-        """
+        out_array = out.as_ndarray_like() if hasattr(out, "as_ndarray_like") else out
         inner = self._inner_chunk_shape
         grid = getattr(metadata, "chunk_grid", None)
         shape = tuple(int(v) for v in metadata.shape)
+        dtype = metadata.dtype.to_native_dtype()
         if (
             self.impl is None
             or inner is None
             or not shape
             or not hasattr(grid, "chunk_shape")
+            or dtype.kind in {"V", "S", "U", "M", "m", "O", "T"}
+            or not dtype.isnative
+            or not out_array.flags.c_contiguous
         ):
-            raise UnsupportedRangeReadError(
-                "a chunked array with a regular grid is needed"
-            )
-        dtype = metadata.dtype.to_native_dtype()
-        if dtype.kind in {"V", "S", "U", "M", "m", "O", "T"} or not dtype.isnative:
-            raise UnsupportedRangeReadError(f"dtype {dtype} is not served")
-        if not out.flags.c_contiguous:
-            raise UnsupportedRangeReadError("out must be C contiguous")
+            await super().read_runs(store_path, metadata, runs, out, **kwargs)
+            return
         if len(runs) != len(shape):
             raise ValueError(
                 f"one (starts, lengths) pair per axis is needed: {len(runs)} for {len(shape)}"
@@ -310,11 +286,8 @@ class ZarrsCodecPipeline(CodecPipeline):
                 raise IndexError(
                     f"a run falls outside axis {axis}, which has {size} elements"
                 )
-        want = tuple(int(lengths.sum()) for _, lengths in runs)
-        if out.shape != want or out.dtype != dtype:
-            raise ValueError(
-                f"out must be a {dtype} array of shape {want}, not {out.dtype} {out.shape}"
-            )
+        if out_array.dtype != dtype:
+            raise ValueError(f"out must be a {dtype} array, not {out_array.dtype}")
         shard_shape = [int(v) for v in grid.chunk_shape]
         ids = [
             _shards_touched(starts, lengths, size)
@@ -324,25 +297,22 @@ class ZarrsCodecPipeline(CodecPipeline):
             (store_path / metadata.encode_chunk_key(c)).path
             for c in itertools.product(*(i.tolist() for i in ids))
         ]
-        knobs = _read_config()
-        impl = self.impl
-
-        def read() -> None:
-            if not out.size:
-                return
-            handle = ChunkItems()
-            # One call for every shard: Rust splits the runs per shard and per inner chunk.
-            handle.push_runs(
-                keys,
-                ids,
-                [starts for starts, _ in runs],
-                [lengths for _, lengths in runs],
-                shard_shape,
-                list(inner or shard_shape),
-            )
-            impl.retrieve_chunk_items_and_apply_index(handle, out, *knobs)
-
-        return read
+        handle = ChunkItems()
+        # One call for every shard: Rust splits the runs per shard and per inner chunk.
+        handle.push_runs(
+            keys,
+            ids,
+            [starts for starts, _ in runs],
+            [lengths for _, lengths in runs],
+            shard_shape,
+            list(inner or shard_shape),
+        )
+        await asyncio.to_thread(
+            self.impl.retrieve_chunk_items_and_apply_index,
+            handle,
+            out_array,
+            *_read_config(),
+        )
 
     async def write(
         self,
