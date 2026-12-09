@@ -3,7 +3,7 @@ use std::sync::Arc;
 use pyo3::{PyErr, exceptions::PyRuntimeError};
 use zarrs::{
     filesystem::{FilesystemStore, FilesystemStoreOptions},
-    storage::SyncReadableWritableListableStorage,
+    storage::SyncReadableWritableListableStorage as ReadableWritableListableStorage,
 };
 
 use crate::utils::PyErrExt;
@@ -31,10 +31,10 @@ impl FilesystemStoreConfig {
     }
 }
 
-impl TryInto<SyncReadableWritableListableStorage> for &FilesystemStoreConfig {
+impl TryInto<ReadableWritableListableStorage> for &FilesystemStoreConfig {
     type Error = PyErr;
 
-    fn try_into(self) -> Result<SyncReadableWritableListableStorage, Self::Error> {
+    fn try_into(self) -> Result<ReadableWritableListableStorage, Self::Error> {
         let store = Arc::new(
             FilesystemStore::new_with_options(self.root.clone(), self.opts.clone())
                 .map_py_err::<PyRuntimeError>()?,

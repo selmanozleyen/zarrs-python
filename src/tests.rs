@@ -184,8 +184,14 @@ fn test_gather_pieces_copies_a_box() {
     let mut out = vec![0u8; 10];
     // A 2 x 5 output taking the box at columns 2..4.
     let (top, bottom) = out.split_at_mut(5);
-    crate::utils::gather_pieces(&scratch, &[5, 9], 2, &mut [&mut top[2..4], &mut bottom[2..4]], 1)
-        .expect("in bounds");
+    crate::utils::gather_pieces(
+        &scratch,
+        &[5, 9],
+        2,
+        &mut [&mut top[2..4], &mut bottom[2..4]],
+        1,
+    )
+    .expect("in bounds");
     assert_eq!(out, vec![0, 0, 5, 6, 0, 0, 0, 9, 10, 0]);
 
     // Whole rows 1..3 are one run of 8, spilling across two output rows.
@@ -283,4 +289,3 @@ fn test_push_runs_splits_runs_per_shard_in_one_call() -> PyResult<()> {
         Ok(())
     })
 }
-
