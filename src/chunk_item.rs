@@ -35,17 +35,9 @@ pub(crate) struct ChunkItem {
     pub shape: Vec<NonZeroU64>,
     pub num_elements: u64,
     pub array_shape: Vec<NonZeroU64>,
-    /// Element offsets into the decoded inner chunk, each the start of a run of `run_len`.
-    /// `None` for a write item.
-    pub coords: Option<Arc<[u64]>>,
-    pub run_len: u64,
-    /// `(axis-0 extent, row stride)` of the inner chunk `coords` were built against.
-    pub claimed_inner: (u64, u64),
-    /// The flat output element offset of each coordinate's run; `subset` is then unused.
-    pub out_offsets: Option<Arc<[u64]>>,
-    /// When the item is one whole inner chunk landing as one box of the output, that box:
-    /// the chunk can be decoded straight into it.
-    pub out_box: Option<ArraySubset>,
+    /// What a read takes from the inner chunk: `(box of the inner chunk, box of the output)`
+    /// pairs of equal shape. Empty for a write item.
+    pub boxes: Arc<[(ArraySubset, ArraySubset)]>,
 }
 
 #[gen_stub_pymethods]
@@ -80,11 +72,7 @@ impl ChunkItem {
             shape: chunk_shape_nonzero_u64,
             num_elements,
             array_shape: shape_nonzero_u64,
-            coords: None,
-            run_len: 1,
-            claimed_inner: (0, 0),
-            out_offsets: None,
-            out_box: None,
+            boxes: Arc::from([]),
         })
     }
 }
@@ -320,10 +308,7 @@ struct BoxLayout {
     key: StoreKey,
     shard_shape: Vec<u64>,
     inner: Vec<u64>,
-    in_strides: Vec<u64>,
-    out_strides: Vec<u64>,
     num_elements: u64,
-    claimed_inner: (u64, u64),
     array_shape: Vec<NonZeroU64>,
     shape: Vec<NonZeroU64>,
 }
@@ -337,25 +322,13 @@ impl BoxLayout {
     ) -> PyResult<Self> {
         Ok(Self {
             key: StoreKey::new(key.to_string()).map_py_err::<PyValueError>()?,
-            in_strides: c_strides(&inner),
-            out_strides: c_strides(&out_shape),
             num_elements: shard_shape.iter().product(),
-            claimed_inner: (inner[0], inner[1..].iter().product()),
             array_shape: to_nonzero_u64_vec(out_shape)?,
             shape: to_nonzero_u64_vec(shard_shape.clone())?,
             shard_shape,
             inner,
         })
     }
-}
-
-/// C-order element strides of `shape`.
-fn c_strides(shape: &[u64]) -> Vec<u64> {
-    let mut strides = vec![1u64; shape.len()];
-    for k in (0..shape.len().saturating_sub(1)).rev() {
-        strides[k] = strides[k + 1] * shape[k + 1];
-    }
-    strides
 }
 
 /// One axis's runs from numpy `(lo, len, out)` arrays; see `split_runs`.
@@ -435,10 +408,9 @@ impl ChunkItems {
         }
     }
 
-    /// The items of one inner chunk of a box: one per last-axis run length, whose coordinates
-    /// are every run of that length in the chunk and whose `out_offsets` say where each lands.
+    /// The item of one inner chunk of a box: the product of every axis's pieces, each a box
+    /// of the inner chunk and the box of the output it lands in.
     fn push_inner_chunk(&mut self, layout: &BoxLayout, chunk: &[&(u64, Vec<Piece>)]) {
-        let last = chunk.len() - 1;
         let origin: Vec<u64> = chunk
             .iter()
             .zip(&layout.inner)
@@ -450,96 +422,39 @@ impl ChunkItems {
             .zip(&layout.shard_shape)
             .map(|((o, e), s)| *o..(*o + *e).min(*s))
             .collect();
-        // One piece spanning the whole inner chunk on every axis: the chunk lands as one box,
-        // so it is one run of the whole chunk, written over that box in C order.
-        let whole = chunk.iter().zip(&origin).zip(&layout.inner).all(|(((_, pieces), o), e)| {
-            matches!(pieces.as_slice(), [(lo, hi, _)] if *lo == *o && *hi == *o + *e)
+        let mut product: Vec<(Vec<std::ops::Range<u64>>, Vec<u64>)> = vec![(Vec::new(), Vec::new())];
+        for ((_, pieces), o) in chunk.iter().zip(&origin) {
+            product = product
+                .into_iter()
+                .flat_map(|(ranges, starts)| {
+                    pieces.iter().map(move |&(lo, hi, out)| {
+                        let mut ranges = ranges.clone();
+                        ranges.push(lo - o..hi - o);
+                        let mut starts = starts.clone();
+                        starts.push(out);
+                        (ranges, starts)
+                    })
+                })
+                .collect();
+        }
+        let boxes = product
+            .into_iter()
+            .map(|(ranges, starts)| {
+                let shape: Vec<u64> = ranges.iter().map(|r| r.end - r.start).collect();
+                let out_box = ArraySubset::new_with_start_shape(starts, shape)
+                    .expect("one start and one extent per axis");
+                (ArraySubset::new_with_ranges(&ranges), out_box)
+            })
+            .collect();
+        self.items.push(ChunkItem {
+            key: layout.key.clone(),
+            chunk_subset: ArraySubset::new_with_ranges(&inner_box),
+            subset: ArraySubset::new_with_shape(vec![0; chunk.len()]),
+            shape: layout.shape.clone(),
+            num_elements: layout.num_elements,
+            array_shape: layout.array_shape.clone(),
+            boxes,
         });
-        if whole {
-            let out_box = ArraySubset::new_with_start_shape(
-                chunk
-                    .iter()
-                    .map(|(_, pieces)| pieces[0].2)
-                    .collect::<Vec<u64>>(),
-                layout.inner.clone(),
-            )
-            .expect("one start and one extent per axis");
-            self.items.push(ChunkItem {
-                key: layout.key.clone(),
-                chunk_subset: ArraySubset::new_with_ranges(&inner_box),
-                subset: out_box.clone(),
-                shape: layout.shape.clone(),
-                num_elements: layout.num_elements,
-                array_shape: layout.array_shape.clone(),
-                coords: Some(vec![0].into()),
-                run_len: layout.inner.iter().product(),
-                claimed_inner: layout.claimed_inner,
-                out_offsets: None,
-                out_box: Some(out_box),
-            });
-            return;
-        }
-        // Trailing axes the chunk covers whole, and the output holds whole, are contiguous in
-        // both: they fold into the run, so the run axis is the last one that does not.
-        let mut run_axis = last;
-        while run_axis > 0 && {
-            let extent = layout.inner[run_axis];
-            matches!(chunk[run_axis].1.as_slice(),
-                [(lo, hi, 0)] if *lo == origin[run_axis] && *hi == *lo + extent)
-                && layout.array_shape[run_axis].get() == extent
-        } {
-            run_axis -= 1;
-        }
-        let folded: u64 = layout.inner[run_axis + 1..].iter().product();
-        // `(inner offset, output offset)` of each row: every element of the axes before it.
-        let mut rows = vec![(0u64, 0u64)];
-        for k in 0..run_axis {
-            let mut next = Vec::new();
-            for &(io, oo) in &rows {
-                for &(lo, hi, out) in &chunk[k].1 {
-                    for e in 0..hi - lo {
-                        next.push((
-                            io + (lo - origin[k] + e) * layout.in_strides[k],
-                            oo + (out + e) * layout.out_strides[k],
-                        ));
-                    }
-                }
-            }
-            rows = next;
-        }
-        let mut by_len: std::collections::BTreeMap<u64, Vec<(u64, u64)>> =
-            std::collections::BTreeMap::new();
-        for &(lo, hi, out) in &chunk[run_axis].1 {
-            by_len.entry((hi - lo) * folded).or_default().push((
-                (lo - origin[run_axis]) * layout.in_strides[run_axis],
-                out * layout.out_strides[run_axis],
-            ));
-        }
-        for (run_len, runs) in by_len {
-            let mut coords = Vec::with_capacity(rows.len() * runs.len());
-            let mut offsets = Vec::with_capacity(rows.len() * runs.len());
-            let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(rows.len() * runs.len());
-            for &(io, oo) in &rows {
-                pairs.extend(runs.iter().map(|&(lo, out)| (io + lo, oo + out)));
-            }
-            // In chunk order, so neighbouring runs merge into one read or one copy.
-            pairs.sort_unstable_by_key(|&(coord, _)| coord);
-            coords.extend(pairs.iter().map(|p| p.0));
-            offsets.extend(pairs.iter().map(|p| p.1));
-            self.items.push(ChunkItem {
-                key: layout.key.clone(),
-                chunk_subset: ArraySubset::new_with_ranges(&inner_box),
-                subset: ArraySubset::new_with_shape(vec![0; chunk.len()]),
-                shape: layout.shape.clone(),
-                num_elements: layout.num_elements,
-                array_shape: layout.array_shape.clone(),
-                coords: Some(coords.into()),
-                run_len,
-                claimed_inner: layout.claimed_inner,
-                out_offsets: Some(offsets.into()),
-                out_box: None,
-            });
-        }
     }
 }
 

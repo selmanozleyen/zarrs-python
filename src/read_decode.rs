@@ -1,5 +1,4 @@
 //! Reading and decoding the innermost chunks of one call, concurrently.
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,9 +9,10 @@ use pyo3::types::PyAnyMethods;
 use pyo3::{PyResult, Python};
 use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::array::{
-    ArrayBytesFixedDisjointView, ArrayBytesTarget, ArraySubset, ArrayToBytesCodecDecodeIntoExt,
+    ArrayBytes, ArrayBytesFixedDisjointView, ArrayBytesTarget, ArraySubset, ArrayToBytesCodecDecodeIntoExt,
     CodecOptions, CowBytes, FillValue, Resources, ravel_indices,
 };
+use zarrs::array::chunk_grid::api::iterators::ContiguousLinearisedIndices;
 use zarrs::storage::byte_range::ByteRange;
 use zarrs::storage::{MaybeBytes, StoreKey, SyncReadableStorage as ReadableStorage};
 
@@ -21,9 +21,7 @@ use crate::chunk_item::ChunkItem;
 use crate::shard_index::{ShardDecoder, ShardInfo};
 use zarrs::array::codec::api::ByteIntervalPartialDecoder;
 
-use crate::utils::{
-    PyCodecErrExt as _, PyErrExt as _, coord_runs, gather, gather_pieces, key_partial_decoder,
-};
+use crate::utils::{PyCodecErrExt as _, PyErrExt as _, key_partial_decoder};
 
 /// The per-array state a decode needs, shared by every job of a call.
 struct JobContext {
@@ -119,26 +117,8 @@ impl CodecPipelineImpl {
         };
 
         let located = self.locate_chunks(shard, items, &ctx)?;
-
-        let disjoint = DisjointBytes::new(output, output_len);
-        let (jobs, absent) = if let Some(jobs) = box_jobs(&located, output, output_len, &ctx)? {
-            (jobs, Vec::new())
-        } else {
-            let (jobs, absent) = carve(&disjoint, &located, element_size, &ctx)?;
-            // The output is `np.empty`, so a byte no job owns would be returned uninitialised.
-            if disjoint.covered() != output_len {
-                return Err(PyRuntimeError::new_err(format!(
-                    "the batch covers {} of {output_len} output bytes; the rest would be \
-                     returned uninitialised",
-                    disjoint.covered()
-                )));
-            }
-            (jobs, absent)
-        };
-
-        for piece in absent {
-            fill(piece, &self.fill_value, element_size).map_py_err::<PyRuntimeError>()?;
-        }
+        prove_boxes(&located, output_len, element_size)?;
+        let jobs = jobs(&located, output, &ctx)?;
         if jobs.is_empty() {
             return Ok(());
         }
@@ -322,7 +302,6 @@ impl CodecPipelineImpl {
         let mut decoders = CallDecoders::default();
 
         for item in items {
-            coords_of(item)?;
             let start = item.chunk_subset.start().to_vec();
             located.push((item, self.locate(shard, item, &start, ctx, &mut decoders)?));
         }
@@ -330,348 +309,8 @@ impl CodecPipelineImpl {
     }
 }
 
-/// The disjoint output pieces one item writes, in the order its coordinates fill them: offset
-/// order for a box, coordinate order for runs with their own output offsets.
-fn output_pieces(item: &ChunkItem, element_size: usize) -> PyResult<Vec<(usize, usize)>> {
-    if let Some(offsets) = &item.out_offsets {
-        let too_large =
-            || PyRuntimeError::new_err(format!("{}: output offset too large", item.key));
-        let width = usize::try_from(item.run_len)
-            .ok()
-            .and_then(|r| r.checked_mul(element_size))
-            .ok_or_else(too_large)?;
-        // Runs that land back to back in the output share one piece; the gather fills pieces
-        // in coordinate order, so where one ends is where the next begins.
-        let mut pieces: Vec<(usize, usize)> = Vec::new();
-        for &at in offsets.iter() {
-            let at = usize::try_from(at)
-                .ok()
-                .and_then(|at| at.checked_mul(element_size))
-                .ok_or_else(too_large)?;
-            match pieces.last_mut() {
-                Some((start, len)) if *start + *len == at => *len += width,
-                _ => pieces.push((at, width)),
-            }
-        }
-        return Ok(pieces);
-    }
-    let full: Vec<u64> = item.array_shape.iter().map(|d| d.get()).collect();
-    let start = item.subset.start();
-    let shape = item.subset.shape();
-    if start.len() != full.len() || shape.len() != full.len() {
-        return Err(PyRuntimeError::new_err(format!(
-            "{}: subset {} does not match an output of {full:?}",
-            item.key, item.subset
-        )));
-    }
-    box_pieces(item, &item.subset, &full, element_size)
-}
-
-fn box_pieces(
-    item: &ChunkItem,
-    subset: &ArraySubset,
-    full: &[u64],
-    element_size: usize,
-) -> PyResult<Vec<(usize, usize)>> {
-    let runs = subset
-        .contiguous_linearised_indices(full)
-        .map_err(|e| PyRuntimeError::new_err(format!("{}: {e}", item.key)))?;
-    let width = usize::try_from(runs.contiguous_elements())
-        .ok()
-        .and_then(|r| r.checked_mul(element_size))
-        .ok_or_else(|| {
-            PyRuntimeError::new_err(format!("{}: output run too large to address", item.key))
-        })?;
-    runs.iter()
-        .map(|(index, _)| {
-            usize::try_from(index)
-                .ok()
-                .and_then(|i| i.checked_mul(element_size))
-                .map(|at| (at, width))
-                .ok_or_else(|| {
-                    PyRuntimeError::new_err(format!(
-                        "{}: output offset too large to address",
-                        item.key
-                    ))
-                })
-        })
-        .collect()
-}
-
-fn carve<'a>(
-    output: &'a DisjointBytes<'a>,
-    located: &[(&'a ChunkItem, Option<ByteRange>)],
-    element_size: usize,
-    ctx: &'a JobContext,
-) -> PyResult<(Vec<Job<'a>>, Vec<&'a mut [u8]>)> {
-    // Pass 1: what each item needs, and the element-count agreement. Nothing is vended yet.
-    let mut plan: Vec<(usize, Vec<(usize, usize)>)> = Vec::with_capacity(located.len());
-    // `decode_shape` is empty for an empty unsharded batch; the caller's coverage check reports it.
-    if located.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let real_inner = (
-        ctx.decode_shape[0].get(),
-        ctx.decode_shape[1..]
-            .iter()
-            .map(|d| d.get())
-            .product::<u64>(),
-    );
-    for (i, (item, _)) in located.iter().enumerate() {
-        let coords = coords_of(item)?;
-        // The coordinates are only right against the inner chunk they were built for.
-        if item.claimed_inner != real_inner {
-            return Err(PyRuntimeError::new_err(format!(
-                "{} was described against an inner chunk of split {} and row stride {}, but \
-                 this array decodes {} by {}; its coordinates would address the wrong elements",
-                item.key, item.claimed_inner.0, item.claimed_inner.1, real_inner.0, real_inner.1,
-            )));
-        }
-        let wanted = match &item.out_offsets {
-            Some(offsets) if offsets.len() == coords.len() => {
-                (offsets.len() as u64).checked_mul(item.run_len)
-            }
-            Some(_) => None,
-            None => Some(item.subset.num_elements()),
-        };
-        if (coords.len() as u64).checked_mul(item.run_len) != wanted {
-            return Err(PyRuntimeError::new_err(format!(
-                "{} wants {} coordinates of {} elements but its output subset holds {}",
-                item.key,
-                coords.len(),
-                item.run_len,
-                item.subset.num_elements()
-            )));
-        }
-        plan.push((i, output_pieces(item, element_size)?));
-    }
-
-    // Pass 2: vend every piece of every item in ascending output order.
-    let mut vend: Vec<(usize, usize, usize, usize)> = plan
-        .iter()
-        .flat_map(|(i, pieces)| {
-            pieces
-                .iter()
-                .enumerate()
-                .map(move |(j, &(at, len))| (at, len, *i, j))
-        })
-        .collect();
-    vend.sort_unstable_by_key(|&(at, _, _, _)| at);
-    // Slot `j` of item `i`: a scattered item's pieces are vended out of address order.
-    let mut slots: Vec<Vec<Option<&'a mut [u8]>>> = plan
-        .iter()
-        .map(|(_, pieces)| (0..pieces.len()).map(|_| None).collect())
-        .collect();
-    for (at, len, i, j) in vend {
-        let Some(piece) = output.take(at, len) else {
-            return Err(PyRuntimeError::new_err(format!(
-                "{} claims output bytes {at}..{}, which run backwards into a piece already \
-                 handed out or past the buffer",
-                located[i].0.key,
-                at.saturating_add(len)
-            )));
-        };
-        slots[i][j] = Some(piece);
-    }
-    let mut taken: Vec<Vec<&'a mut [u8]>> = slots
-        .into_iter()
-        .map(|item| {
-            item.into_iter()
-                .map(|p| p.expect("every piece is vended or refused"))
-                .collect()
-        })
-        .collect();
-
-    let mut jobs: Vec<Job<'a>> = Vec::with_capacity(located.len());
-    let mut absent: Vec<&'a mut [u8]> = Vec::new();
-    let mut by_chunk: HashMap<(StoreKey, u64, u64), usize> = HashMap::new();
-    // Queued in output order, so on high-latency storage chunks arrive roughly as wanted.
-    let mut order: Vec<usize> = (0..located.len()).collect();
-    order.sort_by_key(|&i| output_offset(located[i].0));
-    for i in order {
-        let (item, range) = &located[i];
-        let pieces = std::mem::take(&mut taken[i]);
-        match range {
-            // Uncompressed: read each run as its own byte range, if that is few reads.
-            Some(range)
-                if ctx.raw && read_runs_raw(coords_of(item)?, item.run_len, element_size) =>
-            {
-                raw_row_jobs(
-                    item,
-                    *range,
-                    pieces,
-                    coords_of(item)?,
-                    element_size,
-                    ctx,
-                    &mut jobs,
-                )?;
-            }
-            Some(range) => {
-                let coords = coords_of(item)?;
-                // Items on the same chunk share one read and decode.
-                let chunk = (item.key.clone(), range.start(0), range.length(0));
-                if let Some(&j) = by_chunk.get(&chunk) {
-                    jobs[j].shared.push(Part {
-                        out: pieces,
-                        coords,
-                        run_len: item.run_len,
-                    });
-                    continue;
-                }
-                by_chunk.insert(chunk, jobs.len());
-                CHUNK_JOBS.fetch_add(1, Ordering::Relaxed);
-                jobs.push(Job {
-                    key: item.key.clone(),
-                    range: *range,
-                    raw: false,
-                    out: pieces,
-                    coords,
-                    run_len: item.run_len,
-                    shared: Vec::new(),
-                    ctx,
-                    direct: item.out_box.as_ref().map(|_| (output.slice, *item)),
-                });
-            }
-            None => absent.extend(pieces),
-        }
-    }
-    Ok((jobs, absent))
-}
-
-/// When every item is one whole inner chunk landing as one box of the output, a job per box
-/// with no pieces: the boxes are proved inside the output, pairwise disjoint and covering it,
-/// box by box, instead of handing out every row. `None` if any item is not such a box.
-fn box_jobs<'a>(
-    located: &[(&'a ChunkItem, Option<ByteRange>)],
-    output: UnsafeCellSlice<'a, u8>,
-    output_len: usize,
-    ctx: &'a JobContext,
-) -> PyResult<Option<Vec<Job<'a>>>> {
-    let Some((first, _)) = located.first() else {
-        return Ok(None);
-    };
-    if located.iter().any(|(item, _)| item.out_box.is_none()) {
-        return Ok(None);
-    }
-    let bad = |message: String| PyRuntimeError::new_err(message);
-    let shape: Vec<u64> = first.array_shape.iter().map(|d| d.get()).collect();
-    let mut boxes: Vec<(Vec<u64>, Vec<u64>)> = Vec::with_capacity(located.len());
-    let mut total = 0u64;
-    for (item, _) in located {
-        let out_box = item.out_box.as_ref().expect("checked above");
-        let end = out_box.end_exc();
-        if item.array_shape != first.array_shape
-            || end.len() != shape.len()
-            || end.iter().zip(&shape).any(|(e, s)| e > s)
-        {
-            return Err(bad(format!(
-                "{}: output box {out_box} is outside {shape:?}",
-                item.key
-            )));
-        }
-        total += out_box.num_elements();
-        boxes.push((out_box.start().to_vec(), end.to_vec()));
-    }
-    if usize::try_from(total)
-        .ok()
-        .and_then(|t| t.checked_mul(ctx.element_size))
-        != Some(output_len)
-    {
-        return Err(bad(format!(
-            "the boxes hold {total} elements, the output {output_len} bytes"
-        )));
-    }
-    // Disjoint, by a sweep along axis 0: only boxes still open there can overlap the next.
-    let mut order: Vec<usize> = (0..boxes.len()).collect();
-    order.sort_unstable_by_key(|&i| boxes[i].0[0]);
-    let mut open: Vec<usize> = Vec::new();
-    for &i in &order {
-        open.retain(|&j| boxes[j].1[0] > boxes[i].0[0]);
-        if let Some(&j) = open.iter().find(|&&j| {
-            (0..shape.len()).all(|k| boxes[i].0[k] < boxes[j].1[k] && boxes[j].0[k] < boxes[i].1[k])
-        }) {
-            return Err(bad(format!(
-                "{} and {} write overlapping output boxes",
-                located[i].0.key, located[j].0.key
-            )));
-        }
-        open.push(i);
-    }
-    // Disjoint, inside, and as many elements as the output: every byte is written exactly once.
-    let mut jobs = Vec::with_capacity(located.len());
-    order.sort_by_key(|&i| output_offset(located[i].0));
-    if ctx.raw {
-        let present = located.iter().filter(|(_, range)| range.is_some()).count();
-        RAW_JOBS.fetch_add(present as u64, Ordering::Relaxed);
-    }
-    for i in order {
-        let (item, range) = &located[i];
-        match range {
-            Some(range) => jobs.push(Job {
-                key: item.key.clone(),
-                range: *range,
-                // Uncompressed: the read is the chunk's bytes, copied straight into the box.
-                raw: ctx.raw,
-                out: Vec::new(),
-                coords: coords_of(item)?,
-                run_len: item.run_len,
-                shared: Vec::new(),
-                ctx,
-                direct: Some((output, *item)),
-            }),
-            None => fill_box(output, item, ctx).map_py_err::<PyRuntimeError>()?,
-        }
-    }
-    Ok(Some(jobs))
-}
-
-/// Copy one whole uncompressed inner chunk's bytes straight into its box of the output.
-fn copy_into_box(
-    bytes: &[u8],
-    output: UnsafeCellSlice<'_, u8>,
-    item: &ChunkItem,
-    ctx: &JobContext,
-) -> Result<(), String> {
-    let out_box = item
-        .out_box
-        .as_ref()
-        .ok_or("a direct job needs an output box")?;
-    let array_shape: Vec<u64> = item.array_shape.iter().map(|d| d.get()).collect();
-    let mut view = unsafe {
-        // SAFETY: as for `decode_into_box`: the box is this job's alone.
-        ArrayBytesFixedDisjointView::new(output, ctx.element_size, &array_shape, out_box.clone())
-            .map_err(|e| e.to_string())?
-    };
-    view.copy_from_slice(bytes).map_err(|e| e.to_string())
-}
-
-/// Write the fill value over one item's output box.
-fn fill_box(
-    output: UnsafeCellSlice<'_, u8>,
-    item: &ChunkItem,
-    ctx: &JobContext,
-) -> Result<(), String> {
-    let out_box = item
-        .out_box
-        .as_ref()
-        .ok_or("filling a box needs an output box")?;
-    let array_shape: Vec<u64> = item.array_shape.iter().map(|d| d.get()).collect();
-    let mut view = unsafe {
-        // SAFETY: as for `decode_into_box`: the box is this job's alone.
-        ArrayBytesFixedDisjointView::new(output, ctx.element_size, &array_shape, out_box.clone())
-            .map_err(|e| e.to_string())?
-    };
-    view.fill(ctx.fill_value.as_ne_bytes())
-        .map_err(|e| e.to_string())
-}
-
 pub(crate) static RAW_JOBS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CHUNK_JOBS: AtomicU64 = AtomicU64::new(0);
-
-/// How many reads this chunk's rows become once consecutive ones are merged.
-pub(crate) fn raw_runs(coords: &[u64], run_len: u64) -> usize {
-    coord_runs(coords, run_len).count()
-}
 
 /// Past this many reads per chunk, reading the whole chunk is cheaper...
 const RAW_MAX_READS: usize = 2;
@@ -680,150 +319,166 @@ const RAW_MAX_READS: usize = 2;
 const RAW_MIN_RUN_BYTES: u64 = 64 * 1024;
 
 /// Read an uncompressed item's runs as their own byte ranges, rather than its whole chunk.
-pub(crate) fn read_runs_raw(coords: &[u64], run_len: u64, element_size: usize) -> bool {
-    let runs = raw_runs(coords, run_len);
-    let bytes = (coords.len() as u64)
-        .saturating_mul(run_len)
-        .saturating_mul(element_size as u64);
-    runs <= RAW_MAX_READS || bytes / runs as u64 >= RAW_MIN_RUN_BYTES
+pub(crate) fn read_runs_raw(runs: usize, elements: u64, element_size: usize) -> bool {
+    let bytes = elements.saturating_mul(element_size as u64);
+    runs <= RAW_MAX_READS || bytes / runs.max(1) as u64 >= RAW_MIN_RUN_BYTES
 }
 
-/// One job per run of consecutive rows, each reading exactly its own bytes.
-fn raw_row_jobs<'a>(
-    item: &'a ChunkItem,
-    range: ByteRange,
-    pieces: Vec<&'a mut [u8]>,
-    coords: &'a [u64],
+/// The contiguous runs of `chunk_box` in an inner chunk of `shape`: `(element, elements)`.
+fn chunk_runs(chunk_box: &ArraySubset, shape: &[u64]) -> Result<ContiguousLinearisedIndices, String> {
+    ContiguousLinearisedIndices::new(chunk_box, shape).map_err(|e| e.to_string())
+}
+
+/// Every output box of the call is inside the output, no two overlap, and together they hold
+/// exactly the output's elements: every byte is written exactly once. The views the jobs build
+/// over the output take disjointness on trust, so this is what makes them sound.
+fn prove_boxes(
+    located: &[(&ChunkItem, Option<ByteRange>)],
+    output_len: usize,
     element_size: usize,
-    ctx: &'a JobContext,
-    jobs: &mut Vec<Job<'a>>,
 ) -> PyResult<()> {
-    let ByteRange::FromStart(base, _) = range else {
-        return Err(PyRuntimeError::new_err(format!(
-            "{}: the raw path needs a FromStart range, got {range:?}",
-            item.key
-        )));
+    let bad = |message: String| PyRuntimeError::new_err(message);
+    let Some((first, _)) = located.first() else {
+        return if output_len == 0 { Ok(()) } else { Err(bad(format!("no items for {output_len} output bytes"))) };
     };
-    let row_bytes = usize::try_from(item.run_len)
-        .ok()
-        .and_then(|r| r.checked_mul(element_size))
-        .ok_or_else(|| PyRuntimeError::new_err(format!("{}: row too large", item.key)))?;
-    // One piece for the whole item, or one per row when scattered: take `span` bytes either way.
-    let mut rest: std::collections::VecDeque<&'a mut [u8]> = pieces.into();
-    for run in coord_runs(coords, item.run_len) {
-        let span = row_bytes
-            .checked_mul(run.len())
-            .ok_or_else(|| PyRuntimeError::new_err(format!("{}: run too large", item.key)))?;
-        let mut run_out = Vec::new();
-        let mut need = span;
-        while need > 0 {
-            let Some(piece) = rest.pop_front() else {
-                return Err(PyRuntimeError::new_err(format!(
-                    "{}: the output pieces run out {need} bytes short of row run {run:?}",
+    let shape: Vec<u64> = first.array_shape.iter().map(|d| d.get()).collect();
+    let mut boxes: Vec<(&StoreKey, Vec<u64>, Vec<u64>)> = Vec::new();
+    let mut total = 0u64;
+    for (item, _) in located {
+        if item.array_shape != first.array_shape {
+            return Err(bad(format!("{}: a different output shape", item.key)));
+        }
+        for (chunk_box, out_box) in item.boxes.iter() {
+            let end = out_box.end_exc();
+            if chunk_box.shape() != out_box.shape()
+                || end.len() != shape.len()
+                || end.iter().zip(&shape).any(|(e, s)| e > s)
+            {
+                return Err(bad(format!(
+                    "{}: output box {out_box} is outside {shape:?} or not the shape of {chunk_box}",
                     item.key
                 )));
-            };
-            if piece.len() > need {
-                let (head, tail) = piece.split_at_mut(need);
-                rest.push_front(tail);
-                run_out.push(head);
-                need = 0;
-            } else {
-                need -= piece.len();
-                run_out.push(piece);
             }
+            total += out_box.num_elements();
+            boxes.push((&item.key, out_box.start().to_vec(), end.to_vec()));
         }
-        let at = base
-            .checked_add(coords[run.start] * element_size as u64)
-            .ok_or_else(|| PyRuntimeError::new_err(format!("{}: offset overflow", item.key)))?;
-        jobs.push(Job {
-            key: item.key.clone(),
-            range: ByteRange::FromStart(at, Some(span as u64)),
-            raw: true,
-            out: run_out,
-            coords: &[],
-            run_len: item.run_len,
-            shared: Vec::new(),
-            ctx,
-            direct: None,
-        });
-        RAW_JOBS.fetch_add(1, Ordering::Relaxed);
     }
-    if !rest.is_empty() {
-        return Err(PyRuntimeError::new_err(format!(
-            "{}: {} output bytes left after {} rows",
-            item.key,
-            rest.iter().map(|p| p.len()).sum::<usize>(),
-            coords.len()
+    if usize::try_from(total).ok().and_then(|t| t.checked_mul(element_size)) != Some(output_len) {
+        return Err(bad(format!(
+            "the boxes hold {total} elements, the output {output_len} bytes; the rest would be \
+             returned uninitialised"
         )));
     }
-    Ok(())
-}
-
-/// Hands out each byte range of the output at most once: `cursor` only moves forward.
-struct DisjointBytes<'a> {
-    slice: UnsafeCellSlice<'a, u8>,
-    len: usize,
-    cursor: Cell<usize>,
-    /// Bytes actually vended; `cursor` would count a skipped gap.
-    covered: Cell<usize>,
-}
-
-impl<'a> DisjointBytes<'a> {
-    fn new(slice: UnsafeCellSlice<'a, u8>, len: usize) -> Self {
-        Self {
-            slice,
-            len,
-            cursor: Cell::new(0),
-            covered: Cell::new(0),
+    // Disjoint, by a sweep along axis 0: only boxes still open there can overlap the next.
+    boxes.sort_unstable_by_key(|b| b.1[0]);
+    let mut open: Vec<usize> = Vec::new();
+    for i in 0..boxes.len() {
+        open.retain(|&j| boxes[j].2[0] > boxes[i].1[0]);
+        if let Some(&j) = open.iter().find(|&&j| {
+            (0..shape.len()).all(|k| boxes[i].1[k] < boxes[j].2[k] && boxes[j].1[k] < boxes[i].2[k])
+        }) {
+            return Err(bad(format!(
+                "{} and {} write overlapping output boxes",
+                boxes[i].0, boxes[j].0
+            )));
         }
-    }
-
-    fn covered(&self) -> usize {
-        self.covered.get()
-    }
-
-    /// `None` if the range runs backwards into one already handed out, or past the buffer.
-    #[allow(clippy::mut_from_ref)]
-    fn take(&self, start: usize, len: usize) -> Option<&mut [u8]> {
-        let end = start.checked_add(len)?;
-        if start < self.cursor.get() || end > self.len {
-            return None;
-        }
-        self.cursor.set(end);
-        self.covered.set(self.covered.get() + len);
-        // SAFETY: `start >= cursor` and `cursor` is the end of the last range handed out, so
-        // this range overlaps none of them; `end <= len` keeps it inside the buffer.
-        unsafe { self.slice.get_mut(start..end) }
-    }
-}
-
-/// An absent chunk contributes only fill value, repeated.
-fn fill(out: &mut [u8], fill_value: &FillValue, size: usize) -> Result<(), String> {
-    let bytes = fill_value.as_ne_bytes();
-    if bytes.len() != size {
-        return Err("the fill value is not one element wide".to_string());
-    }
-    for slot in out.chunks_exact_mut(size) {
-        slot.copy_from_slice(bytes);
+        open.push(i);
     }
     Ok(())
 }
 
-fn coords_of(item: &ChunkItem) -> PyResult<&Arc<[u64]>> {
-    item.coords
-        .as_ref()
-        .ok_or("this path requires chunk-unit items, which carry coordinates")
-        .map_py_err::<PyRuntimeError>()
+/// One job per inner chunk read, items on the same chunk sharing it; on the raw path, one job
+/// per item reading only its runs. An absent chunk is filled here and needs no job.
+fn jobs<'a>(
+    located: &[(&'a ChunkItem, Option<ByteRange>)],
+    output: UnsafeCellSlice<'a, u8>,
+    ctx: &'a JobContext,
+) -> PyResult<Vec<Job<'a>>> {
+    let shape: Vec<u64> = ctx.decode_shape.iter().map(|d| d.get()).collect();
+    let mut jobs: Vec<Job<'a>> = Vec::with_capacity(located.len());
+    let mut by_chunk: HashMap<(StoreKey, u64, u64), usize> = HashMap::new();
+    // Queued in output order, so on high-latency storage chunks arrive roughly as wanted.
+    let mut order: Vec<usize> = (0..located.len()).collect();
+    order.sort_by_key(|&i| output_offset(located[i].0));
+    for i in order {
+        let (item, range) = &located[i];
+        let Some(range) = range else {
+            fill_boxes(item, output, ctx).map_py_err::<PyRuntimeError>()?;
+            continue;
+        };
+        if ctx.raw {
+            let runs = item
+                .boxes
+                .iter()
+                .map(|(chunk_box, _)| chunk_runs(chunk_box, &shape))
+                .collect::<Result<Vec<_>, _>>()
+                .map_py_err::<PyRuntimeError>()?;
+            let count = runs.iter().map(ContiguousLinearisedIndices::len).sum();
+            let elements = item.boxes.iter().map(|(b, _)| b.num_elements()).sum();
+            if read_runs_raw(count, elements, ctx.element_size) {
+                let ByteRange::FromStart(base, _) = range else {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "{}: the raw path needs a FromStart range, got {range:?}",
+                        item.key
+                    )));
+                };
+                let size = ctx.element_size as u64;
+                let ranges = runs
+                    .iter()
+                    .flatten()
+                    .map(|(at, n)| ByteRange::FromStart(base + at * size, Some(n * size)))
+                    .collect();
+                RAW_JOBS.fetch_add(count as u64, Ordering::Relaxed);
+                jobs.push(Job { key: item.key.clone(), ranges, raw: true, items: vec![*item], output, ctx });
+                continue;
+            }
+        }
+        // Items on the same chunk share one read and decode.
+        let chunk = (item.key.clone(), range.start(0), range.length(0));
+        if let Some(&j) = by_chunk.get(&chunk) {
+            jobs[j].items.push(item);
+            continue;
+        }
+        by_chunk.insert(chunk, jobs.len());
+        CHUNK_JOBS.fetch_add(1, Ordering::Relaxed);
+        jobs.push(Job { key: item.key.clone(), ranges: vec![*range], raw: false, items: vec![*item], output, ctx });
+    }
+    Ok(jobs)
+}
+
+/// A view of `out_box` in the output.
+///
+/// # Safety
+/// `prove_boxes` must have accepted the call's boxes, and each box viewed by one job only.
+unsafe fn out_view<'a>(
+    output: UnsafeCellSlice<'a, u8>,
+    item: &ChunkItem,
+    out_box: &ArraySubset,
+    ctx: &JobContext,
+) -> Result<ArrayBytesFixedDisjointView<'a>, String> {
+    let shape: &[u64] = bytemuck::must_cast_slice(&item.array_shape);
+    // SAFETY: passed on from the caller.
+    unsafe { ArrayBytesFixedDisjointView::new(output, ctx.element_size, shape, out_box.clone()) }
+        .map_err(|e| e.to_string())
+}
+
+/// An absent chunk contributes only fill value.
+fn fill_boxes(item: &ChunkItem, output: UnsafeCellSlice<'_, u8>, ctx: &JobContext) -> Result<(), String> {
+    for (_, out_box) in item.boxes.iter() {
+        // SAFETY: `prove_boxes` holds, and an absent item has no job.
+        let mut view = unsafe { out_view(output, item, out_box, ctx)? };
+        view.fill(ctx.fill_value.as_ne_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Where an item's output starts, as a flat element offset. Orders jobs only.
 fn output_offset(item: &ChunkItem) -> u64 {
-    if let Some(offsets) = &item.out_offsets {
-        return offsets.iter().copied().min().unwrap_or(u64::MAX);
-    }
     let shape = bytemuck::must_cast_slice::<_, u64>(&item.array_shape);
-    ravel_indices(item.subset.start(), shape).unwrap_or(u64::MAX)
+    item.boxes
+        .first()
+        .and_then(|(_, out_box)| ravel_indices(out_box.start(), shape))
+        .unwrap_or(u64::MAX)
 }
 
 pub(crate) static INDEX_CALL_HITS: AtomicU64 = AtomicU64::new(0);
@@ -1018,26 +673,17 @@ impl ReadConfig {
     }
 }
 
-/// One read: an innermost chunk, or on the raw path one run of rows inside it.
+/// One read: an innermost chunk, or on the raw path the runs of one item inside it.
 struct Job<'a> {
     key: StoreKey,
-    range: ByteRange,
-    /// The read is the output bytes: no decode, no gather.
+    /// One range, or on the raw path every run of the item's boxes, in box order.
+    ranges: Vec<ByteRange>,
+    /// The read is the output bytes: no decode.
     raw: bool,
-    out: Vec<&'a mut [u8]>,
-    coords: &'a [u64],
-    run_len: u64,
-    /// Further items gathered from the same decoded chunk.
-    shared: Vec<Part<'a>>,
+    /// The items served from this read, all on the same chunk.
+    items: Vec<&'a ChunkItem>,
+    output: UnsafeCellSlice<'a, u8>,
     ctx: &'a JobContext,
-    /// The whole output and the box this job's chunk fills in it, when it fills one.
-    direct: Option<(UnsafeCellSlice<'a, u8>, &'a ChunkItem)>,
-}
-
-struct Part<'a> {
-    out: Vec<&'a mut [u8]>,
-    coords: &'a [u64],
-    run_len: u64,
 }
 
 /// Keep the first failure; later ones are usually consequences of it.
@@ -1062,7 +708,7 @@ fn read_one<'env>(
     ctx: &'env JobContext,
 ) {
     let held = ctx.read_ahead.acquire(expected_bytes(&job, ctx));
-    match ctx.store.get_partial(&job.key, job.range) {
+    match read_ranges(&job, ctx) {
         Ok(bytes) => spawn_decode(dec, b, job, bytes, held, failure),
         Err(e) => {
             ctx.read_ahead.release(held);
@@ -1071,24 +717,46 @@ fn read_one<'env>(
     }
 }
 
-/// What a read will hold until decoded: its byte range, or the decoded size when the range is
+/// The job's ranges, concatenated.
+fn read_ranges(job: &Job<'_>, ctx: &JobContext) -> Result<MaybeBytes, String> {
+    if let [range] = job.ranges[..] {
+        return ctx.store.get_partial(&job.key, range).map_err(|e| e.to_string());
+    }
+    let Some(parts) = ctx
+        .store
+        .get_partial_many(&job.key, Box::new(job.ranges.iter().copied()))
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(expected_bytes(job, ctx));
+    for part in parts {
+        out.extend_from_slice(&part.map_err(|e| e.to_string())?);
+    }
+    Ok(Some(out.into()))
+}
+
+/// What a read will hold until decoded: its byte ranges, or the decoded size when the range is
 /// a whole unsharded chunk of unknown encoded length.
 fn expected_bytes(job: &Job<'_>, ctx: &JobContext) -> usize {
-    match job.range {
-        ByteRange::FromStart(_, Some(len)) => usize::try_from(len).unwrap_or(usize::MAX),
-        _ => ctx
-            .decode_shape
-            .iter()
-            .map(|d| usize::try_from(d.get()).unwrap_or(usize::MAX))
-            .fold(ctx.element_size, usize::saturating_mul),
-    }
+    job.ranges
+        .iter()
+        .map(|range| match range {
+            ByteRange::FromStart(_, Some(len)) => usize::try_from(*len).unwrap_or(usize::MAX),
+            _ => ctx
+                .decode_shape
+                .iter()
+                .map(|d| usize::try_from(d.get()).unwrap_or(usize::MAX))
+                .fold(ctx.element_size, usize::saturating_mul),
+        })
+        .fold(0, usize::saturating_add)
 }
 
 /// One chunk's decode, on the decode pool.
 fn spawn_decode<'env>(
     dec: &QueuePool,
     b: &Batch,
-    mut job: Job<'env>,
+    job: Job<'env>,
     bytes: MaybeBytes,
     held: usize,
     failure: &'env Mutex<Option<String>>,
@@ -1100,121 +768,85 @@ fn spawn_decode<'env>(
             SCRATCH.with(|cell| {
                 let mut scratch = cell.borrow_mut();
                 let ctx = job.ctx;
-                let result = decode_one(&mut job, bytes, &mut scratch);
+                let result = decode_one(&job, bytes, &mut scratch);
                 ctx.read_ahead.release(held);
                 if let Err(e) = result {
-                    record(failure, e);
+                    record(failure, format!("{}: {e}", job.key));
                 }
             });
         });
     }
 }
 
-/// Decode one innermost chunk into scratch, then gather the wanted elements into `out`.
-fn decode_one(job: &mut Job<'_>, bytes: MaybeBytes, scratch: &mut Vec<u8>) -> Result<(), String> {
+/// Decode one innermost chunk, then copy each item's boxes out of it into the output.
+fn decode_one(job: &Job<'_>, bytes: MaybeBytes, scratch: &mut Vec<u8>) -> Result<(), String> {
     let ctx = job.ctx;
     let size = ctx.element_size;
     let Some(bytes) = bytes else {
-        if let (Some((output, item)), true) = (job.direct, job.out.is_empty()) {
-            if ctx.may_be_absent {
-                return fill_box(output, item, ctx);
-            }
-            return Err(format!("{} vanished between index and read", job.key));
+        if !ctx.may_be_absent {
+            return Err("vanished between index and read".to_string());
         }
-        if ctx.may_be_absent {
-            let parts = job.shared.iter_mut().flat_map(|p| p.out.iter_mut());
-            for piece in job.out.iter_mut().chain(parts) {
-                fill(piece, &ctx.fill_value, size)?;
-            }
-            return Ok(());
-        }
-        return Err(format!("{} vanished between index and read", job.key));
+        return job.items.iter().try_for_each(|item| fill_boxes(item, job.output, ctx));
     };
 
-    if let (true, Some((output, item))) = (job.raw, job.direct) {
-        return copy_into_box(&bytes, output, item, ctx);
-    }
     if job.raw {
-        let want: usize = job.out.iter().map(|p| p.len()).sum();
-        if bytes.len() != want {
-            return Err(format!(
-                "{}: read {} bytes for an output of {want}",
-                job.key,
-                bytes.len(),
-            ));
+        // The bytes are the item's runs in box order, which is the order its views take them.
+        let [item] = job.items[..] else {
+            return Err("a raw job serves one item".to_string());
+        };
+        let want = item.boxes.iter().map(|(b, _)| b.num_elements()).sum::<u64>() * size as u64;
+        if bytes.len() as u64 != want {
+            return Err(format!("read {} bytes for an output of {want}", bytes.len()));
         }
         let mut at = 0;
-        for piece in job.out.iter_mut() {
-            piece.copy_from_slice(&bytes[at..at + piece.len()]);
-            at += piece.len();
+        for (_, out_box) in item.boxes.iter() {
+            let len = usize::try_from(out_box.num_elements()).map_err(|e| e.to_string())? * size;
+            // SAFETY: `prove_boxes` holds, and this item is this job's alone.
+            let mut view = unsafe { out_view(job.output, item, out_box, ctx)? };
+            view.copy_from_slice(&bytes[at..at + len]).map_err(|e| e.to_string())?;
+            at += len;
         }
         return Ok(());
     }
 
-    let shape = ctx.decode_shape.as_slice();
-    let elements: u64 = shape.iter().map(|s| s.get()).product();
-    let needed = usize::try_from(elements).map_err(|e| e.to_string())? * size;
+    let shape: Vec<u64> = ctx.decode_shape.iter().map(|s| s.get()).collect();
+    let whole = ArraySubset::new_with_shape(shape.clone());
+    // One box that is the whole decode unit: decode straight into the output.
+    if let [item] = job.items[..]
+        && let [(chunk_box, out_box)] = &item.boxes[..]
+        && *chunk_box == whole
+    {
+        let array_shape: &[u64] = bytemuck::must_cast_slice(&item.array_shape);
+        // SAFETY: `prove_boxes` holds, and this box is this job's alone.
+        return unsafe { decode_into(&bytes, job.output, array_shape, out_box.clone(), ctx) };
+    }
 
-    // The item is the whole decode unit, landing as one box of the output: decode into it.
-    if let (Some((output, item)), true) = (job.direct, job.shared.is_empty()) {
-        // The pieces name exactly the box's bytes; drop them so nothing else refers to those.
-        job.out.clear();
-        return decode_into_box(&bytes, output, item, ctx);
-    }
-    // The item wants the whole decode unit: decode straight into the output.
-    let whole_unit = job.shared.is_empty()
-        && job.out.len() == 1
-        && job.out[0].len() == needed
-        && job.coords.first() == Some(&0)
-        && job.coords.len() as u64 * job.run_len == elements
-        && coord_runs(job.coords, job.run_len).nth(1).is_none();
-    let shape_u64: Vec<u64> = shape.iter().map(|s| s.get()).collect();
-    let whole = ArraySubset::new_with_shape(shape_u64.clone());
-    if whole_unit {
-        let target = UnsafeCellSlice::new(&mut job.out[0][..]);
-        // SAFETY: `DisjointBytes` vended that piece to this job alone.
-        return unsafe { decode_into(&bytes, target, &shape_u64, whole, ctx) };
-    }
-    // Grow only: `decode_into` overwrites it.
-    if scratch.len() < needed {
-        scratch.resize(needed, 0);
-    }
-    let scratch = &mut scratch[..needed];
-
-    // SAFETY: `scratch` is this thread's own.
-    unsafe {
-        decode_into(
-            &bytes,
-            UnsafeCellSlice::new(&mut scratch[..]),
-            &shape_u64,
-            whole,
-            ctx,
-        )?
+    let decoded: &[u8] = if ctx.raw {
+        &bytes
+    } else {
+        let needed = usize::try_from(whole.num_elements()).map_err(|e| e.to_string())? * size;
+        // Grow only: `decode_into` overwrites it.
+        if scratch.len() < needed {
+            scratch.resize(needed, 0);
+        }
+        // SAFETY: `scratch` is this thread's own.
+        unsafe {
+            decode_into(&bytes, UnsafeCellSlice::new(&mut scratch[..needed]), &shape, whole, ctx)?
+        };
+        &scratch[..needed]
     };
-    gather_part(scratch, &mut job.out, job.coords, job.run_len, size)
-        .map_err(|e| format!("{}: {e}", job.key))?;
-    for part in &mut job.shared {
-        gather_part(scratch, &mut part.out, part.coords, part.run_len, size)
-            .map_err(|e| format!("{}: {e}", job.key))?;
+    let decoded = ArrayBytes::new_flen(CowBytes::from(decoded));
+    for item in &job.items {
+        for (chunk_box, out_box) in item.boxes.iter() {
+            let runs = chunk_runs(chunk_box, &shape)?;
+            // SAFETY: `prove_boxes` holds, and each item is in exactly one job.
+            let view = unsafe { out_view(job.output, item, out_box, ctx)? };
+            decoded
+                .extract_runs_into(&runs, &mut ArrayBytesTarget::Fixed(view))
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
-}
-
-/// Decode one whole inner chunk straight into its box of the output.
-fn decode_into_box(
-    bytes: &[u8],
-    output: UnsafeCellSlice<'_, u8>,
-    item: &ChunkItem,
-    ctx: &JobContext,
-) -> Result<(), String> {
-    let out_box = item
-        .out_box
-        .clone()
-        .ok_or("a direct job needs an output box")?;
-    let array_shape: Vec<u64> = item.array_shape.iter().map(|d| d.get()).collect();
-    // SAFETY: the box is this job's alone: either `DisjointBytes` vended every byte of it to
-    // this job, which dropped those pieces first, or `box_jobs` proved the boxes disjoint.
-    unsafe { decode_into(bytes, output, &array_shape, out_box, ctx) }
 }
 
 /// Decode one inner chunk into `subset` of an array of `array_shape` over `target`.
@@ -1246,83 +878,44 @@ unsafe fn decode_into(
         .map_err(|e| e.to_string())
 }
 
-/// Gather what one item wants out of a decoded chunk into its output pieces.
-fn gather_part(
-    scratch: &[u8],
-    out: &mut [&mut [u8]],
-    coords: &[u64],
-    run_len: u64,
-    size: usize,
-) -> Result<(), String> {
-    if let [piece] = out {
-        gather(scratch, coords, run_len, piece, size)
-    } else {
-        gather_pieces(scratch, coords, run_len, out, size)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Boxes that overlap, or leave part of the output unwritten, are refused before any view
+    /// is built over the output.
     #[test]
-    fn output_pieces_vend_a_box_one_run_at_a_time() {
-        let item = |subset: &[std::ops::Range<u64>], array: &[u64]| ChunkItem {
-            key: StoreKey::new("c/0".to_string()).expect("a key"),
-            chunk_subset: ArraySubset::new_with_ranges(subset),
-            subset: ArraySubset::new_with_ranges(subset),
-            shape: to_nonzero(array),
-            num_elements: array.iter().product(),
-            array_shape: to_nonzero(array),
-            coords: None,
-            run_len: 1,
-            claimed_inner: (0, 0),
-            out_offsets: None,
-            out_box: None,
-        };
-        let strided = item(&[0..2, 0..5, 0..5], &[6, 10, 10]);
-        let pieces = output_pieces(&strided, 8).expect("a strided box");
-        assert_eq!(pieces.len(), 10, "one piece per run of the last axis");
-        assert_eq!(pieces[1], (10 * 8, 5 * 8));
-        let whole = item(&[0..2, 0..10, 0..10], &[6, 10, 10]);
-        assert_eq!(output_pieces(&whole, 8).expect("whole"), vec![(0, 200 * 8)]);
-    }
+    fn prove_boxes_refuses_overlaps_and_gaps() -> PyResult<()> {
+        use numpy::{PyArray1, PyArrayMethods as _};
 
-    fn to_nonzero(dims: &[u64]) -> Vec<NonZeroU64> {
-        dims.iter()
-            .map(|d| NonZeroU64::new(*d).expect("non-zero"))
-            .collect()
-    }
-
-    #[test]
-    fn bytes_are_vended_once_and_forwards() {
-        let mut buffer = vec![0u8; 16];
-        let slice = UnsafeCellSlice::new(buffer.as_mut_slice());
-        let bytes = DisjointBytes::new(slice, 16);
-
-        let first = bytes.take(0, 4).expect("in bounds");
-        let second = bytes.take(4, 4).expect("adjacent, not overlapping");
-        // Two live `&mut` into one buffer, which is the point: they cannot alias.
-        first[0] = 1;
-        second[0] = 2;
-
-        assert!(bytes.take(4, 4).is_none(), "a range already handed out");
-        assert!(
-            bytes.take(0, 2).is_none(),
-            "backwards into one already handed out"
-        );
-        assert!(bytes.take(8, 9).is_none(), "past the end of the buffer");
-        assert!(bytes.take(usize::MAX, 1).is_none(), "start + len overflows");
-        // Vending over a gap is allowed but the gap is not covered.
-        assert!(bytes.take(12, 4).is_some(), "forwards over a gap");
-        assert_eq!(
-            bytes.covered(),
-            12,
-            "4 + 4 + 4 vended; the 4-byte hole at 8..12 is not covered"
-        );
-
-        assert_eq!(buffer[0], 1);
-        assert_eq!(buffer[4], 2);
+        Python::initialize();
+        Python::attach(|py| {
+            let a = |v: &[i64]| PyArray1::from_slice(py, v).readonly();
+            // Rows `rows` of an 8 x 4 chunk, all columns, to output row `out` of 4 x 4.
+            let items = |boxes: &[(i64, i64, i64)]| -> PyResult<_> {
+                let mut handle = crate::chunk_item::ChunkItems::new();
+                for &(start, len, out) in boxes {
+                    handle.push_box(
+                        "c/0",
+                        vec![8, 4],
+                        vec![4, 4],
+                        vec![4, 4],
+                        vec![a(&[start]), a(&[0])],
+                        vec![a(&[len]), a(&[4])],
+                        vec![a(&[out]), a(&[0])],
+                    )?;
+                }
+                Ok(handle)
+            };
+            let check = |handle: &crate::chunk_item::ChunkItems| {
+                let located: Vec<_> = handle.as_slice().iter().map(|i| (i, None)).collect();
+                prove_boxes(&located, 16 * 2, 2)
+            };
+            assert!(check(&items(&[(0, 2, 0), (5, 2, 2)])?).is_ok(), "disjoint, covering");
+            assert!(check(&items(&[(0, 3, 0), (5, 1, 2)])?).is_err(), "overlap at row 2");
+            assert!(check(&items(&[(0, 2, 0), (5, 1, 2)])?).is_err(), "row 3 never written");
+            Ok(())
+        })
     }
 
     /// A batch returns only after every task, including ones queued by other tasks on the
