@@ -104,8 +104,7 @@ fn is_raw(chain: &CodecChainBound, shape: &[NonZeroU64]) -> PyResult<bool> {
 }
 
 impl CodecPipelineImpl {
-    /// Read and decode `items`: one read per shard (or a few MiB of it), one decode per inner
-    /// chunk.
+    /// Read and decode `items`, one job per innermost chunk.
     pub(crate) fn retrieve_chunk_units(
         &self,
         shard: &Arc<ShardInfo>,
@@ -139,8 +138,8 @@ impl CodecPipelineImpl {
         let jobs = jobs(&located, output, &ctx)?;
 
         let failure: Mutex<Option<String>> = Mutex::new(None);
-        // Every job is queued at once and the pool widths are the only bound. A reader hands each
-        // chunk it read to the decode pool, and `batch` returns once both have run.
+        // Every job is queued at once and the pool widths are the only bound. A reader hands its
+        // chunk to the decode pool, and `batch` returns once both have run.
         batch(|b| {
             for job in jobs {
                 let (failure, ctx, task_b) = (&failure, &ctx, b.clone());
@@ -373,11 +372,6 @@ pub(crate) fn read_runs_raw(runs: usize, elements: u64, element_size: usize) -> 
     runs <= RAW_MAX_READS || bytes / runs.max(1) as u64 >= RAW_MIN_RUN_BYTES
 }
 
-/// A read stops taking more of its shard past this many bytes, so one large shard is still
-/// read by several readers at once.
-// ponytail: fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
-const JOB_BYTES: u64 = 4 << 20;
-
 /// Every output box of the call is inside one output, no two overlap, and together they hold
 /// exactly the output's elements: every byte is written exactly once. The views the jobs build
 /// over the output take disjointness on trust, so this is what makes them sound. Bounds are
@@ -425,23 +419,19 @@ fn prove_boxes(
     Ok(())
 }
 
-/// One decode: an inner chunk and the items it serves, or on the raw path one item's runs.
-struct Unit<'a> {
+/// One read and decode: an inner chunk and the items it serves, or on the raw path one item's
+/// runs.
+struct Job<'a> {
+    key: &'a StoreKey,
     /// One range for a chunk; on the raw path every run of the item's boxes, in box order.
     ranges: Vec<Extent>,
     raw: bool,
     items: Vec<&'a ChunkItem>,
-}
-
-/// One read: units of one store key, fetched in one call so the value is opened once.
-struct Job<'a> {
-    key: &'a StoreKey,
-    units: Vec<Unit<'a>>,
     output: UnsafeCellSlice<'a, u8>,
 }
 
-/// The decode units, then grouped into reads by store key, up to `JOB_BYTES` each. An absent
-/// chunk is filled here and needs no read.
+/// One job per inner chunk read, items on the same chunk sharing it; on the raw path, one job
+/// per item reading only its runs. An absent chunk is filled here and needs no job.
 fn jobs<'a>(
     located: &[(&'a ChunkItem, Option<Extent>)],
     output: UnsafeCellSlice<'a, u8>,
@@ -449,7 +439,7 @@ fn jobs<'a>(
 ) -> PyResult<Vec<Job<'a>>> {
     let shape: Vec<u64> = ctx.decode_shape.iter().map(|d| d.get()).collect();
     let size = ctx.element_size as u64;
-    let mut units: Vec<(&'a StoreKey, Unit<'a>)> = Vec::with_capacity(located.len());
+    let mut jobs: Vec<Job<'a>> = Vec::with_capacity(located.len());
     let mut by_chunk: HashMap<(&StoreKey, u64), usize> = HashMap::new();
     for &(item, extent) in located {
         let Some((base, len)) = extent else {
@@ -472,39 +462,21 @@ fn jobs<'a>(
                     .map(|(at, n)| (base + at * size, Some(n * size)))
                     .collect();
                 RAW_JOBS.fetch_add(count as u64, Ordering::Relaxed);
-                units.push((&item.key, Unit { ranges, raw: true, items: vec![item] }));
+                jobs.push(Job { key: &item.key, ranges, raw: true, items: vec![item], output });
                 continue;
             }
         }
         // Items on the same chunk share one read and decode.
-        if let Some(&u) = by_chunk.get(&(&item.key, base)) {
-            units[u].1.items.push(item);
+        if let Some(&j) = by_chunk.get(&(&item.key, base)) {
+            jobs[j].items.push(item);
             continue;
         }
-        by_chunk.insert((&item.key, base), units.len());
+        by_chunk.insert((&item.key, base), jobs.len());
         CHUNK_JOBS.fetch_add(1, Ordering::Relaxed);
-        units.push((&item.key, Unit { ranges: vec![(base, len)], raw: false, items: vec![item] }));
-    }
-
-    // A shard's units in file order, so adjacent chunks merge into one range.
-    units.sort_by_key(|(key, unit)| (*key, unit.ranges[0].0));
-    let mut jobs: Vec<Job<'a>> = Vec::new();
-    let mut bytes = 0u64;
-    for (key, unit) in units {
-        let unit_bytes: u64 = unit.ranges.iter().map(|(_, len)| len.unwrap_or(JOB_BYTES)).sum();
-        match jobs.last_mut() {
-            Some(job) if job.key == key && bytes + unit_bytes <= JOB_BYTES => {
-                bytes += unit_bytes;
-                job.units.push(unit);
-            }
-            _ => {
-                bytes = unit_bytes;
-                jobs.push(Job { key, units: vec![unit], output });
-            }
-        }
+        jobs.push(Job { key: &item.key, ranges: vec![(base, len)], raw: false, items: vec![item], output });
     }
     // Queued in output order, so on high-latency storage chunks arrive roughly as wanted.
-    jobs.sort_by_key(|job| job.units.iter().flat_map(|u| &u.items).map(|i| output_offset(i)).min());
+    jobs.sort_by_key(|job| job.items.iter().map(|i| output_offset(i)).min());
     Ok(jobs)
 }
 
@@ -740,7 +712,7 @@ thread_local! {
     static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// One read of a shard's units, then one decode per unit handed to the decode pool.
+/// One read, then its decode handed to the decode pool.
 fn read_one<'env>(
     job: Job<'env>,
     dec: &'env QueuePool,
@@ -753,10 +725,7 @@ fn read_one<'env>(
         Ok(Some(parts)) => parts,
         Ok(None) => {
             let filled = if ctx.may_be_absent() {
-                job.units
-                    .iter()
-                    .flat_map(|u| &u.items)
-                    .try_for_each(|item| fill_boxes(item, job.output, ctx))
+                job.items.iter().try_for_each(|item| fill_boxes(item, job.output, ctx))
             } else {
                 Err("vanished between index and read".to_string())
             };
@@ -772,40 +741,26 @@ fn read_one<'env>(
             return;
         }
     };
-    // The last decode of the job gives its read-ahead back.
-    let left = Arc::new(std::sync::atomic::AtomicUsize::new(job.units.len()));
-    let (key, output) = (job.key, job.output);
-    for (unit, parts) in job.units.into_iter().zip(parts) {
-        let left = left.clone();
-        // Raw units too: a reader that copies inline stops issuing reads.
-        // SAFETY: the unit and `failure` borrow from the caller of `batch`, which outlives it.
-        unsafe {
-            b.spawn(dec, move || {
-                let result = SCRATCH.with(|cell| decode_one(&unit, &parts, output, ctx, &mut cell.borrow_mut()));
-                if left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    ctx.read_ahead.release(held);
-                }
-                if let Err(e) = result {
-                    keep_first(failure, format!("{key}: {e}"));
-                }
-            });
-        }
+    // Raw jobs too: a reader that copies inline stops issuing reads.
+    // SAFETY: the job and `failure` borrow from the caller of `batch`, which outlives it.
+    unsafe {
+        b.spawn(dec, move || {
+            let result = SCRATCH.with(|cell| decode_one(&job, &parts, ctx, &mut cell.borrow_mut()));
+            ctx.read_ahead.release(held);
+            if let Err(e) = result {
+                keep_first(failure, format!("{}: {e}", job.key));
+            }
+        });
     }
 }
 
-/// Every unit's ranges in one `get_partial_many`, adjacent ones merged; per unit, its ranges'
-/// bytes, sliced without a copy. `None` if the value is absent.
-fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, String> {
-    // (offset, length, unit, range) in file order; a whole-value range is alone in its job.
-    let mut wanted: Vec<(u64, Option<u64>, usize)> = job
-        .units
-        .iter()
-        .enumerate()
-        .flat_map(|(u, unit)| unit.ranges.iter().map(move |&(at, len)| (at, len, u)))
-        .collect();
+/// The job's ranges in one `get_partial_many`, adjacent ones merged, each sliced back out
+/// without a copy. `None` if the value is absent.
+fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Bytes>>, String> {
+    let mut wanted = job.ranges.clone();
     wanted.sort_by_key(|w| w.0);
-    let mut merged: Vec<(u64, Option<u64>)> = Vec::new();
-    for &(at, len, _) in &wanted {
+    let mut merged: Vec<Extent> = Vec::new();
+    for (at, len) in wanted {
         match (merged.last_mut(), len) {
             (Some((start, Some(n))), Some(len)) if *start + *n >= at => {
                 *n = (*n).max(at + len - *start);
@@ -825,10 +780,9 @@ fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, Str
         return Ok(None);
     };
     let blocks = blocks.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-    // Each unit's ranges come back in its own order, which is not file order.
-    let mut parts: Vec<Vec<Bytes>> = job.units.iter().map(|u| Vec::with_capacity(u.ranges.len())).collect();
-    for (u, unit) in job.units.iter().enumerate() {
-        for &(at, len) in &unit.ranges {
+    job.ranges
+        .iter()
+        .map(|&(at, len)| {
             let b = merged.partition_point(|&(start, _)| start <= at) - 1;
             let block = &blocks[b];
             let from = usize::try_from(at - merged[b].0).map_err(|e| e.to_string())?;
@@ -839,18 +793,17 @@ fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, Str
             if to > block.len() {
                 return Err(format!("read {} bytes of a range ending at {to}", block.len()));
             }
-            parts[u].push(block.slice(from..to));
-        }
-    }
-    Ok(Some(parts))
+            Ok(block.slice(from..to))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 /// What a read will hold until decoded: its byte ranges, or the decoded size when the range is
 /// a whole unsharded chunk of unknown encoded length.
 fn expected_bytes(job: &Job<'_>, ctx: &JobContext) -> usize {
-    job.units
+    job.ranges
         .iter()
-        .flat_map(|u| &u.ranges)
         .map(|(_, len)| match len {
             Some(len) => usize::try_from(*len).unwrap_or(usize::MAX),
             None => ctx
@@ -864,23 +817,22 @@ fn expected_bytes(job: &Job<'_>, ctx: &JobContext) -> usize {
 
 /// Decode one inner chunk, then copy each item's boxes out of it into the output.
 fn decode_one(
-    unit: &Unit<'_>,
+    job: &Job<'_>,
     parts: &[Bytes],
-    output: UnsafeCellSlice<'_, u8>,
     ctx: &JobContext,
     scratch: &mut Vec<u8>,
 ) -> Result<(), String> {
-    let size = ctx.element_size;
-    if unit.raw {
+    let (size, output) = (ctx.element_size, job.output);
+    if job.raw {
         // The parts are the item's runs in box order, so each box takes the next few.
-        let [item] = unit.items[..] else {
-            return Err("a raw unit serves one item".to_string());
+        let [item] = job.items[..] else {
+            return Err("a raw job serves one item".to_string());
         };
         let shape: Vec<u64> = ctx.decode_shape.iter().map(|s| s.get()).collect();
         let mut parts = parts.iter();
         for (chunk_box, out_box) in item.boxes.iter() {
             let runs = ContiguousLinearisedIndices::new(chunk_box, &shape).map_err(|e| e.to_string())?.len();
-            // SAFETY: `prove_boxes` holds, and this item is this unit's alone.
+            // SAFETY: `prove_boxes` holds, and this item is this job's alone.
             let mut view = unsafe { out_view(output, item, out_box, ctx)? };
             let copied = if runs == 1 {
                 view.copy_from_slice(parts.next().ok_or("too few runs read")?)
@@ -897,16 +849,16 @@ fn decode_one(
     }
 
     let [bytes] = parts else {
-        return Err("a chunk unit reads one range".to_string());
+        return Err("a chunk job reads one range".to_string());
     };
     let shape: Vec<u64> = ctx.decode_shape.iter().map(|s| s.get()).collect();
     let whole = ArraySubset::new_with_shape(shape.clone());
     // One box that is the whole decode unit: decode straight into the output.
-    if let [item] = unit.items[..]
+    if let [item] = job.items[..]
         && let [(chunk_box, out_box)] = &item.boxes[..]
         && *chunk_box == whole
     {
-        // SAFETY: `prove_boxes` holds, and this box is this unit's alone.
+        // SAFETY: `prove_boxes` holds, and this box is this job's alone.
         return decode_into(bytes, unsafe { out_view(output, item, out_box, ctx)? }, ctx);
     }
 
@@ -927,10 +879,10 @@ fn decode_one(
         &scratch[..needed]
     };
     let decoded = ArrayBytes::new_flen(CowBytes::from(decoded));
-    for item in &unit.items {
+    for item in &job.items {
         for (chunk_box, out_box) in item.boxes.iter() {
             let runs = ContiguousLinearisedIndices::new(chunk_box, &shape).map_err(|e| e.to_string())?;
-            // SAFETY: `prove_boxes` holds, and each item is in exactly one unit.
+            // SAFETY: `prove_boxes` holds, and each item is in exactly one job.
             let view = unsafe { out_view(output, item, out_box, ctx)? };
             decoded
                 .extract_runs_into(&runs, &mut ArrayBytesTarget::Fixed(view))
