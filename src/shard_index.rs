@@ -4,9 +4,11 @@ use std::sync::Arc;
 
 use pyo3::PyResult;
 use zarrs::array::codec::array_to_bytes::sharding::{
-    ShardingCodecBound, ShardingCodecOptions, ShardingPartialDecoder,
+    ShardingCodecBound, ShardingCodecOptions,
 };
-use zarrs::array::{BytesPartialDecoderTraits, ChunkShape, CodecChainBound, CodecOptions};
+use zarrs::array::{SyncBytesPartialDecoderTraits, ChunkShape, CodecChainBound, CodecOptions, Resources};
+
+use crate::ShardingPartialDecoder;
 use zarrs::metadata_ext::codec::sharding::ShardingIndexLocation;
 
 use crate::utils::PyCodecErrExt as _;
@@ -78,19 +80,21 @@ impl ShardInfo {
     pub fn level_decoder(
         &self,
         depth: usize,
-        input: Arc<dyn BytesPartialDecoderTraits>,
+        input: Arc<dyn SyncBytesPartialDecoderTraits>,
         shard_shape: ChunkShape,
         options: &CodecOptions,
+        resources: &Resources,
     ) -> PyResult<ShardingPartialDecoder> {
         let level = &self.levels[depth];
         ShardingPartialDecoder::new(
             input,
-            shard_shape,
+            &shard_shape,
             level.subchunk_shape.clone(),
             self.inner_chain.clone(),
             &level.index_codecs,
             level.index_location,
             options,
+            resources,
             level.sharding_options.clone(),
         )
         .map_codec_err()
