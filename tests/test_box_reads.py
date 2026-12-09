@@ -90,7 +90,7 @@ def test_a_whole_shard_is_read_once_and_decoded_by_zarrs(tmp_path: Path, compres
     it takes the per-inner-chunk path; one shard has inner chunks never written, which zarrs
     fills. Both paths must agree with the values written.
     """
-    from zarrs._internal import whole_shard_jobs
+    from zarrs._internal import pool_sizes, whole_shard_jobs
 
     shape, chunks, shards = (40, 24, 20), (8, 6, 5), (16, 12, 10)
     path = tmp_path / "shards.zarr"
@@ -108,14 +108,20 @@ def test_a_whole_shard_is_read_once_and_decoded_by_zarrs(tmp_path: Path, compres
     z[8:16, 6:12, 5:10] = -1.5
     with zarr.config.set(STRICT):
         r = zarr.open_array(path, mode="r")
-        before = whole_shard_jobs()
-        np.testing.assert_array_equal(r[:], values)
-        # 2 x 2 x 2 shards are whole; the four overhanging ones are not.
-        assert whole_shard_jobs() - before == 8
-        before = whole_shard_jobs()
-        np.testing.assert_array_equal(r[16:32, 12:24], values[16:32, 12:24])
-        assert whole_shard_jobs() - before == 2
-        before = whole_shard_jobs()
-        # Half of each first-row shard is wanted: those go per inner chunk, the rest whole.
-        np.testing.assert_array_equal(r[8:32], values[8:32])
-        assert whole_shard_jobs() - before == 4
+        np.testing.assert_array_equal(r[:1], values[:1])  # builds the pools
+        decoders = pool_sizes()[1]
+
+        def jobs(shards: int) -> int:
+            # Fewer whole shards than decoders keep one job per inner chunk.
+            return shards if shards >= decoders else 0
+
+        for index, shards in [
+            # 2 x 2 x 2 shards are whole; the four overhanging ones are not.
+            (np.s_[:], 8),
+            (np.s_[16:32, 12:24], 2),
+            # Half of each first-row shard is wanted: those go per inner chunk.
+            (np.s_[8:32], 4),
+        ]:
+            before = whole_shard_jobs()
+            np.testing.assert_array_equal(r[index], values[index])
+            assert whole_shard_jobs() - before == jobs(shards), (index, decoders)

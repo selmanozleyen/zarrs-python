@@ -44,6 +44,9 @@ struct JobContext {
     read_ahead: ReadAhead,
     /// The array's whole chain, sharding included: decodes a shard read whole.
     full_chain: Arc<zarrs::array::CodecChainBound>,
+    /// How many decodes run at once: below this many whole shards, a shard job would idle
+    /// the pool, so the call keeps one job per inner chunk.
+    decode_width: usize,
 }
 
 /// Bytes read but not yet decoded, bounded so the read pool cannot run arbitrarily far ahead
@@ -116,6 +119,7 @@ impl CodecPipelineImpl {
             ),
             read_ahead: ReadAhead::new(read_ahead_bytes),
             full_chain: self.codec_chain.clone(),
+            decode_width: pools.1.width(),
         };
 
         let located = self.locate_chunks(shard, items, &ctx)?;
@@ -680,6 +684,11 @@ fn whole_shards(
                 Some(ArraySubset::new_with_start_shape(origin, shape).expect("one per axis")),
             );
         }
+    }
+    // A shard job decodes on one thread: with fewer shards than decoders, the pool would idle
+    // while one shard's inner chunks decode in turn. One job per inner chunk keeps it busy.
+    if found.len() < ctx.decode_width {
+        found.clear();
     }
     found
 }
