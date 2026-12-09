@@ -10,8 +10,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
-# BENCHMARK-ONLY BUILD: zarrs main 27f2dc5e (2026-12-09, 0.24.0-dev); no HTTP or
-# obstore stores, whose adapters need zarrs_storage 0.4.
+# zarrs main 27f2dc5e (2026-12-09, 0.24.0-dev). Its zarrs_storage is 0.5, which no published
+# zarrs_opendal or zarrs_object_store supports yet, so their adapters are in src/store/.
 zarrs = { git = "https://github.com/zarrs/zarrs", rev = "27f2dc5e5f9a40466b9604ac57d91bf5816e1265", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
@@ -27,6 +27,12 @@ pyo3-stub-gen = "0.17.1"
 tokio = { version = "1.41.1", features = ["rt-multi-thread"] }
 itertools = "0.14.0"
 bytemuck = { version = "1.24.0", features = ["must_cast"] }
+opendal = { version = "0.55.0", features = ["services-http"] }
+pyo3-object_store = "0.7.0"
+object_store = "0.12.4" # pyo3-object_store 0.7's
+futures = "0.3"
+bytes = "1"
+maybe_send_sync = { version = "0.1.2", features = ["async_trait"] }
 
 [profile.release]
 lto = true

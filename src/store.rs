@@ -1,13 +1,20 @@
+use std::{collections::HashMap, sync::Arc};
+
 use pyo3::{
-    Borrowed, FromPyObject, PyAny, PyErr, PyResult,
+    Borrowed, Bound, FromPyObject, PyAny, PyErr, PyResult,
     exceptions::PyNotImplementedError,
     types::{PyAnyMethods, PyStringMethods, PyTypeMethods},
 };
+use pyo3_object_store::PyExternalObjectStore;
 use zarrs::storage::SyncReadableWritableListableStorage as ReadableWritableListableStorage;
 
 mod filesystem;
+mod http;
+mod obstore;
 
 pub use self::filesystem::FilesystemStoreConfig;
+pub use self::http::HttpStoreConfig;
+pub use self::obstore::ObStoreConfig;
 
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
@@ -22,6 +29,8 @@ pub struct StoreConfig {
 #[derive(Debug, Clone)]
 pub enum StoreKind {
     Filesystem(FilesystemStoreConfig),
+    Http(HttpStoreConfig),
+    ObStore(ObStoreConfig),
     // TODO: Add support for more stores
 }
 
@@ -36,10 +45,30 @@ impl<'py> FromPyObject<'_, 'py> for StoreConfig {
                 let root: String = store.getattr("root")?.call_method0("__str__")?.extract()?;
                 StoreKind::Filesystem(FilesystemStoreConfig::new(root))
             }
-            "FsspecStore" | "ObjectStore" => {
-                return Err(PyErr::new::<PyNotImplementedError, _>(format!(
-                    "{name} stores are not in this benchmark build"
-                )));
+            "FsspecStore" => {
+                let fs = store.getattr("fs")?;
+                let fs_name = fs.get_type().name()?;
+                let fs_name = fs_name.to_str()?;
+                let path: String = store.getattr("path")?.extract()?;
+                let storage_options: HashMap<String, Bound<'py, PyAny>> =
+                    fs.getattr("storage_options")?.extract()?;
+                match fs_name {
+                    "HTTPFileSystem" => {
+                        StoreKind::Http(HttpStoreConfig::new(&path, &storage_options)?)
+                    }
+                    _ => {
+                        return Err(PyErr::new::<PyNotImplementedError, _>(format!(
+                            "zarrs-python does not support {fs_name} (FsspecStore) stores"
+                        )));
+                    }
+                }
+            }
+            "ObjectStore" => {
+                let underlying_store = store.getattr("store")?;
+                let external_object_store: PyExternalObjectStore = underlying_store.extract()?;
+                let object_store: Arc<dyn object_store::ObjectStore> =
+                    external_object_store.into_dyn();
+                StoreKind::ObStore(ObStoreConfig::new(object_store))
             }
             _ => {
                 return Err(PyErr::new::<PyNotImplementedError, _>(format!(
@@ -58,12 +87,16 @@ impl StoreConfig {
     pub fn direct_io(&mut self, flag: bool) {
         match &mut self.kind {
             StoreKind::Filesystem(config) => config.direct_io(flag),
+            StoreKind::Http(_config) => (),
+            StoreKind::ObStore(_config) => (),
         }
     }
 
     pub fn file_handle_cache_size(&mut self, size: usize) {
         match &mut self.kind {
             StoreKind::Filesystem(config) => config.file_handle_cache_size(size),
+            StoreKind::Http(_config) => (),
+            StoreKind::ObStore(_config) => (),
         }
     }
 }
@@ -80,6 +113,8 @@ impl TryFrom<&StoreConfig> for ReadableWritableListableStorage {
     fn try_from(value: &StoreConfig) -> Result<Self, Self::Error> {
         match &value.kind {
             StoreKind::Filesystem(config) => config.try_into(),
+            StoreKind::Http(config) => config.try_into(),
+            StoreKind::ObStore(config) => config.try_into(),
         }
     }
 }
