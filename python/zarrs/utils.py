@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import itertools
 import operator
 import os
 from dataclasses import dataclass
@@ -193,8 +192,7 @@ def get_implicit_fill_value(dtype: ZDType, fill_value: Any) -> Any:
 
 @dataclass(frozen=True)
 class RustChunkInfo:
-    # A ChunkItems handle for a read, a list for a write.
-    chunk_info_with_indices: list[ChunkItem] | ChunkItems
+    chunk_info_with_indices: list[ChunkItem]
     write_empty_chunks: bool
 
 
@@ -265,13 +263,17 @@ def _axis_runs(sel: Any, out: Any, extent: int, out_extent: int) -> tuple | None
     if idx is None or pos is None or idx.size != pos.size or idx.size == 0:
         return None
     # A run continues while both the read and the write step by one.
-    heads = np.flatnonzero(np.r_[True, (np.diff(idx) != 1) | (np.diff(pos) != 1)])
-    return idx[heads], np.diff(np.r_[heads, idx.size]), pos[heads]
+    breaks = np.flatnonzero((np.diff(idx) != 1) | (np.diff(pos) != 1)) + 1
+    heads = np.empty(breaks.size + 1, dtype=np.intp)
+    heads[0], heads[1:] = 0, breaks
+    ends = np.empty_like(heads)
+    ends[:-1], ends[-1] = breaks, idx.size
+    return idx[heads], ends - heads, pos[heads]
 
 
 def _box_args(
     entry, shape: tuple[int, ...], drop_axes: tuple[int, ...], inner_shape
-) -> list[tuple] | None:
+) -> tuple | None:
     """`ChunkItems.push_box` arguments for one orthogonal entry, or None if it is not served.
 
     Any mix of step-1 or strided slices, scalars and index arrays in any order: each axis is a
@@ -308,7 +310,7 @@ def _box_args(
     if any(r is None for r in runs):
         return None
     lo, length, out = (list(column) for column in zip(*runs, strict=True))
-    return [("box", byte_getter.path, chunk_shape, inner, tuple(shape), lo, length, out)]
+    return byte_getter.path, chunk_shape, inner, tuple(shape), lo, length, out
 
 
 def chunk_info_for_read(
@@ -316,7 +318,7 @@ def chunk_info_for_read(
     drop_axes: tuple[int, ...],
     shape: tuple[int, ...],
     inner_chunk_shape: tuple[int, ...] | None,
-) -> RustChunkInfo:
+) -> ChunkItems:
     """A `ChunkItems` handle for a read batch; raises if any entry is not served."""
     entries = list(_as_int64_batch_info(batch_info))
     unit_args = [
@@ -324,9 +326,9 @@ def chunk_info_for_read(
     ]
     if unit_args and all(args is not None for args in unit_args):
         handle = ChunkItems()
-        for _, *args in itertools.chain.from_iterable(unit_args):
+        for args in unit_args:
             handle.push_box(*args)
-        return RustChunkInfo(handle, write_empty_chunks=True)
+        return handle
 
     raise DiscontiguousArrayError("this selection is not served by the chunk-unit path")
 

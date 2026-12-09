@@ -45,6 +45,13 @@ pub fn is_whole_chunk(item: &ChunkItem) -> bool {
         && item.chunk_subset.shape() == bytemuck::must_cast_slice::<_, u64>(&item.shape)
 }
 
+/// Python's `warnings.warn(message)`.
+pub(crate) fn warn(py: pyo3::Python<'_>, message: &str) -> PyResult<()> {
+    use pyo3::types::PyAnyMethods as _;
+    py.import("warnings")?.call_method1("warn", (message,))?;
+    Ok(())
+}
+
 /// A partial decoder that reads one store key.
 pub(crate) fn key_partial_decoder(
     store: &ReadableStorage,

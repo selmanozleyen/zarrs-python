@@ -25,7 +25,7 @@ use zarrs::config::global_config;
 use zarrs::convert::array_metadata_v2_to_v3;
 use zarrs::plugin::ZarrVersion;
 use zarrs::storage::{
-    StoreKey, SyncReadableStorage as ReadableStorage,
+    SyncReadableStorage as ReadableStorage,
     SyncReadableWritableListableStorage as ReadableWritableListableStorage,
 };
 
@@ -44,56 +44,6 @@ use crate::concurrency::ChunkConcurrentLimitAndCodecOptions;
 use crate::store::StoreConfig;
 use crate::utils::{PyCodecErrExt, PyErrExt as _};
 
-const NATIVE_ENDIAN: &str = if cfg!(target_endian = "little") {
-    "little"
-} else {
-    "big"
-};
-
-/// Whether the innermost chunk's chain -- the sharding codec's inner chain, or the array's own
-/// when unsharded -- is exactly `bytes` in native order, so a row's bytes can be read without
-/// decoding the chunk around it.
-fn inner_chunk_is_raw(array_metadata_json: &str) -> bool {
-    let Ok(meta) = serde_json::from_str::<serde_json::Value>(array_metadata_json) else {
-        return false;
-    };
-    let Some(codecs) = meta.get("codecs").and_then(|c| c.as_array()) else {
-        return false;
-    };
-    if let [only] = codecs.as_slice()
-        && only.get("name").and_then(|n| n.as_str()) == Some("bytes")
-    {
-        let endian = only
-            .get("configuration")
-            .and_then(|c| c.get("endian"))
-            .and_then(serde_json::Value::as_str);
-        return endian.unwrap_or("little") == NATIVE_ENDIAN;
-    }
-    for codec in codecs {
-        if codec.get("name").and_then(|n| n.as_str()) != Some("sharding_indexed") {
-            continue;
-        }
-        let inner = codec
-            .get("configuration")
-            .and_then(|c| c.get("codecs"))
-            .and_then(|c| c.as_array());
-        let Some(inner) = inner else { return false };
-        let [only] = inner.as_slice() else {
-            return false;
-        };
-        if only.get("name").and_then(|n| n.as_str()) != Some("bytes") {
-            return false;
-        }
-        // Absent means little, the v3 default.
-        let endian = only
-            .get("configuration")
-            .and_then(|c| c.get("endian"))
-            .and_then(serde_json::Value::as_str);
-        return endian.unwrap_or("little") == NATIVE_ENDIAN;
-    }
-    false
-}
-
 // TODO: Use a OnceLock for store with get_or_try_init when stabilised?
 #[gen_stub_pyclass]
 #[pyclass]
@@ -104,7 +54,6 @@ pub(crate) struct CodecPipelineImpl {
     /// The writable handle -- `None` when zarr-python opened the store read-only. Same object
     /// as `readable_store`; the read-only case simply never keeps a writable view of it.
     pub(crate) writable_store: Option<ReadableWritableListableStorage>,
-    /// Used by the first read to size the read pool from the storage.
     pub(crate) codec_chain: Arc<CodecChainBound>,
     pub(crate) codec_options: CodecOptions,
     pub(crate) chunk_concurrent_minimum: usize,
@@ -114,14 +63,11 @@ pub(crate) struct CodecPipelineImpl {
     pub(crate) data_type: DataType,
     /// `None` if the read path does not serve this codec chain.
     pub(crate) shard: Option<Arc<shard_index::ShardInfo>>,
-    pub(crate) shard_indexes: Mutex<HashMap<StoreKey, Arc<shard_index::ShardDecoder>>>,
-    pub(crate) subshard_indexes:
-        Mutex<HashMap<(StoreKey, Vec<u64>), Arc<shard_index::ShardDecoder>>>,
+    pub(crate) shard_indexes: Mutex<read_decode::IndexCache>,
     /// Only for a read-only store: a write moves the bytes an index addresses.
     pub(crate) cache_shard_indexes: bool,
     /// Whether any of the chunk-concurrency options was set, which reads ignore.
     pub(crate) chunk_concurrency_asked: bool,
-    pub(crate) inner_chunk_is_raw: bool,
 }
 
 impl CodecPipelineImpl {
@@ -315,13 +261,11 @@ impl CodecPipelineImpl {
         if !self.chunk_concurrency_asked || SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
-        py.import("warnings")?.call_method1(
-            "warn",
-            (
-                "codec_pipeline.chunk_concurrent_minimum, chunk_concurrent_maximum and \
-              threading.max_workers apply to writes only; reads use codec_pipeline.read_workers \
-              and decode_workers.",
-            ),
+        utils::warn(
+            py,
+            "codec_pipeline.chunk_concurrent_minimum, chunk_concurrent_maximum and \
+             threading.max_workers apply to writes only; reads use codec_pipeline.read_workers \
+             and decode_workers.",
         )?;
         Ok(())
     }
@@ -335,8 +279,7 @@ impl CodecPipelineImpl {
         let shard = self.shard.as_ref()?;
         Some(
             shard
-                .subchunk_shape
-                .as_ref()
+                .subchunk_shape()
                 .map(|s| s.iter().map(|d| d.get()).collect())
                 .unwrap_or_default(),
         )
@@ -429,10 +372,8 @@ impl CodecPipelineImpl {
             data_type,
             shard,
             shard_indexes: Mutex::new(HashMap::new()),
-            subshard_indexes: Mutex::new(HashMap::new()),
             cache_shard_indexes: writable_store.is_none(),
             writable_store,
-            inner_chunk_is_raw: inner_chunk_is_raw(array_metadata),
         })
     }
 
@@ -462,17 +403,21 @@ impl CodecPipelineImpl {
         let shard = self.shard.as_ref().ok_or_else(|| {
             PyRuntimeError::new_err("this array's codec chain is not served by the read path")
         })?;
+        // Length-one axes do not move a byte: the read path adds them for dropped scalar axes.
+        let squeezed = |dims: &mut dyn Iterator<Item = u64>| dims.filter(|d| *d != 1).collect::<Vec<_>>();
+        if let Some(item) = items.first()
+            && squeezed(&mut value.shape().iter().map(|&d| d as u64))
+                != squeezed(&mut item.array_shape.iter().map(|d| d.get()))
+        {
+            return Err(PyValueError::new_err(format!(
+                "the output has shape {:?}, the selection {:?}",
+                value.shape(),
+                item.array_shape
+            )));
+        }
         let output = Self::nparray_to_unsafe_cell_slice(value, self.element_size()?)?;
-        let output_len = output.len();
         py.detach(|| {
-            self.retrieve_chunk_units(
-                shard,
-                items,
-                output,
-                output_len,
-                &pools,
-                config.read_ahead_bytes,
-            )
+            self.retrieve_chunk_units(shard, items, output, &pools, config.read_ahead_bytes)
         })
     }
 
