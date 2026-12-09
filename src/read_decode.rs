@@ -136,7 +136,7 @@ impl CodecPipelineImpl {
 
         let located = self.locate_chunks(items, &ctx, read_pool)?;
         prove_boxes(&located, output.len(), element_size)?;
-        let jobs = jobs(&located, output, &ctx)?;
+        let jobs = jobs(&located, output, &ctx, read_pool.width())?;
 
         let failure: Mutex<Option<String>> = Mutex::new(None);
         // Every job is queued at once and the pool widths are the only bound. A reader hands each
@@ -373,10 +373,17 @@ pub(crate) fn read_runs_raw(runs: usize, elements: u64, element_size: usize) -> 
     runs <= RAW_MAX_READS || bytes / runs.max(1) as u64 >= RAW_MIN_RUN_BYTES
 }
 
-/// A read stops taking more of its shard past this many bytes, so one large shard is still
-/// read by several readers at once.
+/// A read never takes more of its shard than this.
 // ponytail: fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
 const JOB_BYTES: u64 = 4 << 20;
+/// Reads per reader a call aims for, so a small call still keeps every reader busy and its
+/// first decodes start early.
+// ponytail: 4 is a guess; calls running at once share the readers, which this does not see.
+const READS_PER_READER: u64 = 4;
+
+pub(crate) static READ_CALLS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static READS: AtomicU64 = AtomicU64::new(0);
 
 /// Every output box of the call is inside one output, no two overlap, and together they hold
 /// exactly the output's elements: every byte is written exactly once. The views the jobs build
@@ -440,12 +447,14 @@ struct Job<'a> {
     output: UnsafeCellSlice<'a, u8>,
 }
 
-/// The decode units, then grouped into reads by store key, up to `JOB_BYTES` each. An absent
+/// The decode units, then grouped into reads by store key: about `READS_PER_READER` reads per
+/// reader for the whole call, each at most `JOB_BYTES` and at least one unit. An absent
 /// chunk is filled here and needs no read.
 fn jobs<'a>(
     located: &[(&'a ChunkItem, Option<Extent>)],
     output: UnsafeCellSlice<'a, u8>,
     ctx: &'a JobContext,
+    readers: usize,
 ) -> PyResult<Vec<Job<'a>>> {
     let shape: Vec<u64> = ctx.decode_shape.iter().map(|d| d.get()).collect();
     let size = ctx.element_size as u64;
@@ -488,12 +497,15 @@ fn jobs<'a>(
 
     // A shard's units in file order, so adjacent chunks merge into one range.
     units.sort_by_key(|(key, unit)| (*key, unit.ranges[0].0));
+    let unit_bytes = |unit: &Unit<'_>| -> u64 { unit.ranges.iter().map(|(_, len)| len.unwrap_or(JOB_BYTES)).sum() };
+    let total: u64 = units.iter().map(|(_, unit)| unit_bytes(unit)).sum();
+    let cut = (total / (READS_PER_READER * readers.max(1) as u64)).clamp(1, JOB_BYTES);
     let mut jobs: Vec<Job<'a>> = Vec::new();
     let mut bytes = 0u64;
     for (key, unit) in units {
-        let unit_bytes: u64 = unit.ranges.iter().map(|(_, len)| len.unwrap_or(JOB_BYTES)).sum();
+        let unit_bytes = unit_bytes(&unit);
         match jobs.last_mut() {
-            Some(job) if job.key == key && bytes + unit_bytes <= JOB_BYTES => {
+            Some(job) if job.key == key && bytes + unit_bytes <= cut => {
                 bytes += unit_bytes;
                 job.units.push(unit);
             }
@@ -503,6 +515,9 @@ fn jobs<'a>(
             }
         }
     }
+    READ_CALLS.fetch_add(1, Ordering::Relaxed);
+    READ_BYTES.fetch_add(total, Ordering::Relaxed);
+    READS.fetch_add(jobs.len() as u64, Ordering::Relaxed);
     // Queued in output order, so on high-latency storage chunks arrive roughly as wanted.
     jobs.sort_by_key(|job| job.units.iter().flat_map(|u| &u.items).map(|i| output_offset(i)).min());
     Ok(jobs)
