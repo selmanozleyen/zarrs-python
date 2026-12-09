@@ -55,3 +55,19 @@ def test_a_writable_array_still_writes(array: tuple[Path, np.ndarray]) -> None:
     expected = values.copy()
     expected[0:16] = -1.0
     np.testing.assert_array_equal(zarr.open_array(path, mode="r")[:], expected)
+
+
+@pytest.mark.parametrize(
+    ("mode", "configured", "expected"),
+    [("r", None, 128), ("r+", None, 0), ("r", 0, 0), ("r+", 7, 7)],
+)
+def test_file_handle_cache_defaults_on_only_read_only(
+    array: tuple[Path, np.ndarray], mode: str, configured: int | None, expected: int
+) -> None:
+    """zarr-python's own writes bypass the handle cache's invalidation, so caching handles
+    by default is safe only when the array cannot be modified through this store."""
+    from zarrs.pipeline import _file_handle_cache_size
+
+    store = zarr.open_array(array[0], mode=mode).store
+    with zarr.config.set({"codec_pipeline.file_handle_cache_size": configured}):
+        assert _file_handle_cache_size(store) == expected

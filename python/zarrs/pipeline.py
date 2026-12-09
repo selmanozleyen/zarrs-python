@@ -67,6 +67,19 @@ def _read_config() -> tuple[int | None, int | None, bool, int | None]:
     )
 
 
+# Reads go one inner chunk at a time, so without cached handles every read reopens its shard.
+_READ_ONLY_FILE_HANDLE_CACHE_SIZE = 128
+
+
+def _file_handle_cache_size(store: Store) -> int:
+    """The configured size; unset, cache handles only when nothing can modify the files
+    through this array (zarr-python's own writes bypass the cache's invalidation)."""
+    size = config.get("codec_pipeline.file_handle_cache_size", None)
+    if size is not None:
+        return size
+    return _READ_ONLY_FILE_HANDLE_CACHE_SIZE if store.read_only else 0
+
+
 def get_codec_pipeline_impl(
     metadata: ArrayMetadata, store: Store, *, strict: bool
 ) -> CodecPipelineImpl | None:
@@ -88,9 +101,7 @@ def get_codec_pipeline_impl(
             ),
             num_threads=config.get("threading.max_workers", None),
             direct_io=config.get("codec_pipeline.direct_io", False),
-            file_handle_cache_size=config.get(
-                "codec_pipeline.file_handle_cache_size", 0
-            ),
+            file_handle_cache_size=_file_handle_cache_size(store),
         )
     except TypeError as e:
         if strict:
