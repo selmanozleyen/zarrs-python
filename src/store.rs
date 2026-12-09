@@ -1,12 +1,9 @@
-
-
 use pyo3::{
     Borrowed, FromPyObject, PyAny, PyErr, PyResult,
     exceptions::PyNotImplementedError,
     types::{PyAnyMethods, PyStringMethods, PyTypeMethods},
 };
-use zarrs::storage::SyncReadableWritableListableStorage;
-
+use zarrs::storage::SyncReadableWritableListableStorage as ReadableWritableListableStorage;
 
 mod filesystem;
 
@@ -77,7 +74,7 @@ impl pyo3_stub_gen::PyStubType for StoreConfig {
     }
 }
 
-impl TryFrom<&StoreConfig> for SyncReadableWritableListableStorage {
+impl TryFrom<&StoreConfig> for ReadableWritableListableStorage {
     type Error = PyErr;
 
     fn try_from(value: &StoreConfig) -> Result<Self, Self::Error> {
@@ -86,4 +83,3 @@ impl TryFrom<&StoreConfig> for SyncReadableWritableListableStorage {
         }
     }
 }
-

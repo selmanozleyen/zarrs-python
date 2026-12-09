@@ -37,9 +37,11 @@ impl ChunkConcurrentLimitAndCodecOptions for Vec<ChunkItem> {
             &RecommendedConcurrency::new(min_concurrent_chunks..max_concurrent_chunks),
             &codec_concurrency,
         );
-        // zarrs 0.24: the compute target moved out of CodecOptions into per-call Resources.
-        let codec_options = codec_pipeline_impl.codec_options.clone();
         let resources = Resources::default().with_compute_target(codec_concurrent_limit);
-        Ok(Some((chunk_concurrent_limit, codec_options, resources)))
+        Ok(Some((
+            chunk_concurrent_limit,
+            codec_pipeline_impl.codec_options.clone(),
+            resources,
+        )))
     }
 }

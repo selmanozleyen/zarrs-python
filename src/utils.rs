@@ -1,7 +1,10 @@
 use std::fmt::Display;
+use std::sync::Arc;
 
 use pyo3::{PyErr, PyResult, PyTypeInfo};
 use zarrs::array::CodecError;
+use zarrs::array::SyncBytesPartialDecoderTraits;
+use zarrs::storage::{StoreKey, SyncReadableStorage as ReadableStorage};
 
 use crate::ChunkItem;
 
@@ -40,4 +43,12 @@ impl<T> PyCodecErrExt<T> for Result<T, CodecError> {
 pub fn is_whole_chunk(item: &ChunkItem) -> bool {
     item.chunk_subset.start().iter().all(|&o| o == 0)
         && item.chunk_subset.shape() == bytemuck::must_cast_slice::<_, u64>(&item.shape)
+}
+
+/// A partial decoder that reads one store key.
+pub(crate) fn key_partial_decoder(
+    store: &ReadableStorage,
+    key: &StoreKey,
+) -> Arc<dyn SyncBytesPartialDecoderTraits> {
+    Arc::new((store.clone(), key.clone()))
 }
