@@ -289,3 +289,40 @@ fn test_push_runs_splits_runs_per_shard_in_one_call() -> PyResult<()> {
         Ok(())
     })
 }
+
+/// An unsharded `bytes`-only array is raw too; a compressed one is not.
+#[test]
+fn test_unsharded_bytes_is_raw() {
+    let meta = |codecs: &str| format!(r#"{{"codecs":[{codecs}]}}"#);
+    assert_eq!(
+        crate::inner_chunk_is_raw(&meta(r#"{"name":"bytes"}"#)),
+        cfg!(target_endian = "little")
+    );
+    assert!(!crate::inner_chunk_is_raw(&meta(
+        r#"{"name":"bytes"},{"name":"zstd"}"#
+    )));
+}
+
+/// Few runs, or long ones, are read as byte ranges; many short ones read the whole chunk.
+#[test]
+fn test_read_runs_raw() {
+    let rows = |rs: &[u64], row: u64| rs.iter().map(|r| r * row).collect::<Vec<u64>>();
+    // 4 rows of 128 KiB (u16, 65536 elements): long runs.
+    assert!(crate::read_decode::read_runs_raw(
+        &rows(&[1, 9, 40, 200], 65536),
+        65536,
+        2
+    ));
+    // 4 rows of 1 KiB: short runs, past RAW_MAX_READS.
+    assert!(!crate::read_decode::read_runs_raw(
+        &rows(&[1, 9, 40, 60], 512),
+        512,
+        2
+    ));
+    // 2 short runs: within RAW_MAX_READS.
+    assert!(crate::read_decode::read_runs_raw(
+        &rows(&[1, 9], 512),
+        512,
+        2
+    ));
+}

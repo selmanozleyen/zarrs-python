@@ -493,7 +493,9 @@ fn carve<'a>(
         let pieces = std::mem::take(&mut taken[i]);
         match range {
             // Uncompressed: read each run as its own byte range, if that is few reads.
-            Some(range) if ctx.raw && raw_runs(coords_of(item)?, item.run_len) <= RAW_MAX_READS => {
+            Some(range)
+                if ctx.raw && read_runs_raw(coords_of(item)?, item.run_len, element_size) =>
+            {
                 raw_row_jobs(
                     item,
                     *range,
@@ -671,8 +673,20 @@ pub(crate) fn raw_runs(coords: &[u64], run_len: u64) -> usize {
     coord_runs(coords, run_len).count()
 }
 
-/// Past this many reads per chunk, reading the whole chunk is cheaper.
+/// Past this many reads per chunk, reading the whole chunk is cheaper...
 const RAW_MAX_READS: usize = 2;
+/// ...unless the runs are this long on average, when the bytes skipped outweigh the reads.
+// ponytail: fixed at 64 KiB from one SSD; measured off Lustre only, where an RPC is 1-4 MiB.
+const RAW_MIN_RUN_BYTES: u64 = 64 * 1024;
+
+/// Read an uncompressed item's runs as their own byte ranges, rather than its whole chunk.
+pub(crate) fn read_runs_raw(coords: &[u64], run_len: u64, element_size: usize) -> bool {
+    let runs = raw_runs(coords, run_len);
+    let bytes = (coords.len() as u64)
+        .saturating_mul(run_len)
+        .saturating_mul(element_size as u64);
+    runs <= RAW_MAX_READS || bytes / runs as u64 >= RAW_MIN_RUN_BYTES
+}
 
 /// One job per run of consecutive rows, each reading exactly its own bytes.
 fn raw_row_jobs<'a>(
