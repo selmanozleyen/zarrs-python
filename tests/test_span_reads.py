@@ -64,7 +64,8 @@ def _axis0_runs(read) -> list[int]:
 
     def watched(*args, **kwargs):
         out = original(*args, **kwargs)
-        seen.extend(len(push[5][0]) for push in out or ())
+        if out is not None:
+            seen.append(len(out[4][0]))
         return out
 
     utils._box_args = watched
