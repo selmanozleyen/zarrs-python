@@ -888,8 +888,11 @@ pub(crate) static INDEX_CALL_HITS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static INDEX_ARRAY_HITS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static INDEX_BUILDS: AtomicU64 = AtomicU64::new(0);
 
+/// The cores this process may use, looked up once: on Linux each lookup reads the cgroup
+/// quota files, which every read call would otherwise pay.
 fn default_pool_size() -> usize {
-    std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get)
+    static CORES: OnceLock<usize> = OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get))
 }
 
 /// Reads kept in flight however few the cores; an idle reader is a parked thread.
@@ -905,27 +908,115 @@ static READ_POOL: OnceLock<Arc<QueuePool>> = OnceLock::new();
 type QueueTask = Box<dyn FnOnce() + Send + 'static>;
 type Panic = Box<dyn std::any::Any + Send>;
 
-/// Worker threads blocked on one queue, built once and never resized.
+/// Worker threads serving one queue, built once and never resized.
+///
+/// An idle worker waits on a stack, and a new task wakes the one that went idle last. A light
+/// load (one chunk per call) then stays on the few threads whose stacks, caches and malloc
+/// arenas are warm, rather than rotating through every thread of a 64-wide read pool; a
+/// backlog still wakes as many as there are tasks.
 pub(crate) struct QueuePool {
-    tx: crossbeam_channel::Sender<QueueTask>,
+    shared: Arc<PoolShared>,
     width: usize,
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    threads: OnceLock<Vec<std::thread::Thread>>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    tasks: std::collections::VecDeque<QueueTask>,
+    /// Idle workers, most recently idle last.
+    idle: Vec<usize>,
+    /// Whether each worker is on `idle`, so a spurious wakeup neither pushes it twice nor
+    /// leaves a busy worker there to be woken in place of an idle one.
+    parked: Vec<bool>,
+    /// Workers woken and not yet back at the queue, and which they are: a task already has a
+    /// worker on its way while there are no more queued tasks than these.
+    waking: usize,
+    woken: Vec<bool>,
 }
 
 impl QueuePool {
     fn new(width: usize, name: &'static str) -> PyResult<Self> {
-        let (tx, rx) = crossbeam_channel::unbounded::<QueueTask>();
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState {
+                parked: vec![false; width],
+                woken: vec![false; width],
+                ..PoolState::default()
+            }),
+            threads: OnceLock::new(),
+        });
+        let mut threads = Vec::with_capacity(width);
         for i in 0..width {
-            let rx = rx.clone();
-            std::thread::Builder::new()
+            let shared = shared.clone();
+            let handle = std::thread::Builder::new()
                 .name(format!("zarrs-{name}-{i}"))
-                .spawn(move || rx.iter().for_each(|task| task()))
+                .spawn(move || shared.work(i))
                 .map_err(|e| PyRuntimeError::new_err(format!("could not create the {name} pool: {e}")))?;
+            threads.push(handle.thread().clone());
         }
-        Ok(Self { tx, width })
+        // Workers park until a task names them, which needs every handle first.
+        let _ = shared.threads.set(threads);
+        Ok(Self { shared, width })
     }
 
     pub(crate) fn width(&self) -> usize {
         self.width
+    }
+
+    fn send(&self, task: QueueTask) {
+        let wake = {
+            let mut state = self.shared.state.lock().expect("pool queue poisoned");
+            state.tasks.push_back(task);
+            let wake = if state.tasks.len() > state.waking { state.idle.pop() } else { None };
+            if let Some(i) = wake {
+                state.parked[i] = false;
+                state.woken[i] = true;
+                state.waking += 1;
+            }
+            wake
+        };
+        if let (Some(i), Some(threads)) = (wake, self.shared.threads.get()) {
+            threads[i].unpark();
+        }
+    }
+}
+
+impl PoolShared {
+    fn work(&self, me: usize) {
+        loop {
+            let task = {
+                let mut state = self.state.lock().expect("pool queue poisoned");
+                if state.woken[me] {
+                    state.woken[me] = false;
+                    state.waking -= 1;
+                }
+                match state.tasks.pop_front() {
+                    Some(task) => {
+                        if state.parked[me] {
+                            state.parked[me] = false;
+                            state.idle.retain(|&i| i != me);
+                        }
+                        Some(task)
+                    }
+                    None => {
+                        if !state.parked[me] {
+                            state.parked[me] = true;
+                            state.idle.push(me);
+                        }
+                        None
+                    }
+                }
+            };
+            match task {
+                Some(task) => task(),
+                // Woken by `send` (which took this worker off the stack) or spuriously; either
+                // way the loop looks at the queue again.
+                None => std::thread::park(),
+            }
+        }
     }
 }
 
@@ -954,7 +1045,7 @@ impl Batch {
         });
         // SAFETY: `b` goes when the task finishes, and `batch` waits for every clone of it.
         let task: QueueTask = unsafe { std::mem::transmute(task) };
-        pool.tx.send(task).expect("a pool's queue is never closed");
+        pool.send(task);
     }
 }
 
@@ -1449,6 +1540,31 @@ mod tests {
         ahead.release(6);
         assert_eq!(ahead.acquire(25), 10, "an oversized chunk holds the whole budget");
         ahead.release(10);
+    }
+
+    #[test]
+    fn a_light_load_stays_on_one_worker_and_a_burst_wakes_them_all() {
+        let pool = QueuePool::new(32, "test").expect("a pool");
+        // 32 tasks that each wait for all 32: only done if every worker runs.
+        let barrier = std::sync::Barrier::new(32);
+        batch(|b| {
+            for _ in 0..32 {
+                unsafe { b.spawn(&pool, || { barrier.wait(); }) };
+            }
+        });
+        // Every worker has started; let the last of them go back to the idle stack.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // One task at a time: a worker that just went idle takes the next. The one that ran the
+        // last task may not be back on the stack yet, so two or three alternate -- not 32.
+        let names = Mutex::new(std::collections::HashSet::new());
+        for _ in 0..100 {
+            batch(|b| unsafe {
+                b.spawn(&pool, || {
+                    names.lock().unwrap().insert(std::thread::current().name().map(str::to_owned));
+                });
+            });
+        }
+        assert!(names.lock().unwrap().len() <= 4, "{:?}", names.lock().unwrap());
     }
 
     /// The defaults at the sizes they were measured on.
