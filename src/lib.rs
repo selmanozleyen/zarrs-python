@@ -50,8 +50,9 @@ const NATIVE_ENDIAN: &str = if cfg!(target_endian = "little") {
     "big"
 };
 
-/// Whether the sharding codec's inner chain is exactly `bytes` in native order, so a row's bytes
-/// can be read without decoding the chunk around it.
+/// Whether the innermost chunk's chain -- the sharding codec's inner chain, or the array's own
+/// when unsharded -- is exactly `bytes` in native order, so a row's bytes can be read without
+/// decoding the chunk around it.
 fn inner_chunk_is_raw(array_metadata_json: &str) -> bool {
     let Ok(meta) = serde_json::from_str::<serde_json::Value>(array_metadata_json) else {
         return false;
@@ -59,6 +60,15 @@ fn inner_chunk_is_raw(array_metadata_json: &str) -> bool {
     let Some(codecs) = meta.get("codecs").and_then(|c| c.as_array()) else {
         return false;
     };
+    if let [only] = codecs.as_slice()
+        && only.get("name").and_then(|n| n.as_str()) == Some("bytes")
+    {
+        let endian = only
+            .get("configuration")
+            .and_then(|c| c.get("endian"))
+            .and_then(serde_json::Value::as_str);
+        return endian.unwrap_or("little") == NATIVE_ENDIAN;
+    }
     for codec in codecs {
         if codec.get("name").and_then(|n| n.as_str()) != Some("sharding_indexed") {
             continue;
