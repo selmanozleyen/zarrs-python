@@ -1,5 +1,4 @@
 //! Reading and decoding the innermost chunks of one call, concurrently.
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -11,17 +10,16 @@ use pyo3::types::PyAnyMethods;
 use pyo3::{PyResult, Python};
 use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::array::{
-    ArrayBytesDecodeIntoTarget, ArrayBytesFixedDisjointView, ArraySubset, ArrayToBytesCodecTraits,
-    CodecOptions, FillValue, ravel_indices,
+    ArrayBytesFixedDisjointView, ArrayBytesTarget, ArraySubset, ArrayToBytesCodecDecodeIntoExt,
+    CodecOptions, CowBytes, FillValue, Resources, ravel_indices,
 };
 use zarrs::storage::byte_range::ByteRange;
-use zarrs::storage::{MaybeBytes, ReadableStorage, StoreKey};
+use zarrs::storage::{MaybeBytes, StoreKey, SyncReadableStorage as ReadableStorage};
 
 use crate::CodecPipelineImpl;
 use crate::chunk_item::ChunkItem;
-use crate::shard_index::ShardInfo;
+use crate::shard_index::{ShardDecoder, ShardInfo};
 use zarrs::array::codec::api::ByteIntervalPartialDecoder;
-use zarrs::array::codec::array_to_bytes::sharding::ShardingPartialDecoder;
 
 use crate::utils::{
     PyCodecErrExt as _, PyErrExt as _, coord_runs, gather, gather_pieces, key_partial_decoder,
@@ -33,6 +31,8 @@ struct JobContext {
     shard: Arc<ShardInfo>,
     store: ReadableStorage,
     codec_options: CodecOptions,
+    /// One decode per job: the decode pool, not the codec, is the parallelism.
+    resources: Resources,
     element_size: usize,
     fill_value: FillValue,
     /// An unsharded chunk may be missing; a chunk its shard index names may not.
@@ -54,7 +54,11 @@ struct ReadAhead {
 
 impl ReadAhead {
     fn new(limit: usize) -> Self {
-        Self { limit: limit.max(1), held: Mutex::new(0), freed: std::sync::Condvar::new() }
+        Self {
+            limit: limit.max(1),
+            held: Mutex::new(0),
+            freed: std::sync::Condvar::new(),
+        }
     }
 
     /// Wait for room for `want` bytes and hold them; returns what to give back.
@@ -81,8 +85,8 @@ pub(crate) const READ_AHEAD_BYTES: usize = 256 << 20;
 /// Shard and subshard decoders built during one call.
 #[derive(Default)]
 struct CallDecoders {
-    shards: HashMap<StoreKey, Arc<ShardingPartialDecoder>>,
-    subshards: HashMap<(StoreKey, Vec<u64>), Arc<ShardingPartialDecoder>>,
+    shards: HashMap<StoreKey, Arc<ShardDecoder>>,
+    subshards: HashMap<(StoreKey, Vec<u64>), Arc<ShardDecoder>>,
 }
 
 impl CodecPipelineImpl {
@@ -101,7 +105,8 @@ impl CodecPipelineImpl {
             raw: self.inner_chunk_is_raw,
             shard: shard.clone(),
             store: self.readable_store.clone(),
-            codec_options: self.codec_options.with_concurrent_target(1),
+            codec_options: self.codec_options.clone(),
+            resources: Resources::default().with_compute_target(1),
             element_size,
             fill_value: self.fill_value.clone(),
             may_be_absent: shard.depth() == 0,
@@ -147,7 +152,11 @@ impl CodecPipelineImpl {
             for job in jobs {
                 let (failure, ctx, task_b) = (&failure, &ctx, b.clone());
                 // SAFETY: `jobs`, `failure`, `ctx` and the pools all outlive this `batch` call.
-                unsafe { b.spawn(read_pool, move || read_one(job, decode_pool, &task_b, failure, ctx)) };
+                unsafe {
+                    b.spawn(read_pool, move || {
+                        read_one(job, decode_pool, &task_b, failure, ctx)
+                    })
+                };
             }
         });
 
@@ -160,14 +169,14 @@ impl CodecPipelineImpl {
     /// A decoder from `call_cache`, then `array_cache`, or built and inserted into both.
     fn decoder_or_read<K, B>(
         &self,
-        array_cache: &Mutex<HashMap<K, Arc<ShardingPartialDecoder>>>,
-        call_cache: &mut HashMap<K, Arc<ShardingPartialDecoder>>,
+        array_cache: &Mutex<HashMap<K, Arc<ShardDecoder>>>,
+        call_cache: &mut HashMap<K, Arc<ShardDecoder>>,
         key: &K,
         build: B,
-    ) -> PyResult<Arc<ShardingPartialDecoder>>
+    ) -> PyResult<Arc<ShardDecoder>>
     where
         K: Eq + std::hash::Hash + Clone,
-        B: FnOnce() -> PyResult<ShardingPartialDecoder>,
+        B: FnOnce() -> PyResult<ShardDecoder>,
     {
         if let Some(found) = call_cache.get(key) {
             INDEX_CALL_HITS.fetch_add(1, Ordering::Relaxed);
@@ -243,6 +252,7 @@ impl CodecPipelineImpl {
                         key_partial_decoder(&self.readable_store, &item.key),
                         item.shape.clone(),
                         &ctx.codec_options,
+                        &ctx.resources,
                     )
                 })?
             } else {
@@ -255,7 +265,13 @@ impl CodecPipelineImpl {
                     || {
                         let input =
                             Arc::new(ByteIntervalPartialDecoder::new(file.clone(), base, len));
-                        shard.level_decoder(depth, input, shard_shape.clone(), &ctx.codec_options)
+                        shard.level_decoder(
+                            depth,
+                            input,
+                            shard_shape.clone(),
+                            &ctx.codec_options,
+                            &ctx.resources,
+                        )
                     },
                 )?
             };
@@ -396,7 +412,10 @@ fn carve<'a>(
     }
     let real_inner = (
         ctx.decode_shape[0].get(),
-        ctx.decode_shape[1..].iter().map(|d| d.get()).product::<u64>(),
+        ctx.decode_shape[1..]
+            .iter()
+            .map(|d| d.get())
+            .product::<u64>(),
     );
     for (i, (item, _)) in located.iter().enumerate() {
         let coords = coords_of(item)?;
@@ -405,11 +424,7 @@ fn carve<'a>(
             return Err(PyRuntimeError::new_err(format!(
                 "{} was described against an inner chunk of split {} and row stride {}, but \
                  this array decodes {} by {}; its coordinates would address the wrong elements",
-                item.key,
-                item.claimed_inner.0,
-                item.claimed_inner.1,
-                real_inner.0,
-                real_inner.1,
+                item.key, item.claimed_inner.0, item.claimed_inner.1, real_inner.0, real_inner.1,
             )));
         }
         let wanted = match &item.out_offsets {
@@ -435,7 +450,10 @@ fn carve<'a>(
     let mut vend: Vec<(usize, usize, usize, usize)> = plan
         .iter()
         .flat_map(|(i, pieces)| {
-            pieces.iter().enumerate().map(move |(j, &(at, len))| (at, len, *i, j))
+            pieces
+                .iter()
+                .enumerate()
+                .map(move |(j, &(at, len))| (at, len, *i, j))
         })
         .collect();
     vend.sort_unstable_by_key(|&(at, _, _, _)| at);
@@ -457,7 +475,11 @@ fn carve<'a>(
     }
     let mut taken: Vec<Vec<&'a mut [u8]>> = slots
         .into_iter()
-        .map(|item| item.into_iter().map(|p| p.expect("every piece is vended or refused")).collect())
+        .map(|item| {
+            item.into_iter()
+                .map(|p| p.expect("every piece is vended or refused"))
+                .collect()
+        })
         .collect();
 
     let mut jobs: Vec<Job<'a>> = Vec::with_capacity(located.len());
@@ -471,9 +493,7 @@ fn carve<'a>(
         let pieces = std::mem::take(&mut taken[i]);
         match range {
             // Uncompressed: read each run as its own byte range, if that is few reads.
-            Some(range)
-                if ctx.raw && raw_runs(coords_of(item)?, item.run_len) <= RAW_MAX_READS =>
-            {
+            Some(range) if ctx.raw && raw_runs(coords_of(item)?, item.run_len) <= RAW_MAX_READS => {
                 raw_row_jobs(
                     item,
                     *range,
@@ -542,12 +562,18 @@ fn box_jobs<'a>(
             || end.len() != shape.len()
             || end.iter().zip(&shape).any(|(e, s)| e > s)
         {
-            return Err(bad(format!("{}: output box {out_box} is outside {shape:?}", item.key)));
+            return Err(bad(format!(
+                "{}: output box {out_box} is outside {shape:?}",
+                item.key
+            )));
         }
         total += out_box.num_elements();
-        boxes.push((out_box.start().to_vec(), end));
+        boxes.push((out_box.start().to_vec(), end.to_vec()));
     }
-    if usize::try_from(total).ok().and_then(|t| t.checked_mul(ctx.element_size)) != Some(output_len)
+    if usize::try_from(total)
+        .ok()
+        .and_then(|t| t.checked_mul(ctx.element_size))
+        != Some(output_len)
     {
         return Err(bad(format!(
             "the boxes hold {total} elements, the output {output_len} bytes"
@@ -604,7 +630,10 @@ fn copy_into_box(
     item: &ChunkItem,
     ctx: &JobContext,
 ) -> Result<(), String> {
-    let out_box = item.out_box.as_ref().ok_or("a direct job needs an output box")?;
+    let out_box = item
+        .out_box
+        .as_ref()
+        .ok_or("a direct job needs an output box")?;
     let array_shape: Vec<u64> = item.array_shape.iter().map(|d| d.get()).collect();
     let mut view = unsafe {
         // SAFETY: as for `decode_into_box`: the box is this job's alone.
@@ -615,15 +644,23 @@ fn copy_into_box(
 }
 
 /// Write the fill value over one item's output box.
-fn fill_box(output: UnsafeCellSlice<'_, u8>, item: &ChunkItem, ctx: &JobContext) -> Result<(), String> {
-    let out_box = item.out_box.as_ref().ok_or("filling a box needs an output box")?;
+fn fill_box(
+    output: UnsafeCellSlice<'_, u8>,
+    item: &ChunkItem,
+    ctx: &JobContext,
+) -> Result<(), String> {
+    let out_box = item
+        .out_box
+        .as_ref()
+        .ok_or("filling a box needs an output box")?;
     let array_shape: Vec<u64> = item.array_shape.iter().map(|d| d.get()).collect();
     let mut view = unsafe {
         // SAFETY: as for `decode_into_box`: the box is this job's alone.
         ArrayBytesFixedDisjointView::new(output, ctx.element_size, &array_shape, out_box.clone())
             .map_err(|e| e.to_string())?
     };
-    view.fill(ctx.fill_value.as_ne_bytes()).map_err(|e| e.to_string())
+    view.fill(ctx.fill_value.as_ne_bytes())
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) static RAW_JOBS: AtomicU64 = AtomicU64::new(0);
@@ -788,7 +825,10 @@ const READ_FLOOR: usize = 64;
 
 /// Default `(read, decode)` widths: decoders get every core up to 16 and half of them past that.
 fn default_widths(cores: usize) -> (usize, usize) {
-    (cores.max(READ_FLOOR), if cores <= 16 { cores } else { cores / 2 })
+    (
+        cores.max(READ_FLOOR),
+        if cores <= 16 { cores } else { cores / 2 },
+    )
 }
 
 static READ_POOL: OnceLock<Arc<QueuePool>> = OnceLock::new();
@@ -810,7 +850,9 @@ impl QueuePool {
             std::thread::Builder::new()
                 .name(format!("zarrs-{name}-{i}"))
                 .spawn(move || rx.iter().for_each(|task| task()))
-                .map_err(|e| PyRuntimeError::new_err(format!("could not create the {name} pool: {e}")))?;
+                .map_err(|e| {
+                    PyRuntimeError::new_err(format!("could not create the {name} pool: {e}"))
+                })?;
         }
         Ok(Self { tx, width })
     }
@@ -860,7 +902,10 @@ pub(crate) fn batch<R>(submit: impl FnOnce(Batch) -> R) -> R {
     }
     let root = crossbeam_utils::sync::WaitGroup::new();
     let panic = Arc::new(Mutex::new(None));
-    let b = Batch { wg: root.clone(), panic: panic.clone() };
+    let b = Batch {
+        wg: root.clone(),
+        panic: panic.clone(),
+    };
     // Waits on drop as well, so an unwind out of `submit` still cannot outlive a task.
     let wait = WaitOnDrop(root);
     let r = submit(b);
@@ -951,7 +996,9 @@ impl ReadConfig {
         Self {
             read_workers: read_workers.filter(|n| *n > 0).unwrap_or(read),
             decode_workers: decode_workers.filter(|n| *n > 0).unwrap_or(decode),
-            read_ahead_bytes: read_ahead_bytes.filter(|n| *n > 0).unwrap_or(READ_AHEAD_BYTES),
+            read_ahead_bytes: read_ahead_bytes
+                .filter(|n| *n > 0)
+                .unwrap_or(READ_AHEAD_BYTES),
             strict,
         }
     }
@@ -1121,7 +1168,15 @@ fn decode_one(job: &mut Job<'_>, bytes: MaybeBytes, scratch: &mut Vec<u8>) -> Re
     let scratch = &mut scratch[..needed];
 
     // SAFETY: `scratch` is this thread's own.
-    unsafe { decode_into(&bytes, UnsafeCellSlice::new(&mut scratch[..]), &shape_u64, whole, ctx)? };
+    unsafe {
+        decode_into(
+            &bytes,
+            UnsafeCellSlice::new(&mut scratch[..]),
+            &shape_u64,
+            whole,
+            ctx,
+        )?
+    };
     gather_part(scratch, &mut job.out, job.coords, job.run_len, size)
         .map_err(|e| format!("{}: {e}", job.key))?;
     for part in &mut job.shared {
@@ -1138,7 +1193,10 @@ fn decode_into_box(
     item: &ChunkItem,
     ctx: &JobContext,
 ) -> Result<(), String> {
-    let out_box = item.out_box.clone().ok_or("a direct job needs an output box")?;
+    let out_box = item
+        .out_box
+        .clone()
+        .ok_or("a direct job needs an output box")?;
     let array_shape: Vec<u64> = item.array_shape.iter().map(|d| d.get()).collect();
     // SAFETY: the box is this job's alone: either `DisjointBytes` vended every byte of it to
     // this job, which dropped those pieces first, or `box_jobs` proved the boxes disjoint.
@@ -1157,17 +1215,19 @@ unsafe fn decode_into(
     ctx: &JobContext,
 ) -> Result<(), String> {
     // SAFETY: passed on from the caller.
-    let mut view = unsafe {
+    let view = unsafe {
         ArrayBytesFixedDisjointView::new(target, ctx.element_size, array_shape, subset)
             .map_err(|e| e.to_string())?
     };
+    // Upstream decode_into: decodes straight into the view when the codecs can (zarrs #517).
     ctx.shard
         .inner_chain
         .decode_into(
-            Cow::Borrowed(bytes),
+            CowBytes::from(bytes).into(),
             &ctx.decode_shape,
-            ArrayBytesDecodeIntoTarget::Fixed(&mut view),
+            &mut ArrayBytesTarget::Fixed(view),
             &ctx.codec_options,
+            ctx.resources.compute(),
         )
         .map_err(|e| e.to_string())
 }
@@ -1255,7 +1315,10 @@ mod tests {
     /// other pool, and a panic comes back to the caller without costing a pool a thread.
     #[test]
     fn batch_waits_for_nested_tasks_and_survives_a_panic() {
-        let (reads, decodes) = (QueuePool::new(4, "t-read").unwrap(), QueuePool::new(2, "t-dec").unwrap());
+        let (reads, decodes) = (
+            QueuePool::new(4, "t-read").unwrap(),
+            QueuePool::new(2, "t-dec").unwrap(),
+        );
         let mut out = vec![0u64; 1000];
         batch(|b| {
             for (i, c) in out.chunks_mut(10).enumerate() {
@@ -1273,7 +1336,11 @@ mod tests {
                 }
             }
         });
-        assert!(out.chunks(10).enumerate().all(|(i, c)| c.iter().all(|&x| x == i as u64 + 1)));
+        assert!(
+            out.chunks(10)
+                .enumerate()
+                .all(|(i, c)| c.iter().all(|&x| x == i as u64 + 1))
+        );
 
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             batch(|b| unsafe { b.spawn(&decodes, || panic!("decode failed")) });
@@ -1286,7 +1353,10 @@ mod tests {
                 unsafe { b.spawn(&decodes, move || *r = true) };
             }
         });
-        assert!(ran.iter().all(|&r| r), "both decode workers are still there");
+        assert!(
+            ran.iter().all(|&r| r),
+            "both decode workers are still there"
+        );
     }
 
     /// A reader waits while its chunk does not fit, and one chunk larger than the budget goes
@@ -1304,14 +1374,19 @@ mod tests {
             })
         };
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
+            rx.recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
             "6 more bytes do not fit beside 6 of 10"
         );
         ahead.release(6);
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(6));
         waiter.join().unwrap();
         ahead.release(6);
-        assert_eq!(ahead.acquire(25), 10, "an oversized chunk holds the whole budget");
+        assert_eq!(
+            ahead.acquire(25),
+            10,
+            "an oversized chunk holds the whole budget"
+        );
         ahead.release(10);
     }
 
@@ -1345,10 +1420,7 @@ mod tests {
             );
             assert_eq!(
                 pool_sizes(),
-                (
-                    Some(io.width()),
-                    Some(cpu.width())
-                ),
+                (Some(io.width()), Some(cpu.width())),
                 "what is reported is read off the pools, not computed a second time"
             );
             assert!(io.width() > cpu.width());

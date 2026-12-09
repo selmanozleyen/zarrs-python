@@ -6,10 +6,15 @@ use pyo3::PyResult;
 use zarrs::array::codec::array_to_bytes::sharding::{
     ShardingCodecBound, ShardingCodecOptions, ShardingPartialDecoder,
 };
-use zarrs::array::{BytesPartialDecoderTraits, ChunkShape, CodecChainBound, CodecOptions};
+use zarrs::array::{
+    ChunkShape, CodecChainBound, CodecOptions, Resources, SyncBytesPartialDecoderTraits,
+};
 use zarrs::metadata_ext::codec::sharding::ShardingIndexLocation;
 
 use crate::utils::PyCodecErrExt as _;
+
+/// A sharding level's decoder over any byte source.
+pub(crate) type ShardDecoder = ShardingPartialDecoder<dyn SyncBytesPartialDecoderTraits>;
 
 /// One level of sharding: what it divides into, and how its offset/size table is stored.
 struct Level {
@@ -78,19 +83,21 @@ impl ShardInfo {
     pub fn level_decoder(
         &self,
         depth: usize,
-        input: Arc<dyn BytesPartialDecoderTraits>,
+        input: Arc<dyn SyncBytesPartialDecoderTraits>,
         shard_shape: ChunkShape,
         options: &CodecOptions,
-    ) -> PyResult<ShardingPartialDecoder> {
+        resources: &Resources,
+    ) -> PyResult<ShardDecoder> {
         let level = &self.levels[depth];
         ShardingPartialDecoder::new(
             input,
-            shard_shape,
+            &shard_shape,
             level.subchunk_shape.clone(),
             self.inner_chain.clone(),
             &level.index_codecs,
             level.index_location,
             options,
+            resources,
             level.sharding_options.clone(),
         )
         .map_codec_err()

@@ -3,9 +3,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use pyo3::{PyErr, PyResult, PyTypeInfo};
-use zarrs::array::BytesPartialDecoderTraits;
 use zarrs::array::CodecError;
-use zarrs::storage::{ReadableStorage, StorageHandle, StoreKey};
+use zarrs::array::SyncBytesPartialDecoderTraits;
+use zarrs::storage::{StoreKey, SyncReadableStorage as ReadableStorage};
 
 use crate::ChunkItem;
 
@@ -194,6 +194,6 @@ pub(crate) fn gather_pieces(
 pub(crate) fn key_partial_decoder(
     store: &ReadableStorage,
     key: &StoreKey,
-) -> Arc<dyn BytesPartialDecoderTraits> {
-    Arc::new((StorageHandle::new(store.clone()), key.clone()))
+) -> Arc<dyn SyncBytesPartialDecoderTraits> {
+    Arc::new((store.clone(), key.clone()))
 }
