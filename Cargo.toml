@@ -10,9 +10,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
-# BENCHMARK-ONLY BUILD: zarrs perf/direct_b2b_decode (main 2026-10-04 + 6 commits); no HTTP or
+# BENCHMARK-ONLY BUILD: zarrs main 27f2dc5e (2026-12-09, 0.24.0-dev); no HTTP or
 # obstore stores, whose adapters need zarrs_storage 0.4.
-zarrs = { git = "https://github.com/zarrs/zarrs", rev = "2a9a113cca3c828ebf2796102db021f72eac0c8c", features = ["async", "zlib", "pcodec", "bz2"] }
+zarrs = { git = "https://github.com/zarrs/zarrs", rev = "27f2dc5e5f9a40466b9604ac57d91bf5816e1265", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
 # fix for https://stackoverflow.com/questions/76593417/package-openssl-was-not-found-in-the-pkg-config-search-path
