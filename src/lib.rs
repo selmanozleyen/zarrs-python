@@ -406,12 +406,22 @@ impl CodecPipelineImpl {
                     let partial_decoder = partial_decoder_cache.get(key).ok_or_else(|| {
                         PyRuntimeError::new_err(format!("Partial decoder not found for key: {key}"))
                     })?;
-                    partial_decoder.partial_decode_into(
-                        &item.chunk_subset,
-                        &mut target,
-                        &codec_options,
-                        &resources,
-                    )
+                    if let Some(runs) = item.row_runs() {
+                        // zarrs' generic indexer: the runs, concatenated, in output order
+                        partial_decoder.partial_decode_into(
+                            &runs,
+                            &mut target,
+                            &codec_options,
+                            &resources,
+                        )
+                    } else {
+                        partial_decoder.partial_decode_into(
+                            &item.chunk_subset,
+                            &mut target,
+                            &codec_options,
+                            &resources,
+                        )
+                    }
                 }
                 .map_codec_err()
             };

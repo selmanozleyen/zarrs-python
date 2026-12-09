@@ -153,12 +153,41 @@ class RustChunkInfo:
     write_empty_chunks: bool
 
 
+def _sorted_rows(chunk_selection: SelectorTuple, out_selection: SelectorTuple):
+    """Chunk-local rows of a strictly increasing integer selection on axis 0, else None.
+
+    Only axis 0, every other axis a slice, the output a contiguous slice of the same length:
+    then the rows' boxes, stacked in order, are the output box in C order.
+    """
+    if not (isinstance(chunk_selection, tuple) and isinstance(out_selection, tuple)):
+        return None
+    if len(chunk_selection) != len(out_selection) or not chunk_selection:
+        return None
+    rows, *rest = chunk_selection
+    if not (isinstance(rows, np.ndarray) and rows.ndim == 1 and rows.size > 1):
+        return None
+    if rows.dtype.kind not in "iu" or not all(isinstance(s, slice) for s in rest):
+        return None
+    if not all(isinstance(s, slice) and s.step in (None, 1) for s in out_selection):
+        return None
+    out0 = out_selection[0]
+    if out0.stop - (out0.start or 0) != rows.size:
+        return None
+    rows = rows.astype(np.int64, copy=False)
+    steps = np.diff(rows)
+    if rows[0] < 0 or (steps <= 0).any() or (steps == 1).all():
+        return None  # unsorted, repeated or contiguous: the existing paths handle these
+    return rows
+
+
 def make_chunk_info_for_rust_with_indices(
     batch_info: Iterable[
         tuple[ByteGetter | ByteSetter, ArraySpec, SelectorTuple, SelectorTuple, bool]
     ],
     drop_axes: tuple[int, ...],
     shape: tuple[int, ...],
+    *,
+    rows_in_rust: bool = False,
 ) -> RustChunkInfo:
     is_constant = shape == ()
     chunk_info_with_indices: list[ChunkItem] = []
@@ -171,6 +200,18 @@ def make_chunk_info_for_rust_with_indices(
         _,
     ) in batch_info:
         write_empty_chunks = chunk_spec.config.write_empty_chunks
+        if rows_in_rust and (rows := _sorted_rows(chunk_selection, out_selection)) is not None:
+            chunk_info_with_indices.append(
+                ChunkItem(
+                    key=byte_getter.path,
+                    chunk_subset=[slice(int(rows[0]), int(rows[-1]) + 1), *chunk_selection[1:]],
+                    chunk_shape=chunk_spec.shape,
+                    subset=list(out_selection),
+                    shape=shape,
+                    rows=rows,
+                )
+            )
+            continue
         # Convert the selector tuples to ones that only have slices i.e., `i: int` replaced by slice(i, i+1)
         out_selection_as_slices = selector_tuple_to_slice_selection(out_selection)
         chunk_selection_as_slices = selector_tuple_to_slice_selection(chunk_selection)

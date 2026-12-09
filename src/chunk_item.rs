@@ -1,5 +1,6 @@
 use std::num::NonZeroU64;
 
+use numpy::PyReadonlyArray1;
 use pyo3::{
     Bound, PyErr, PyResult,
     exceptions::{PyIndexError, PyValueError},
@@ -33,12 +34,34 @@ pub(crate) struct ChunkItem {
     pub shape: Vec<NonZeroU64>,
     pub num_elements: u64,
     pub array_shape: Vec<NonZeroU64>,
+    /// Chunk-local rows (axis 0) of a sorted integer selection, strictly increasing and inside
+    /// `chunk_subset`'s axis-0 range; `chunk_subset` is then their bounding box.
+    pub rows: Option<Vec<u64>>,
+}
+
+impl ChunkItem {
+    /// The selection as one chunk box per run of consecutive rows, in output order.
+    pub fn row_runs(&self) -> Option<Vec<ArraySubset>> {
+        let rows = self.rows.as_ref()?;
+        let mut ranges: Vec<std::ops::Range<u64>> = self.chunk_subset.to_ranges();
+        let mut runs = Vec::new();
+        let mut start = 0;
+        for i in 1..=rows.len() {
+            if i == rows.len() || rows[i] != rows[i - 1] + 1 {
+                ranges[0] = rows[start]..rows[i - 1] + 1;
+                runs.push(ArraySubset::new_with_ranges(&ranges));
+                start = i;
+            }
+        }
+        Some(runs)
+    }
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl ChunkItem {
     #[new]
+    #[pyo3(signature = (key, chunk_subset, chunk_shape, subset, shape, rows=None))]
     #[allow(clippy::needless_pass_by_value)]
     fn new(
         key: String,
@@ -46,15 +69,41 @@ impl ChunkItem {
         chunk_shape: Vec<u64>,
         subset: Vec<Bound<'_, PySlice>>,
         shape: Vec<u64>,
+        rows: Option<PyReadonlyArray1<'_, i64>>,
     ) -> PyResult<Self> {
         let num_elements = chunk_shape.iter().product();
         let shape_nonzero_u64 = to_nonzero_u64_vec(shape)?;
         let chunk_shape_nonzero_u64 = to_nonzero_u64_vec(chunk_shape)?;
         let chunk_subset = selection_to_array_subset(&chunk_subset, &chunk_shape_nonzero_u64)?;
         let subset = selection_to_array_subset(&subset, &shape_nonzero_u64)?;
+        let rows = rows
+            .map(|rows| -> PyResult<Vec<u64>> {
+                let rows = rows.as_slice().map_py_err::<PyValueError>()?;
+                let axis0 = chunk_subset.to_ranges()[0].clone();
+                let ok = rows.windows(2).all(|w| w[0] < w[1])
+                    && rows
+                        .first()
+                        .is_some_and(|&r| r >= 0 && r as u64 == axis0.start)
+                    && rows.last().is_some_and(|&r| r as u64 + 1 == axis0.end);
+                if !ok {
+                    return Err(PyErr::new::<PyIndexError, _>(
+                        "rows must be strictly increasing and span the chunk subset's axis 0",
+                    ));
+                }
+                Ok(rows.iter().map(|&r| r as u64).collect())
+            })
+            .transpose()?;
+        // Elements the chunk side selects: the rows' boxes, else the whole chunk subset.
+        let selected = match &rows {
+            Some(rows) => {
+                let per_row = chunk_subset.shape()[1..].iter().product::<u64>();
+                rows.len() as u64 * per_row
+            }
+            None => chunk_subset.num_elements(),
+        };
         // Check that subset and chunk_subset have the same number of elements.
         // This permits broadcasting of a constant input.
-        if subset.num_elements() != chunk_subset.num_elements() && subset.num_elements() > 1 {
+        if subset.num_elements() != selected && subset.num_elements() > 1 {
             return Err(PyErr::new::<PyIndexError, _>(format!(
                 "the size of the chunk subset {chunk_subset} and input/output subset {subset} are incompatible",
             )));
@@ -67,6 +116,7 @@ impl ChunkItem {
             shape: chunk_shape_nonzero_u64,
             num_elements,
             array_shape: shape_nonzero_u64,
+            rows,
         })
     }
 }
