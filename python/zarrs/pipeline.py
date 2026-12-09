@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
 import json
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, TypedDict
 from warnings import warn
 
 import numpy as np
@@ -16,7 +15,7 @@ from zarr.core.config import config
 from zarr.core.metadata import ArrayMetadata, ArrayV2Metadata, ArrayV3Metadata
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Iterable, Iterator
     from typing import Self
 
     from zarr.abc.store import ByteGetter, ByteSetter, Store
@@ -25,9 +24,8 @@ if TYPE_CHECKING:
     from zarr.core.chunk_grids import ChunkGrid
     from zarr.core.indexing import SelectorTuple
     from zarr.dtype import ZDType
-    from zarr.storage import StorePath
 
-from ._internal import ChunkItems, CodecPipelineImpl
+from ._internal import CodecPipelineImpl
 from .utils import (
     DiscontiguousArrayError,
     FillValueNoneError,
@@ -52,10 +50,6 @@ class UnsupportedBufferError(Exception):
 def _raise_error_on_non_host_buffer(buf: NDBuffer) -> None:
     if not isinstance(buf.as_ndarray_like(), np.ndarray):
         raise UnsupportedBufferError()
-
-
-class UnsupportedRangeReadError(Exception):
-    pass
 
 
 FALLBACK_TO_ZARR_PYTHON = (
@@ -259,100 +253,6 @@ class ZarrsCodecPipeline(CodecPipeline):
                 *_read_config(),
             )
             return None
-
-    async def read_runs(
-        self,
-        store_path: StorePath,
-        metadata: ArrayMetadata,
-        runs: tuple[tuple[np.ndarray, np.ndarray], ...],
-        out: NDBuffer | np.ndarray,
-        **kwargs: Any,
-    ) -> None:
-        """Read the product of runs on every axis into `out`, or defer to zarr's default."""
-        buffer = out.as_ndarray_like() if hasattr(out, "as_ndarray_like") else out
-        try:
-            read = self.plan_runs(store_path, metadata, runs, buffer)
-        except UnsupportedRangeReadError:
-            await super().read_runs(store_path, metadata, runs, out, **kwargs)
-            return
-        await asyncio.to_thread(read)
-
-    def plan_runs(
-        self,
-        store_path: StorePath,
-        metadata: ArrayMetadata,
-        runs: tuple[tuple[np.ndarray, np.ndarray], ...],
-        out: np.ndarray,
-    ) -> Callable[[], None]:
-        """Check the read now and return a call that does it.
-
-        Raises `UnsupportedRangeReadError`, before anything is read, for an array not served.
-        """
-        inner = self._inner_chunk_shape
-        grid = getattr(metadata, "chunk_grid", None)
-        shape = tuple(int(v) for v in metadata.shape)
-        if (
-            self.impl is None
-            or inner is None
-            or not shape
-            or not hasattr(grid, "chunk_shape")
-        ):
-            raise UnsupportedRangeReadError(
-                "a chunked array with a regular grid is needed"
-            )
-        dtype = metadata.dtype.to_native_dtype()
-        if dtype.kind in {"V", "S", "U", "M", "m", "O", "T"} or not dtype.isnative:
-            raise UnsupportedRangeReadError(f"dtype {dtype} is not served")
-        if not out.flags.c_contiguous:
-            raise UnsupportedRangeReadError("out must be C contiguous")
-        if len(runs) != len(shape):
-            raise ValueError(
-                f"one (starts, lengths) pair per axis is needed: {len(runs)} for {len(shape)}"
-            )
-        runs = [
-            (np.asarray(s, dtype=np.int64), np.asarray(n, dtype=np.int64))
-            for s, n in runs
-        ]
-        for axis, ((starts, lengths), size) in enumerate(zip(runs, shape, strict=True)):
-            if starts.ndim != 1 or starts.shape != lengths.shape:
-                raise ValueError("starts and lengths must be 1-D and the same length")
-            if (lengths < 0).any() or (starts < 0).any() or (starts + lengths > size).any():
-                raise IndexError(
-                    f"a run falls outside axis {axis}, which has {size} elements"
-                )
-        want = tuple(int(lengths.sum()) for _, lengths in runs)
-        if out.shape != want or out.dtype != dtype:
-            raise ValueError(
-                f"out must be a {dtype} array of shape {want}, not {out.dtype} {out.shape}"
-            )
-        shard_shape = [int(v) for v in grid.chunk_shape]
-        ids = [
-            _shards_touched(starts, lengths, size)
-            for (starts, lengths), size in zip(runs, shard_shape, strict=True)
-        ]
-        keys = [
-            (store_path / metadata.encode_chunk_key(c)).path
-            for c in itertools.product(*(i.tolist() for i in ids))
-        ]
-        knobs = _read_config()
-        impl = self.impl
-
-        def read() -> None:
-            if not out.size:
-                return
-            handle = ChunkItems()
-            # One call for every shard: Rust splits the runs per shard and per inner chunk.
-            handle.push_runs(
-                keys,
-                ids,
-                [starts for starts, _ in runs],
-                [lengths for _, lengths in runs],
-                shard_shape,
-                list(inner or shard_shape),
-            )
-            impl.retrieve_chunk_items_and_apply_index(handle, out, *knobs)
-
-        return read
 
     async def write(
         self,

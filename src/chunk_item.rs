@@ -196,99 +196,6 @@ impl ChunkItems {
         self.push_shard(&layout, &axes.iter().collect::<Vec<_>>());
         Ok(())
     }
-
-    /// Push the product of runs on every axis, each axis's runs back to back in the output,
-    /// across every shard they touch, in one call. `shard_ids[k]` ascends and names the shards
-    /// touched on axis `k`; `keys` are their product in C order.
-    #[pyo3(signature = (keys, shard_ids, starts, lengths, shard_shape, inner))]
-    #[allow(clippy::needless_pass_by_value)]
-    pub(crate) fn push_runs(
-        &mut self,
-        keys: Vec<String>,
-        shard_ids: Vec<PyReadonlyArray1<'_, i64>>,
-        starts: Vec<PyReadonlyArray1<'_, i64>>,
-        lengths: Vec<PyReadonlyArray1<'_, i64>>,
-        shard_shape: Vec<u64>,
-        inner: Vec<u64>,
-    ) -> PyResult<()> {
-        let rank = shard_shape.len();
-        if rank == 0 || [shard_ids.len(), starts.len(), lengths.len(), inner.len()] != [rank; 4] {
-            return Err(PyErr::new::<PyValueError, _>(
-                "one shard id array, run pair and inner extent per axis",
-            ));
-        }
-        if shard_shape.iter().chain(&inner).any(|d| *d == 0) {
-            return Err(PyErr::new::<PyValueError, _>(
-                "shard and inner extents must be non-zero",
-            ));
-        }
-        // Per axis: each shard touched (its position among `shard_ids`) and its inner pieces.
-        let mut axes: Vec<Vec<(usize, ChunkPieces)>> = Vec::with_capacity(rank);
-        let mut out_shape = Vec::with_capacity(rank);
-        for k in 0..rank {
-            let ids = shard_ids[k].as_slice().map_err(|_| {
-                PyErr::new::<PyValueError, _>("the shard id arrays must be contiguous")
-            })?;
-            let (s_arr, n_arr) = (starts[k].as_array(), lengths[k].as_array());
-            if s_arr.len() != n_arr.len() {
-                return Err(PyErr::new::<PyValueError, _>("one length per start"));
-            }
-            let shard = shard_shape[k];
-            let mut by_shard: std::collections::BTreeMap<u64, Vec<(u64, u64, u64)>> =
-                std::collections::BTreeMap::new();
-            let mut out = 0u64;
-            for (s, n) in s_arr.iter().zip(n_arr.iter()) {
-                let (mut at, n) = (non_negative(*s)?, non_negative(*n)?);
-                let end = at.checked_add(n).ok_or_else(|| {
-                    PyErr::new::<PyValueError, _>("a run is too long to address")
-                })?;
-                // Split at shard boundaries; each piece keeps its place in the output.
-                while at < end {
-                    let id = at / shard;
-                    let hi = ((id + 1) * shard).min(end);
-                    by_shard.entry(id).or_default().push((at - id * shard, hi - at, out));
-                    (out, at) = (out + hi - at, hi);
-                }
-            }
-            out_shape.push(out);
-            let mut per_shard = Vec::with_capacity(by_shard.len());
-            for (id, runs) in by_shard {
-                let pos = i64::try_from(id)
-                    .ok()
-                    .and_then(|id| ids.binary_search(&id).ok())
-                    .ok_or_else(|| {
-                        PyErr::new::<PyIndexError, _>(format!(
-                            "no key given for shard {id} of axis {k}"
-                        ))
-                    })?;
-                per_shard.push((pos, split_runs(k, runs, shard, inner[k], u64::MAX)?));
-            }
-            axes.push(per_shard);
-        }
-        let id_counts: Vec<usize> = shard_ids.iter().map(|ids| ids.as_array().len()).collect();
-        if keys.len() != id_counts.iter().product::<usize>() {
-            return Err(PyErr::new::<PyValueError, _>(
-                "one key per shard in the product of the shard ids",
-            ));
-        }
-        if axes.iter().any(Vec::is_empty) {
-            return Ok(());
-        }
-        // An odometer over the shards touched; each is one box of the selection.
-        let mut at = vec![0usize; rank];
-        loop {
-            let shard: Vec<&(usize, ChunkPieces)> =
-                at.iter().zip(&axes).map(|(i, a)| &a[*i]).collect();
-            let key = shard.iter().zip(&id_counts).fold(0, |acc, ((p, _), c)| acc * c + p);
-            let layout =
-                BoxLayout::new(&keys[key], shard_shape.clone(), inner.clone(), out_shape.clone())?;
-            let pieces: Vec<&ChunkPieces> = shard.iter().map(|(_, p)| p).collect();
-            self.push_shard(&layout, &pieces);
-            if !advance(&mut at, &axes.iter().map(Vec::len).collect::<Vec<_>>()) {
-                return Ok(());
-            }
-        }
-    }
 }
 
 /// Step an odometer over `lens` (last axis fastest); false once it has wrapped.
@@ -433,7 +340,7 @@ impl ChunkItems {
         });
         if whole {
             let out_box = ArraySubset::new_with_start_shape(
-                chunk.iter().map(|(_, pieces)| pieces[0].2).collect(),
+                chunk.iter().map(|(_, pieces)| pieces[0].2).collect::<Vec<u64>>(),
                 layout.inner.clone(),
             )
             .expect("one start and one extent per axis");

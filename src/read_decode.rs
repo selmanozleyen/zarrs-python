@@ -1,5 +1,4 @@
 //! Reading and decoding the innermost chunks of one call, concurrently.
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -11,17 +10,17 @@ use pyo3::types::PyAnyMethods;
 use pyo3::{PyResult, Python};
 use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::array::{
-    ArrayBytesDecodeIntoTarget, ArrayBytesFixedDisjointView, ArraySubset, ArrayToBytesCodecTraits,
-    CodecOptions, FillValue, ravel_indices,
+    ArrayBytesTarget, ArrayBytesFixedDisjointView, ArraySubset,
+    ArrayToBytesCodecDecodeIntoExt, CodecOptions, CowBytes, FillValue, Resources, ravel_indices,
 };
 use zarrs::storage::byte_range::ByteRange;
-use zarrs::storage::{MaybeBytes, ReadableStorage, StoreKey};
+use zarrs::storage::{MaybeBytes, SyncReadableStorage, StoreKey};
 
 use crate::CodecPipelineImpl;
 use crate::chunk_item::ChunkItem;
 use crate::shard_index::ShardInfo;
 use zarrs::array::codec::api::ByteIntervalPartialDecoder;
-use zarrs::array::codec::array_to_bytes::sharding::ShardingPartialDecoder;
+use crate::ShardingPartialDecoder;
 
 use crate::utils::{
     PyCodecErrExt as _, PyErrExt as _, coord_runs, gather, gather_pieces, key_partial_decoder,
@@ -31,8 +30,10 @@ use crate::utils::{
 struct JobContext {
     raw: bool,
     shard: Arc<ShardInfo>,
-    store: ReadableStorage,
+    store: SyncReadableStorage,
     codec_options: CodecOptions,
+    /// zarrs 0.24: per-call compute resources; a job decodes on one thread.
+    resources: Resources,
     element_size: usize,
     fill_value: FillValue,
     /// An unsharded chunk may be missing; a chunk its shard index names may not.
@@ -101,7 +102,8 @@ impl CodecPipelineImpl {
             raw: self.inner_chunk_is_raw,
             shard: shard.clone(),
             store: self.readable_store.clone(),
-            codec_options: self.codec_options.with_concurrent_target(1),
+            codec_options: self.codec_options.clone(),
+            resources: Resources::default().with_compute_target(1),
             element_size,
             fill_value: self.fill_value.clone(),
             may_be_absent: shard.depth() == 0,
@@ -243,6 +245,7 @@ impl CodecPipelineImpl {
                         key_partial_decoder(&self.readable_store, &item.key),
                         item.shape.clone(),
                         &ctx.codec_options,
+                        &ctx.resources,
                     )
                 })?
             } else {
@@ -255,7 +258,13 @@ impl CodecPipelineImpl {
                     || {
                         let input =
                             Arc::new(ByteIntervalPartialDecoder::new(file.clone(), base, len));
-                        shard.level_decoder(depth, input, shard_shape.clone(), &ctx.codec_options)
+                        shard.level_decoder(
+                            depth,
+                            input,
+                            shard_shape.clone(),
+                            &ctx.codec_options,
+                            &ctx.resources,
+                        )
                     },
                 )?
             };
@@ -545,7 +554,7 @@ fn box_jobs<'a>(
             return Err(bad(format!("{}: output box {out_box} is outside {shape:?}", item.key)));
         }
         total += out_box.num_elements();
-        boxes.push((out_box.start().to_vec(), end));
+        boxes.push((out_box.start().to_vec(), end.to_vec()));
     }
     if usize::try_from(total).ok().and_then(|t| t.checked_mul(ctx.element_size)) != Some(output_len)
     {
@@ -1157,17 +1166,18 @@ unsafe fn decode_into(
     ctx: &JobContext,
 ) -> Result<(), String> {
     // SAFETY: passed on from the caller.
-    let mut view = unsafe {
+    let view = unsafe {
         ArrayBytesFixedDisjointView::new(target, ctx.element_size, array_shape, subset)
             .map_err(|e| e.to_string())?
     };
     ctx.shard
         .inner_chain
         .decode_into(
-            Cow::Borrowed(bytes),
+            CowBytes::Borrowed(bytes).into(),
             &ctx.decode_shape,
-            ArrayBytesDecodeIntoTarget::Fixed(&mut view),
+            &mut ArrayBytesTarget::Fixed(view),
             &ctx.codec_options,
+            ctx.resources.compute(),
         )
         .map_err(|e| e.to_string())
 }
