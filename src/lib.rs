@@ -328,6 +328,13 @@ impl CodecPipelineImpl {
         // Get input array
         let output = Self::nparray_to_unsafe_cell_slice(value)?;
 
+        // Each run of consecutive rows becomes its own chunk box, decoded through zarrs'
+        // array-subset partial decode on the chunk's shared partial decoder.
+        let chunk_descriptions: Vec<ChunkItem> = chunk_descriptions
+            .into_iter()
+            .flat_map(ChunkItem::into_runs)
+            .collect();
+
         // Adjust the concurrency based on the codec chain and the first chunk description
         let Some((chunk_concurrent_limit, codec_options, resources)) =
             chunk_descriptions.get_chunk_concurrent_limit_and_codec_options(self)?

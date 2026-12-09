@@ -55,6 +55,28 @@ impl ChunkItem {
         }
         Some(runs)
     }
+
+    /// One item per run of consecutive rows, each an ordinary chunk box; others unchanged.
+    pub fn into_runs(self) -> Vec<ChunkItem> {
+        let Some(runs) = self.row_runs() else {
+            return vec![self];
+        };
+        let mut out_ranges = self.subset.to_ranges();
+        let mut out_start = out_ranges[0].start;
+        runs.into_iter()
+            .map(|run| {
+                let n = run.shape()[0];
+                out_ranges[0] = out_start..out_start + n;
+                out_start += n;
+                ChunkItem {
+                    chunk_subset: run,
+                    subset: ArraySubset::new_with_ranges(&out_ranges),
+                    rows: None,
+                    ..self.clone()
+                }
+            })
+            .collect()
+    }
 }
 
 #[gen_stub_pymethods]
