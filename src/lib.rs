@@ -525,6 +525,18 @@ fn raw_path_stats() -> (u64, u64) {
     )
 }
 
+/// `(calls, bytes, reads)`: read calls, bytes they asked for, and the store reads they made.
+#[gen_stub_pyfunction]
+#[pyfunction]
+fn read_stats() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        read_decode::READ_CALLS.load(Ordering::Relaxed),
+        read_decode::READ_BYTES.load(Ordering::Relaxed),
+        read_decode::READS.load(Ordering::Relaxed),
+    )
+}
+
 /// The widths the read and decode pools were built with, `None` before the first read.
 #[gen_stub_pyfunction]
 #[pyfunction]
@@ -557,6 +569,8 @@ pub mod _internal {
     use super::pool_sizes;
     #[pymodule_export]
     use super::raw_path_stats;
+    #[pymodule_export]
+    use super::read_stats;
     #[pymodule_export]
     use super::reset_shard_index_cache_stats;
     #[pymodule_export]
