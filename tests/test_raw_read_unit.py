@@ -104,3 +104,17 @@ def test_a_foreign_endian_chunk_is_never_read_raw(tmp_path: Path) -> None:
     np.testing.assert_array_equal(got, values[rows, :])
     assert raw == 0, f"a big-endian array took the raw path: {raw} raw jobs"
     assert chunk > 0
+
+
+def test_an_unsharded_uncompressed_chunk_is_read_raw(tmp_path: Path) -> None:
+    values = np.arange(SHAPE[0] * SHAPE[1], dtype=np.float32).reshape(SHAPE)
+    path = tmp_path / "flat.zarr"
+    zarr.create_array(
+        path, dtype=values.dtype, shape=values.shape, chunks=CHUNKS, compressors=None
+    )[:] = values
+    rows = np.array([1, 40, 91, 200])
+    got, raw, chunk = _read(path, rows)
+
+    np.testing.assert_array_equal(got, values[rows])
+    assert raw > 0, "an unsharded uncompressed chunk should take the raw path too"
+    assert chunk == 0
