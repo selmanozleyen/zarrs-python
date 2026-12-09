@@ -54,6 +54,11 @@ def raw_path_stats() -> tuple[builtins.int, builtins.int]:
     `(raw, chunk)` read jobs: rows read as their own byte range, and whole inner chunks.
     """
 
+def read_stats() -> tuple[builtins.int, builtins.int, builtins.int]:
+    r"""
+    `(calls, bytes, reads)`: read calls, bytes they asked for, and the store reads they made.
+    """
+
 def reset_shard_index_cache_stats() -> None: ...
 
 def shard_index_cache_stats() -> tuple[builtins.int, builtins.int, builtins.int]:
