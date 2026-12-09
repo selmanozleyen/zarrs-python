@@ -42,6 +42,8 @@ struct JobContext {
     decode_shape: Vec<NonZeroU64>,
     /// Undecoded bytes the readers may hold ahead of the decoders.
     read_ahead: ReadAhead,
+    /// The array's whole chain, sharding included: decodes a shard read whole.
+    full_chain: Arc<zarrs::array::CodecChainBound>,
 }
 
 /// Bytes read but not yet decoded, bounded so the read pool cannot run arbitrarily far ahead
@@ -113,6 +115,7 @@ impl CodecPipelineImpl {
                 |shape| shape.to_vec(),
             ),
             read_ahead: ReadAhead::new(read_ahead_bytes),
+            full_chain: self.codec_chain.clone(),
         };
 
         let located = self.locate_chunks(shard, items, &ctx)?;
@@ -517,6 +520,7 @@ fn carve<'a>(
                     shared: Vec::new(),
                     ctx,
                     direct: item.out_box.as_ref().map(|_| (output.slice, *item)),
+                    shard_box: None,
                 });
             }
             None => absent.extend(pieces),
@@ -585,8 +589,28 @@ fn box_jobs<'a>(
         let present = located.iter().filter(|(_, range)| range.is_some()).count();
         RAW_JOBS.fetch_add(present as u64, Ordering::Relaxed);
     }
+    let mut whole = whole_shards(located, ctx);
     for i in order {
         let (item, range) = &located[i];
+        if let Some(entry) = whole.get_mut(&item.key) {
+            // The shard's first item stands for all of it; the rest are already covered.
+            if let Some(shard_box) = entry.take() {
+                SHARD_JOBS.fetch_add(1, Ordering::Relaxed);
+                jobs.push(Job {
+                    key: item.key.clone(),
+                    range: ByteRange::FromStart(0, None),
+                    raw: false,
+                    out: Vec::new(),
+                    coords: coords_of(item)?,
+                    run_len: item.run_len,
+                    shared: Vec::new(),
+                    ctx,
+                    direct: Some((output, *item)),
+                    shard_box: Some(shard_box),
+                });
+            }
+            continue;
+        }
         match range {
             Some(range) => jobs.push(Job {
                 key: item.key.clone(),
@@ -599,11 +623,65 @@ fn box_jobs<'a>(
                 shared: Vec::new(),
                 ctx,
                 direct: Some((output, *item)),
+                shard_box: None,
             }),
             None => fill_box(output, item, ctx).map_py_err::<PyRuntimeError>()?,
         }
     }
     Ok(Some(jobs))
+}
+
+pub(crate) static SHARD_JOBS: AtomicU64 = AtomicU64::new(0);
+
+/// The shards every one of whose inner chunks the call wants whole, as boxes that together
+/// make the shard's own box of the output: each maps to that box. Such a shard is read once
+/// and decoded by zarrs' sharding codec, not as one read and one decode per inner chunk.
+fn whole_shards(
+    located: &[(&ChunkItem, Option<ByteRange>)],
+    ctx: &JobContext,
+) -> HashMap<StoreKey, Option<ArraySubset>> {
+    let mut found: HashMap<StoreKey, Option<ArraySubset>> = HashMap::new();
+    if ctx.shard.depth() == 0 {
+        return found;
+    }
+    let inner: Vec<u64> = ctx.decode_shape.iter().map(|d| d.get()).collect();
+    let inner_elements: u64 = inner.iter().product();
+    // Per shard: its output origin, the items seen, whether every one fits, and whether any
+    // inner chunk is stored (an inner chunk never written is filled by the sharding codec; a
+    // shard never written is filled here, with no read).
+    let mut seen: HashMap<&StoreKey, (Vec<u64>, u64, bool, bool)> = HashMap::new();
+    for (item, range) in located {
+        let entry = seen.entry(&item.key);
+        let fits = item.run_len == inner_elements
+            && item.coords.as_deref() == Some(&[0][..])
+            && item.out_box.as_ref().is_some_and(|b| b.shape() == inner.as_slice())
+            && item.chunk_subset.shape() == inner.as_slice();
+        let origin: Option<Vec<u64>> = item.out_box.as_ref().and_then(|b| {
+            b.start()
+                .iter()
+                .zip(item.chunk_subset.start())
+                .map(|(o, c)| o.checked_sub(*c))
+                .collect()
+        });
+        let state = entry.or_insert_with(|| (origin.clone().unwrap_or_default(), 0, true, false));
+        state.1 += 1;
+        state.2 &= fits && origin.as_ref() == Some(&state.0);
+        state.3 |= range.is_some();
+    }
+    for (key, (origin, count, fits, stored)) in seen {
+        let Some((item, _)) = located.iter().find(|(i, _)| &i.key == key) else { continue };
+        let shape: Vec<u64> = item.shape.iter().map(|d| d.get()).collect();
+        // Shards that inner chunks tile exactly, and the call holds every one of them.
+        let tiled = shape.len() == inner.len() && shape.iter().zip(&inner).all(|(s, i)| s % i == 0);
+        let chunks: u64 = shape.iter().zip(&inner).map(|(s, i)| s / i).product();
+        if fits && stored && tiled && count == chunks {
+            found.insert(
+                key.clone(),
+                Some(ArraySubset::new_with_start_shape(origin, shape).expect("one per axis")),
+            );
+        }
+    }
+    found
 }
 
 /// Copy one whole uncompressed inner chunk's bytes straight into its box of the output.
@@ -716,6 +794,7 @@ fn raw_row_jobs<'a>(
             shared: Vec::new(),
             ctx,
             direct: None,
+            shard_box: None,
         });
         RAW_JOBS.fetch_add(1, Ordering::Relaxed);
     }
@@ -992,6 +1071,8 @@ struct Job<'a> {
     ctx: &'a JobContext,
     /// The whole output and the box this job's chunk fills in it, when it fills one.
     direct: Option<(UnsafeCellSlice<'a, u8>, &'a ChunkItem)>,
+    /// The output box of a whole shard read in one piece and decoded by the full chain.
+    shard_box: Option<ArraySubset>,
 }
 
 struct Part<'a> {
@@ -1034,6 +1115,11 @@ fn read_one<'env>(
 /// What a read will hold until decoded: its byte range, or the decoded size when the range is
 /// a whole unsharded chunk of unknown encoded length.
 fn expected_bytes(job: &Job<'_>, ctx: &JobContext) -> usize {
+    if let Some(shard_box) = &job.shard_box {
+        return usize::try_from(shard_box.num_elements())
+            .unwrap_or(usize::MAX)
+            .saturating_mul(ctx.element_size);
+    }
     match job.range {
         ByteRange::FromStart(_, Some(len)) => usize::try_from(len).unwrap_or(usize::MAX),
         _ => ctx
@@ -1074,6 +1160,25 @@ fn spawn_decode<'env>(
 fn decode_one(job: &mut Job<'_>, bytes: MaybeBytes, scratch: &mut Vec<u8>) -> Result<(), String> {
     let ctx = job.ctx;
     let size = ctx.element_size;
+    if let (Some(shard_box), Some((output, item))) = (job.shard_box.clone(), job.direct) {
+        let bytes = bytes.ok_or_else(|| format!("{} vanished between index and read", job.key))?;
+        let array_shape: Vec<u64> = item.array_shape.iter().map(|d| d.get()).collect();
+        // SAFETY: `box_jobs` proved the inner boxes disjoint, and this job owns all of them.
+        let view = unsafe {
+            ArrayBytesFixedDisjointView::new(output, ctx.element_size, &array_shape, shard_box)
+                .map_err(|e| e.to_string())?
+        };
+        return ctx
+            .full_chain
+            .decode_into(
+                CowBytes::Borrowed(&bytes).into(),
+                &item.shape,
+                &mut ArrayBytesTarget::Fixed(view),
+                &ctx.codec_options,
+                ctx.resources.compute(),
+            )
+            .map_err(|e| format!("{}: {e}", job.key));
+    }
     let Some(bytes) = bytes else {
         if let (Some((output, item)), true) = (job.direct, job.out.is_empty()) {
             if ctx.may_be_absent {

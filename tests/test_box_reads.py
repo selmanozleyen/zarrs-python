@@ -80,3 +80,42 @@ def test_whole_chunks_never_written_read_as_fill(tmp_path: Path, compressed, sha
     z[:16, 6:18, :] = values[:16, 6:18, :]
     with zarr.config.set(STRICT):
         np.testing.assert_array_equal(zarr.open_array(path, mode="r")[:], values)
+
+
+@pytest.mark.parametrize("compressed", [True, False], ids=["compressed", "uncompressed"])
+def test_a_whole_shard_is_read_once_and_decoded_by_zarrs(tmp_path: Path, compressed) -> None:
+    """Every inner chunk of a shard, wanted whole: one read, decoded by the sharding codec.
+
+    The last shard along axis 0 overhangs the array, so its inner chunks are not all wanted and
+    it takes the per-inner-chunk path; one shard has inner chunks never written, which zarrs
+    fills. Both paths must agree with the values written.
+    """
+    from zarrs._internal import whole_shard_jobs
+
+    shape, chunks, shards = (40, 24, 20), (8, 6, 5), (16, 12, 10)
+    path = tmp_path / "shards.zarr"
+    z = zarr.create_array(
+        path, dtype="f8", shape=shape, chunks=chunks, shards=shards, fill_value=-1.5,
+        compressors="auto" if compressed else None,
+    )
+    values = np.full(shape, -1.5)
+    values[:, :, :] = np.arange(np.prod(shape), dtype="f8").reshape(shape)
+    z[:] = values
+    # Leave three inner chunks of the first shard unwritten.
+    values[:8, :6, :] = -1.5
+    values[8:16, 6:12, 5:10] = -1.5
+    z[:8, :6, :] = -1.5
+    z[8:16, 6:12, 5:10] = -1.5
+    with zarr.config.set(STRICT):
+        r = zarr.open_array(path, mode="r")
+        before = whole_shard_jobs()
+        np.testing.assert_array_equal(r[:], values)
+        # 2 x 2 x 2 shards are whole; the four overhanging ones are not.
+        assert whole_shard_jobs() - before == 8
+        before = whole_shard_jobs()
+        np.testing.assert_array_equal(r[16:32, 12:24], values[16:32, 12:24])
+        assert whole_shard_jobs() - before == 2
+        before = whole_shard_jobs()
+        # Half of each first-row shard is wanted: those go per inner chunk, the rest whole.
+        np.testing.assert_array_equal(r[8:32], values[8:32])
+        assert whole_shard_jobs() - before == 4

@@ -545,6 +545,13 @@ fn raw_path_stats() -> (u64, u64) {
     )
 }
 
+/// Shards read in one piece and decoded by zarrs' sharding codec, since the process started.
+#[gen_stub_pyfunction]
+#[pyfunction]
+fn whole_shard_jobs() -> u64 {
+    read_decode::SHARD_JOBS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The widths the read and decode pools were built with, `None` before the first read.
 #[gen_stub_pyfunction]
 #[pyfunction]
@@ -581,6 +588,8 @@ pub mod _internal {
     use super::reset_shard_index_cache_stats;
     #[pymodule_export]
     use super::shard_index_cache_stats;
+    #[pymodule_export]
+    use super::whole_shard_jobs;
 }
 
 define_stub_info_gatherer!(stub_info);

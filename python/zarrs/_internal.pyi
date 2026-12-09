@@ -55,3 +55,7 @@ def shard_index_cache_stats() -> tuple[builtins.int, builtins.int, builtins.int]
     `(call_hits, array_hits, builds)` for the shard index cache.
     """
 
+def whole_shard_jobs() -> builtins.int:
+    r"""
+    Shards read in one piece and decoded by zarrs' sharding codec, since the process started.
+    """
