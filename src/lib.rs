@@ -51,14 +51,27 @@ const NATIVE_ENDIAN: &str = if cfg!(target_endian = "little") {
     "big"
 };
 
-/// Whether the sharding codec's inner chain is exactly `bytes` in native order, so a row's bytes
-/// can be read without decoding the chunk around it.
+/// Whether the innermost chunk's codec chain is exactly `bytes` in native order, so a row's bytes
+/// can be read without decoding the chunk around it: the sharding codec's inner chain, or, for
+/// an unsharded array, the array's own chain.
 fn inner_chunk_is_raw(array_metadata_json: &str) -> bool {
     let Ok(meta) = serde_json::from_str::<serde_json::Value>(array_metadata_json) else {
         return false;
     };
     let Some(codecs) = meta.get("codecs").and_then(|c| c.as_array()) else {
         return false;
+    };
+    let is_native_bytes = |chain: &[serde_json::Value]| {
+        let [only] = chain else { return false };
+        if only.get("name").and_then(|n| n.as_str()) != Some("bytes") {
+            return false;
+        }
+        // Absent means little, the v3 default.
+        let endian = only
+            .get("configuration")
+            .and_then(|c| c.get("endian"))
+            .and_then(serde_json::Value::as_str);
+        endian.unwrap_or("little") == NATIVE_ENDIAN
     };
     for codec in codecs {
         if codec.get("name").and_then(|n| n.as_str()) != Some("sharding_indexed") {
@@ -68,21 +81,10 @@ fn inner_chunk_is_raw(array_metadata_json: &str) -> bool {
             .get("configuration")
             .and_then(|c| c.get("codecs"))
             .and_then(|c| c.as_array());
-        let Some(inner) = inner else { return false };
-        let [only] = inner.as_slice() else {
-            return false;
-        };
-        if only.get("name").and_then(|n| n.as_str()) != Some("bytes") {
-            return false;
-        }
-        // Absent means little, the v3 default.
-        let endian = only
-            .get("configuration")
-            .and_then(|c| c.get("endian"))
-            .and_then(serde_json::Value::as_str);
-        return endian.unwrap_or("little") == NATIVE_ENDIAN;
+        return inner.is_some_and(|inner| is_native_bytes(inner));
     }
-    false
+    // Not sharded: the chunk is the innermost chunk.
+    is_native_bytes(codecs)
 }
 
 // TODO: Use a OnceLock for store with get_or_try_init when stabilised?

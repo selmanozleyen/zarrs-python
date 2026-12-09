@@ -119,6 +119,19 @@ fn test_raw_is_refused_for_a_foreign_byte_order() {
     assert!(!crate::inner_chunk_is_raw(&meta(r#"{"configuration":{}}"#)));
 }
 
+/// Unsharded, the array's own chain is the innermost chain: raw when it is `bytes` alone.
+#[test]
+fn test_raw_covers_an_unsharded_bytes_only_chain() {
+    let top = |codecs: &str| format!(r#"{{"codecs":[{codecs}]}}"#);
+    assert_eq!(
+        crate::inner_chunk_is_raw(&top(r#"{"name":"bytes"}"#)),
+        cfg!(target_endian = "little")
+    );
+    assert!(!crate::inner_chunk_is_raw(&top(
+        r#"{"name":"bytes"},{"name":"zstd","configuration":{"level":0}}"#
+    )));
+}
+
 /// `coord + run_len` must not wrap into the next coordinate.
 #[test]
 fn test_coord_runs_do_not_wrap_at_the_top_of_the_range() {

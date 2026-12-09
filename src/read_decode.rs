@@ -481,7 +481,7 @@ fn carve<'a>(
         match range {
             // Uncompressed: read each run as its own byte range, if that is few reads.
             Some(range)
-                if ctx.raw && raw_runs(coords_of(item)?, item.run_len) <= RAW_MAX_READS =>
+                if ctx.raw && raw_pays(coords_of(item)?, item.run_len, ctx) =>
             {
                 raw_row_jobs(
                     item,
@@ -643,8 +643,20 @@ pub(crate) fn raw_runs(coords: &[u64], run_len: u64) -> usize {
     coord_runs(coords, run_len).count()
 }
 
-/// Past this many reads per chunk, reading the whole chunk is cheaper.
-const RAW_MAX_READS: usize = 2;
+/// What one read costs beyond its bytes, in bytes: a seek, a request or a server round trip.
+/// Between 174 and 354 KiB this keeps the plates' 366 KB inner chunks at the two reads they
+/// were tuned to; 256 KiB is inside that and lets a 32 MiB uncompressed chunk be read as its rows.
+const RAW_READ_COST: u64 = 256 << 10;
+
+/// Whether reading an item's rows as their own byte ranges beats reading its whole chunk:
+/// `reads` reads of the needed bytes against one read of the chunk.
+fn raw_pays(coords: &[u64], run_len: u64, ctx: &JobContext) -> bool {
+    let size = ctx.element_size as u64;
+    let chunk = ctx.decode_shape.iter().map(|d| d.get()).fold(size, u64::saturating_mul);
+    let needed = (coords.len() as u64).saturating_mul(run_len).saturating_mul(size);
+    let extra_reads = (raw_runs(coords, run_len) as u64).saturating_sub(1);
+    extra_reads.saturating_mul(RAW_READ_COST).saturating_add(needed) < chunk
+}
 
 /// One job per run of consecutive rows, each reading exactly its own bytes.
 fn raw_row_jobs<'a>(
