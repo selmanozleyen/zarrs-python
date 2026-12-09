@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import numpy.typing as npt
 import pytest
+import zarr
 from zarr import config
 from zarr.storage import FsspecStore, LocalStore, MemoryStore, ZipStore
 
@@ -24,6 +25,18 @@ class ArrayRequest:
     shape: tuple[int, ...]
     dtype: str
     order: MemoryOrder
+
+
+def open_strict(path: Path, mode: str = "r+") -> zarr.Array:
+    """Open with no fallback, so a selection the Rust path declines raises.
+
+    `strict` is read at open, when the pipeline is built, so it is set around the open.
+    """
+    with config.set({
+        "codec_pipeline.path": "zarrs.ZarrsCodecPipeline",
+        "codec_pipeline.strict": True,
+    }):
+        return zarr.open_array(path, mode=mode)
 
 
 @pytest.fixture(autouse=True)

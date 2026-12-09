@@ -1,23 +1,22 @@
 use pyo3::PyResult;
 use zarrs::array::{
-    ArrayCodecTraits, CodecOptions, RecommendedConcurrency,
-    concurrency::calc_concurrency_outer_inner,
+    ArrayCodecTraits, RecommendedConcurrency, Resources, concurrency::calc_concurrency_outer_inner,
 };
 
 use crate::{CodecPipelineImpl, chunk_item::ChunkItem, utils::PyCodecErrExt as _};
 
-pub trait ChunkConcurrentLimitAndCodecOptions {
-    fn get_chunk_concurrent_limit_and_codec_options(
+pub trait ChunkConcurrentLimit {
+    fn get_chunk_concurrent_limit(
         &self,
         codec_pipeline_impl: &CodecPipelineImpl,
-    ) -> PyResult<Option<(usize, CodecOptions)>>;
+    ) -> PyResult<Option<(usize, Resources)>>;
 }
 
-impl ChunkConcurrentLimitAndCodecOptions for Vec<ChunkItem> {
-    fn get_chunk_concurrent_limit_and_codec_options(
+impl ChunkConcurrentLimit for Vec<ChunkItem> {
+    fn get_chunk_concurrent_limit(
         &self,
         codec_pipeline_impl: &CodecPipelineImpl,
-    ) -> PyResult<Option<(usize, CodecOptions)>> {
+    ) -> PyResult<Option<(usize, Resources)>> {
         let num_chunks = self.len();
         let Some(item) = self.first() else {
             return Ok(None);
@@ -25,7 +24,7 @@ impl ChunkConcurrentLimitAndCodecOptions for Vec<ChunkItem> {
 
         let codec_concurrency = codec_pipeline_impl
             .codec_chain
-            .recommended_concurrency(&item.shape, &codec_pipeline_impl.data_type)
+            .recommended_concurrency(&item.shape)
             .map_codec_err()?;
 
         let min_concurrent_chunks =
@@ -37,9 +36,7 @@ impl ChunkConcurrentLimitAndCodecOptions for Vec<ChunkItem> {
             &RecommendedConcurrency::new(min_concurrent_chunks..max_concurrent_chunks),
             &codec_concurrency,
         );
-        let codec_options = codec_pipeline_impl
-            .codec_options
-            .with_concurrent_target(codec_concurrent_limit);
-        Ok(Some((chunk_concurrent_limit, codec_options)))
+        let resources = Resources::default().with_compute_target(codec_concurrent_limit);
+        Ok(Some((chunk_concurrent_limit, resources)))
     }
 }
