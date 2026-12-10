@@ -952,18 +952,35 @@ fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, Str
             _ => merged.push((at, len)),
         }
     }
-    let ranges = merged
-        .iter()
-        .map(|&(at, len)| ByteRange::FromStart(at, len))
-        .collect::<Vec<_>>();
-    let Some(blocks) = ctx
-        .store
-        .get_partial_many(job.key, Box::new(ranges.into_iter()))
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
-    let blocks = blocks.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    // Each coalesced range is read into a buffer from the pool, which returns to it once the
+    // decode that holds the last slice of it is done -- on whatever thread that is.
+    let mut blocks = Vec::with_capacity(merged.len());
+    let mut size = None;
+    for &(at, len) in &merged {
+        let len = match len {
+            Some(len) => len,
+            // A whole unsharded chunk: its encoded length is the value's size.
+            None => {
+                if size.is_none() {
+                    match ctx.store.size_key(job.key).map_err(|e| e.to_string())? {
+                        Some(n) => size = Some(n),
+                        None => return Ok(None),
+                    }
+                }
+                size.unwrap_or(0).saturating_sub(at)
+            }
+        };
+        let n = usize::try_from(len).map_err(|e| e.to_string())?;
+        let mut buf = take_buffer(n);
+        if !ctx
+            .store
+            .get_partial_into(job.key, ByteRange::FromStart(at, Some(len)), &mut buf[..n])
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(None);
+        }
+        blocks.push(Bytes::from_owner(Pooled { buf, len: n }));
+    }
     // Each unit's ranges come back in its own order, which is not file order.
     let mut parts: Vec<Vec<Bytes>> = job.units.iter().map(|u| Vec::with_capacity(u.ranges.len())).collect();
     for (u, unit) in job.units.iter().enumerate() {
@@ -982,6 +999,42 @@ fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, Str
         }
     }
     Ok(Some(parts))
+}
+
+/// Read buffers kept for reuse. The read-ahead budget bounds how many are live at once.
+static READ_BUFFERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+const READ_BUFFERS_KEPT: usize = 1024;
+
+/// A pooled read buffer, holding `len` bytes of a read.
+struct Pooled {
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl AsRef<[u8]> for Pooled {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        let mut pool = READ_BUFFERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < READ_BUFFERS_KEPT {
+            pool.push(buf);
+        }
+    }
+}
+
+/// A buffer of at least `n` bytes: one back from an earlier read if one fits, else a new one
+/// rounded up to a power of two, so that it fits later reads of a similar size. A buffer is
+/// never grown: that would copy it and fault in fresh pages, the costs the pool avoids.
+fn take_buffer(n: usize) -> Vec<u8> {
+    let mut pool = READ_BUFFERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = pool.iter().position(|b| b.len() >= n).map(|i| pool.swap_remove(i));
+    drop(pool);
+    found.unwrap_or_else(|| vec![0; n.next_power_of_two()])
 }
 
 /// What a read will hold until decoded: its byte ranges, or the decoded size when the range is
