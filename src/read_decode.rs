@@ -1303,16 +1303,14 @@ impl Drop for Recycled {
 }
 
 fn take_buffer(n: usize) -> Vec<u8> {
+    // Sizes are rounded up to a power of two, so a buffer back from one read fits the next of
+    // a similar size; one that is too small is dropped, never grown, since growing copies the
+    // old bytes and faults in fresh pages, the two costs recycling is here to avoid.
+    let size = n.next_power_of_two();
     let mut pool = RECYCLED.lock().expect("recycled buffers poisoned");
-    let mut buf = match pool.iter().position(|b| b.len() >= n) {
-        Some(i) => pool.swap_remove(i),
-        None => pool.pop().unwrap_or_default(),
-    };
+    let found = pool.iter().position(|b| b.len() >= n).map(|i| pool.swap_remove(i));
     drop(pool);
-    if buf.len() < n {
-        buf.resize(n, 0);
-    }
-    buf
+    found.unwrap_or_else(|| vec![0; size])
 }
 
 impl FsDirect {
