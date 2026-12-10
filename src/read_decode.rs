@@ -1040,13 +1040,19 @@ fn decode_one(
     };
     let shape: Vec<u64> = ctx.decode_shape.iter().map(|s| s.get()).collect();
     let whole = ArraySubset::new_with_shape(shape.clone());
-    // One box that is the whole decode unit: decode straight into the output.
+    // One box that is the whole decode unit, and one contiguous run of the output: decode
+    // straight into it. Anything else -- a box that is a strided part of the output, a stepped
+    // or partial selection, several items -- decodes into this thread's scratch and copies out,
+    // so no read allocates a buffer of the chunk's size.
     if let [item] = unit.items[..]
         && let [(chunk_box, out_box)] = &item.boxes[..]
         && *chunk_box == whole
     {
         // SAFETY: `prove_boxes` holds, and this box is this unit's alone.
-        return decode_into(bytes, unsafe { out_view(output, item, out_box, ctx)? }, ctx);
+        let view = unsafe { out_view(output, item, out_box, ctx)? };
+        if view.num_contiguous_elements() as u64 == whole.num_elements() {
+            return decode_into(bytes, view, ctx);
+        }
     }
 
     let decoded: &[u8] = if ctx.raw {
