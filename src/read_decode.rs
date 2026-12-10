@@ -658,19 +658,28 @@ impl QueuePool {
     }
 
     fn send(&self, task: QueueTask) {
-        let wake = {
+        self.send_many(vec![task]);
+    }
+
+    /// Queue `tasks` under one lock and wake as many idle workers as they need.
+    fn send_many(&self, tasks: Vec<QueueTask>) {
+        let wake: Vec<usize> = {
             let mut state = self.shared.state.lock().expect("pool queue poisoned");
-            state.tasks.push_back(task);
-            let wake = if state.tasks.len() > state.waking { state.idle.pop() } else { None };
-            if let Some(i) = wake {
+            state.tasks.extend(tasks);
+            let mut wake = Vec::new();
+            while state.tasks.len() > state.waking {
+                let Some(i) = state.idle.pop() else { break };
                 state.parked[i] = false;
                 state.woken[i] = true;
                 state.waking += 1;
+                wake.push(i);
             }
             wake
         };
-        if let (Some(i), Some(threads)) = (wake, self.shared.threads.get()) {
-            threads[i].unpark();
+        if let Some(threads) = self.shared.threads.get() {
+            for i in wake {
+                threads[i].unpark();
+            }
         }
     }
 }
@@ -712,52 +721,86 @@ impl PoolShared {
 }
 
 /// The handle every task of one `batch` carries; the batch returns once all are dropped.
-#[derive(Clone)]
+///
+/// A count and the waiting thread rather than a `WaitGroup`, whose clone and drop each take a
+/// mutex every reader and decoder contends for.
 pub(crate) struct Batch {
-    /// Held, not read: `batch` waits until every clone is dropped.
-    _wg: crossbeam_utils::sync::WaitGroup,
-    panic: Arc<Mutex<Option<Panic>>>,
+    shared: Arc<BatchShared>,
+}
+
+struct BatchShared {
+    live: std::sync::atomic::AtomicUsize,
+    waiter: std::thread::Thread,
+    panic: Mutex<Option<Panic>>,
+}
+
+impl Clone for Batch {
+    fn clone(&self) -> Self {
+        self.shared.live.fetch_add(1, Ordering::Relaxed);
+        Self { shared: self.shared.clone() }
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        if self.shared.live.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.shared.waiter.unpark();
+        }
+    }
 }
 
 impl Batch {
+    fn wrap<'a>(&self, task: impl FnOnce() + Send + 'a) -> QueueTask {
+        let b = self.clone();
+        let task: Box<dyn FnOnce() + Send + 'a> = Box::new(move || {
+            // The whole handle: a 2021 closure naming only a field captures just that field,
+            // and the handle would be dropped before the task had run.
+            let b = b;
+            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
+                keep_first(&b.shared.panic, p);
+            }
+        });
+        // SAFETY: the caller of `spawn`/`spawn_many` promises what `task` borrows outlives the
+        // batch, and `batch` waits for every clone of `b`, which goes when the task finishes.
+        unsafe { std::mem::transmute(task) }
+    }
+
     /// # Safety
     /// Whatever `task` borrows must outlive the `batch` call this handle came from.
     unsafe fn spawn<'a>(&self, pool: &QueuePool, task: impl FnOnce() + Send + 'a) {
-        let b = self.clone();
-        let task: Box<dyn FnOnce() + Send + 'a> = Box::new(move || {
-            // The whole handle: a 2021 closure naming only `b.panic` captures just that field,
-            // and the `WaitGroup` would be dropped before the task had run.
-            let b = b;
-            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
-                keep_first(&b.panic, p);
-            }
-        });
-        // SAFETY: `b` goes when the task finishes, and `batch` waits for every clone of it.
-        let task: QueueTask = unsafe { std::mem::transmute(task) };
-        pool.send(task);
+        pool.send(self.wrap(task));
+    }
+
+    /// Queue several tasks in one hand-off.
+    ///
+    /// # Safety
+    /// Whatever the tasks borrow must outlive the `batch` call this handle came from.
+    unsafe fn spawn_many<'a, F: FnOnce() + Send + 'a>(&self, pool: &QueuePool, tasks: impl IntoIterator<Item = F>) {
+        pool.send_many(tasks.into_iter().map(|t| self.wrap(t)).collect());
     }
 }
 
 /// Run `submit`, which queues tasks through the handle it is given, and return once every one
 /// has finished, including tasks queued by other tasks. Re-raises the first task panic.
 pub(crate) fn batch<R>(submit: impl FnOnce(Batch) -> R) -> R {
-    struct WaitOnDrop(crossbeam_utils::sync::WaitGroup);
+    struct WaitOnDrop(Arc<BatchShared>);
     impl Drop for WaitOnDrop {
         fn drop(&mut self) {
-            std::mem::take(&mut self.0).wait();
+            while self.0.live.load(Ordering::Acquire) != 0 {
+                std::thread::park();
+            }
         }
     }
-    let root = crossbeam_utils::sync::WaitGroup::new();
-    let panic = Arc::new(Mutex::new(None));
-    let b = Batch {
-        _wg: root.clone(),
-        panic: panic.clone(),
-    };
+    let shared = Arc::new(BatchShared {
+        live: std::sync::atomic::AtomicUsize::new(1),
+        waiter: std::thread::current(),
+        panic: Mutex::new(None),
+    });
     // Waits on drop as well, so an unwind out of `submit` still cannot outlive a task.
-    let wait = WaitOnDrop(root);
-    let r = submit(b);
+    let wait = WaitOnDrop(shared.clone());
+    let r = submit(Batch { shared: shared.clone() });
     drop(wait);
-    if let Some(p) = panic.lock().expect("panic slot poisoned").take() {
+    if let Some(p) = shared.panic.lock().expect("panic slot poisoned").take() {
         std::panic::resume_unwind(p);
     }
     r
@@ -893,22 +936,21 @@ fn read_one<'env>(
     // The last decode of the job gives its read-ahead back.
     let left = Arc::new(std::sync::atomic::AtomicUsize::new(job.units.len()));
     let (key, output) = (job.key, job.output);
-    for (unit, parts) in job.units.into_iter().zip(parts) {
+    // Raw units too: a reader that copies inline stops issuing reads.
+    let tasks = job.units.into_iter().zip(parts).map(|(unit, parts)| {
         let left = left.clone();
-        // Raw units too: a reader that copies inline stops issuing reads.
-        // SAFETY: the unit and `failure` borrow from the caller of `batch`, which outlives it.
-        unsafe {
-            b.spawn(dec, move || {
-                let result = SCRATCH.with(|cell| decode_one(&unit, &parts, output, ctx, &mut cell.borrow_mut()));
-                if left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    ctx.read_ahead.release(held);
-                }
-                if let Err(e) = result {
-                    keep_first(failure, format!("{key}: {e}"));
-                }
-            });
+        move || {
+            let result = SCRATCH.with(|cell| decode_one(&unit, &parts, output, ctx, &mut cell.borrow_mut()));
+            if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                ctx.read_ahead.release(held);
+            }
+            if let Err(e) = result {
+                keep_first(failure, format!("{key}: {e}"));
+            }
         }
-    }
+    });
+    // SAFETY: the units and `failure` borrow from the caller of `batch`, which outlives it.
+    unsafe { b.spawn_many(dec, tasks) };
 }
 
 /// Every unit's ranges in one `get_partial_many`, adjacent ones merged; per unit, its ranges'
