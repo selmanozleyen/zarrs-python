@@ -80,3 +80,28 @@ def test_whole_chunks_never_written_read_as_fill(tmp_path: Path, compressed, sha
     z[:16, 6:18, :] = values[:16, 6:18, :]
     with zarr.config.set(STRICT):
         np.testing.assert_array_equal(zarr.open_array(path, mode="r")[:], values)
+
+
+def test_a_shard_is_one_read_unless_readers_would_idle(tmp_path: Path) -> None:
+    """Shards are split into several reads only when the call has fewer shards than readers."""
+    import zarrs._internal as zi
+
+    def write(name: str, rows: int) -> Path:
+        path = tmp_path / name
+        zarr.create_array(path, dtype="f8", shape=(rows, 64), chunks=(1, 64), shards=(2, 64))[:] = (
+            np.arange(rows * 64, dtype="f8").reshape(rows, 64)
+        )
+        return path
+
+    def reads_of(path: Path) -> int:
+        before = zi.read_stats()[2]
+        zarr.open_array(path, mode="r")[:]
+        return zi.read_stats()[2] - before
+
+    with zarr.config.set(STRICT):
+        few = write("few.zarr", 8)
+        # Four shards of two inner chunks: too few for the readers, so every chunk is its own read.
+        assert reads_of(few) == 8
+        width = zi.pool_sizes()[0]
+        # A shard per reader: one read each, whatever the bytes.
+        assert reads_of(write("many.zarr", 2 * width)) == width

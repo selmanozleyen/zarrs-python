@@ -104,8 +104,8 @@ fn is_raw(chain: &CodecChainBound, shape: &[NonZeroU64]) -> PyResult<bool> {
 }
 
 impl CodecPipelineImpl {
-    /// Read and decode `items`: one read per shard (or a few MiB of it), one decode per inner
-    /// chunk.
+    /// Read and decode `items`: one read per shard (or a few MiB of it when there are fewer
+    /// shards than readers), one decode per inner chunk.
     pub(crate) fn retrieve_chunk_units(
         &self,
         shard: &Arc<ShardInfo>,
@@ -373,7 +373,7 @@ pub(crate) fn read_runs_raw(runs: usize, elements: u64, element_size: usize) -> 
     runs <= RAW_MAX_READS || bytes / runs.max(1) as u64 >= RAW_MIN_RUN_BYTES
 }
 
-/// A read never takes more of its shard than this.
+/// A read split from a shard never takes more of it than this.
 // ponytail: fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
 const JOB_BYTES: u64 = 4 << 20;
 /// Reads per reader a call aims for, so a small call still keeps every reader busy and its
@@ -447,9 +447,10 @@ struct Job<'a> {
     output: UnsafeCellSlice<'a, u8>,
 }
 
-/// The decode units, then grouped into reads by store key: about `READS_PER_READER` reads per
-/// reader for the whole call, each at most `JOB_BYTES` and at least one unit. An absent
-/// chunk is filled here and needs no read.
+/// The decode units, then grouped into reads by store key: one read per shard when the call
+/// has at least as many shards as readers, else about `READS_PER_READER` reads per reader for
+/// the whole call, each at most `JOB_BYTES` and at least one unit. An absent chunk is filled
+/// here and needs no read.
 fn jobs<'a>(
     located: &[(&'a ChunkItem, Option<Extent>)],
     output: UnsafeCellSlice<'a, u8>,
@@ -499,7 +500,15 @@ fn jobs<'a>(
     units.sort_by_key(|(key, unit)| (*key, unit.ranges[0].0));
     let unit_bytes = |unit: &Unit<'_>| -> u64 { unit.ranges.iter().map(|(_, len)| len.unwrap_or(JOB_BYTES)).sum() };
     let total: u64 = units.iter().map(|(_, unit)| unit_bytes(unit)).sum();
-    let cut = (total / (READS_PER_READER * readers.max(1) as u64)).clamp(1, JOB_BYTES);
+    // Split a shard only so that no reader idles. With a shard per reader every reader already
+    // has a read, and each piece costs a read and a buffer that the decoders free on another
+    // thread: measured 7% of a whole-array read of 64 shards on 4 cores.
+    let shards = units.chunk_by(|a, b| a.0 == b.0).count();
+    let cut = if shards >= readers.max(1) {
+        u64::MAX
+    } else {
+        (total / (READS_PER_READER * readers.max(1) as u64)).clamp(1, JOB_BYTES)
+    };
     let mut jobs: Vec<Job<'a>> = Vec::new();
     let mut bytes = 0u64;
     for (key, unit) in units {
