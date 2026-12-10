@@ -140,6 +140,9 @@ impl CodecPipelineImpl {
         prove_boxes(&located, output.len(), element_size)?;
         // Interleave so the decoders running at once write far-apart parts of the output.
         let jobs = spread(jobs(&located, output, &ctx, read_pool.width())?, decode_pool.width());
+        // With reads enough to keep every decoder busy, one decoder takes a whole read: its
+        // chunks are neighbours in the output, which decoders running at once should not share.
+        let whole_reads = jobs.len() >= GROUP_READS_PER_DECODER * decode_pool.width();
 
         let failure: Mutex<Option<String>> = Mutex::new(None);
         // Every job is queued at once and the pool widths are the only bound. A reader hands each
@@ -150,7 +153,7 @@ impl CodecPipelineImpl {
                 // SAFETY: `jobs`, `failure`, `ctx` and the pools all outlive this `batch` call.
                 unsafe {
                     b.spawn(read_pool, move || {
-                        read_one(job, decode_pool, &task_b, failure, ctx);
+                        read_one(job, decode_pool, &task_b, failure, ctx, whole_reads);
                     });
                 };
             }
@@ -383,6 +386,9 @@ const JOB_BYTES: u64 = 4 << 20;
 /// first decodes start early.
 // ponytail: 4 is a guess; calls running at once share the readers, which this does not see.
 const READS_PER_READER: u64 = 4;
+/// Reads per decoder from which a read is decoded whole by one decoder.
+// ponytail: 4 is a guess, as READS_PER_READER is; it only has to leave no decoder idle.
+const GROUP_READS_PER_DECODER: usize = 4;
 
 pub(crate) static READ_CALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static READ_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -865,6 +871,7 @@ fn read_one<'env>(
     b: &Batch,
     failure: &'env Mutex<Option<String>>,
     ctx: &'env JobContext,
+    whole_read: bool,
 ) {
     let held = ctx.read_ahead.acquire(expected_bytes(&job, ctx));
     let parts = match fetch(&job, ctx) {
@@ -890,9 +897,24 @@ fn read_one<'env>(
             return;
         }
     };
+    let (key, output) = (job.key, job.output);
+    if whole_read {
+        // SAFETY: the units and `failure` borrow from the caller of `batch`, which outlives it.
+        unsafe {
+            b.spawn(dec, move || {
+                for (unit, parts) in job.units.iter().zip(&parts) {
+                    let result = SCRATCH.with(|cell| decode_one(unit, parts, output, ctx, &mut cell.borrow_mut()));
+                    if let Err(e) = result {
+                        keep_first(failure, format!("{key}: {e}"));
+                    }
+                }
+                ctx.read_ahead.release(held);
+            });
+        }
+        return;
+    }
     // The last decode of the job gives its read-ahead back.
     let left = Arc::new(std::sync::atomic::AtomicUsize::new(job.units.len()));
-    let (key, output) = (job.key, job.output);
     for (unit, parts) in job.units.into_iter().zip(parts) {
         let left = left.clone();
         // Raw units too: a reader that copies inline stops issuing reads.
