@@ -10,9 +10,10 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
-# BENCHMARK-ONLY BUILD: zarrs main 27f2dc5e (2026-12-09, 0.24.0-dev); no HTTP or
-# obstore stores, whose adapters need zarrs_storage 0.4.
-zarrs = { git = "https://github.com/zarrs/zarrs", rev = "27f2dc5e5f9a40466b9604ac57d91bf5816e1265", features = ["async", "zlib", "pcodec", "bz2"] }
+# BENCHMARK-ONLY BUILD: zarrs main 27f2dc5e (2026-12-09, 0.24.0-dev) plus perf/strided-decode-stream
+# (zstd streamed into strided decode targets); no HTTP or obstore stores, whose adapters need
+# zarrs_storage 0.4.
+zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "6a0708a19b7bfcb501be827d8e4fb971904761b1", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
 crossbeam-channel = "0.5"
