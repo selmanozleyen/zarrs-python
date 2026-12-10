@@ -68,6 +68,8 @@ pub(crate) struct CodecPipelineImpl {
     pub(crate) cache_shard_indexes: bool,
     /// Whether any of the chunk-concurrency options was set, which reads ignore.
     pub(crate) chunk_concurrency_asked: bool,
+    /// Direct reads into recycled buffers, for a read-only local store.
+    pub(crate) fs_direct: Option<Arc<read_decode::FsDirect>>,
 }
 
 impl CodecPipelineImpl {
@@ -332,6 +334,12 @@ impl CodecPipelineImpl {
 
         let store: ReadableWritableListableStorage =
             (&store_config).try_into().map_py_err::<PyTypeError>()?;
+        let fs_direct = match &store_config.kind {
+            crate::store::StoreKind::Filesystem(c) if store_config.read_only => {
+                Some(Arc::new(read_decode::FsDirect::new(c.root.clone().into())))
+            }
+            _ => None,
+        };
         let writable_store = (!store_config.read_only).then(|| store.clone());
         let readable_store: ReadableStorage = store.readable();
 
@@ -361,6 +369,7 @@ impl CodecPipelineImpl {
         let shard = shard_index::ShardInfo::from_codec_chain(&codec_chain).map(Arc::new);
 
         Ok(Self {
+            fs_direct,
             readable_store,
             codec_chain,
             codec_options,

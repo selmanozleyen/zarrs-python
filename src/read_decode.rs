@@ -37,6 +37,7 @@ struct JobContext {
     decode_shape: Vec<NonZeroU64>,
     /// Undecoded bytes the readers may hold ahead of the decoders.
     read_ahead: ReadAhead,
+    fs: Option<Arc<FsDirect>>,
 }
 
 /// Bytes read but not yet decoded, bounded so the read pool cannot run arbitrarily far ahead
@@ -132,6 +133,7 @@ impl CodecPipelineImpl {
             fill_value: self.fill_value.clone(),
             decode_shape,
             read_ahead: ReadAhead::new(read_ahead_bytes),
+            fs: self.fs_direct.clone(),
         };
 
         let located = self.locate_chunks(items, &ctx, read_pool)?;
@@ -932,14 +934,22 @@ fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, Str
         .iter()
         .map(|&(at, len)| ByteRange::FromStart(at, len))
         .collect::<Vec<_>>();
-    let Some(blocks) = ctx
-        .store
-        .get_partial_many(job.key, Box::new(ranges.into_iter()))
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
+    let blocks = if let Some(fs) = &ctx.fs {
+        drop(ranges);
+        let Some(blocks) = fs.read(job.key, &merged)? else {
+            return Ok(None);
+        };
+        blocks
+    } else {
+        let Some(blocks) = ctx
+            .store
+            .get_partial_many(job.key, Box::new(ranges.into_iter()))
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        blocks.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     };
-    let blocks = blocks.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     // Each unit's ranges come back in its own order, which is not file order.
     let mut parts: Vec<Vec<Bytes>> = job.units.iter().map(|u| Vec::with_capacity(u.ranges.len())).collect();
     for (u, unit) in job.units.iter().enumerate() {
@@ -1256,5 +1266,90 @@ mod tests {
             assert_eq!(io2.width(), io.width());
             assert_eq!(cpu2.width(), cpu.width());
         });
+    }
+}
+
+/// Reads straight from a read-only local store into buffers that come back for the next read
+/// once their bytes are decoded, so a read does not fault in fresh pages.
+pub(crate) struct FsDirect {
+    root: std::path::PathBuf,
+    files: Mutex<HashMap<String, Arc<std::fs::File>>>,
+}
+
+static RECYCLED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Buffers kept for reuse; the read-ahead budget bounds how many are live at once anyway.
+const RECYCLE_KEEP: usize = 1024;
+
+struct Recycled {
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl AsRef<[u8]> for Recycled {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for Recycled {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        let mut pool = RECYCLED.lock().expect("recycled buffers poisoned");
+        if pool.len() < RECYCLE_KEEP {
+            pool.push(buf);
+        }
+    }
+}
+
+fn take_buffer(n: usize) -> Vec<u8> {
+    let mut pool = RECYCLED.lock().expect("recycled buffers poisoned");
+    let mut buf = match pool.iter().position(|b| b.len() >= n) {
+        Some(i) => pool.swap_remove(i),
+        None => pool.pop().unwrap_or_default(),
+    };
+    drop(pool);
+    if buf.len() < n {
+        buf.resize(n, 0);
+    }
+    buf
+}
+
+impl FsDirect {
+    pub(crate) fn new(root: std::path::PathBuf) -> Self {
+        Self { root, files: Mutex::new(HashMap::new()) }
+    }
+
+    fn read(&self, key: &StoreKey, ranges: &[(u64, Option<u64>)]) -> Result<Option<Vec<Bytes>>, String> {
+        use std::os::unix::fs::FileExt as _;
+        let file = {
+            let mut files = self.files.lock().expect("file cache poisoned");
+            if let Some(f) = files.get(key.as_str()) {
+                f.clone()
+            } else {
+                match std::fs::File::open(self.root.join(key.as_str())) {
+                    Ok(f) => {
+                        let f = Arc::new(f);
+                        files.insert(key.as_str().to_string(), f.clone());
+                        f
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        };
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(at, len) in ranges {
+            let n = match len {
+                Some(n) => usize::try_from(n).map_err(|e| e.to_string())?,
+                None => {
+                    let size = file.metadata().map_err(|e| e.to_string())?.len();
+                    usize::try_from(size.saturating_sub(at)).map_err(|e| e.to_string())?
+                }
+            };
+            let mut buf = take_buffer(n);
+            file.read_exact_at(&mut buf[..n], at).map_err(|e| e.to_string())?;
+            out.push(Bytes::from_owner(Recycled { buf, len: n }));
+        }
+        Ok(Some(out))
     }
 }
