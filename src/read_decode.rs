@@ -138,7 +138,8 @@ impl CodecPipelineImpl {
 
         let located = self.locate_chunks(items, &ctx, read_pool)?;
         prove_boxes(&located, output.len(), element_size)?;
-        let jobs = jobs(&located, output, &ctx, read_pool.width())?;
+        // Interleave so the decoders running at once write far-apart parts of the output.
+        let jobs = spread(jobs(&located, output, &ctx, read_pool.width())?, decode_pool.width());
 
         let failure: Mutex<Option<String>> = Mutex::new(None);
         // Every job is queued at once and the pool widths are the only bound. A reader hands each
@@ -1352,4 +1353,27 @@ impl FsDirect {
         }
         Ok(Some(out))
     }
+}
+
+/// `items` in the order `ways` workers would start them if each took one contiguous run, as
+/// rayon splits a range: the first of each run, then the second of each, and so on. Workers
+/// running at once then touch far-apart items, here far-apart parts of the output, rather
+/// than neighbours that share pages.
+fn spread<T>(items: Vec<T>, ways: usize) -> Vec<T> {
+    let n = items.len();
+    let ways = ways.clamp(1, n.max(1));
+    if ways == 1 {
+        return items;
+    }
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    let run = n.div_ceil(ways);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..run {
+        for w in 0..ways {
+            if let Some(slot) = slots.get_mut(w * run + i) {
+                out.extend(slot.take());
+            }
+        }
+    }
+    out
 }
