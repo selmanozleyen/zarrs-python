@@ -16,6 +16,9 @@ pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
 zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "e1fddf10794398e415d34efd47e71cb4af5e88d6", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
+crossbeam-channel = "0.5"
+crossbeam-utils = "0.8"
+libc = "0.2"
 # fix for https://stackoverflow.com/questions/76593417/package-openssl-was-not-found-in-the-pkg-config-search-path
 openssl = { version = "0.10", features = ["vendored"] }
 numpy = "0.27.0"
