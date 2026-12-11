@@ -983,20 +983,18 @@ fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, Str
     // Each coalesced range is read into a buffer from the pool, which returns to it once the
     // decode that holds the last slice of it is done -- on whatever thread that is.
     let mut blocks = Vec::with_capacity(merged.len());
-    let mut size = None;
     for &(at, len) in &merged {
-        let len = match len {
-            Some(len) => len,
-            // A whole unsharded chunk: its encoded length is the value's size.
-            None => {
-                if size.is_none() {
-                    match ctx.store.size_key(job.key).map_err(|e| e.to_string())? {
-                        Some(n) => size = Some(n),
-                        None => return Ok(None),
-                    }
-                }
-                size.unwrap_or(0).saturating_sub(at)
+        let Some(len) = len else {
+            // A whole unsharded chunk, of unknown encoded length: read the value into a pooled
+            // buffer, which the store fills to its length, with no separate size request.
+            debug_assert_eq!(at, 0, "a whole-value range starts at 0");
+            let mut buf = take_any_buffer();
+            if !ctx.store.get_into(job.key, &mut buf).map_err(|e| e.to_string())? {
+                return Ok(None);
             }
+            let n = buf.len();
+            blocks.push(Bytes::from_owner(Pooled { buf, len: n }));
+            continue;
         };
         let n = usize::try_from(len).map_err(|e| e.to_string())?;
         let mut buf = take_buffer(n);
@@ -1063,6 +1061,12 @@ fn take_buffer(n: usize) -> Vec<u8> {
     let found = pool.iter().position(|b| b.len() >= n).map(|i| pool.swap_remove(i));
     drop(pool);
     found.unwrap_or_else(|| vec![0; n.next_power_of_two()])
+}
+
+/// Any pooled buffer, for a read whose length is not known until the store reads it; the most
+/// recently returned one, whose pages are most likely still resident.
+fn take_any_buffer() -> Vec<u8> {
+    READ_BUFFERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop().unwrap_or_default()
 }
 
 /// What a read will hold until decoded: its byte ranges, or the decoded size when the range is
