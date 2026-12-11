@@ -139,16 +139,23 @@ impl CodecPipelineImpl {
         // Interleave so the decoders running at once write far-apart parts of the output.
         let jobs = spread(jobs(&located, output, &ctx, read_pool.width())?, decode_pool.width());
 
+        // A handoff from reader to decoder pays off only when other work overlaps it. With
+        // fewer jobs than decoders, each of one unit, there is none, so each job reads and
+        // decodes on one decode worker, as a one-pool reader would. All or none: an inline job
+        // that waited on read-ahead held by a queued decode could hold the worker it needs.
+        let inline = jobs.len() < decode_pool.width() && jobs.iter().all(|job| job.units.len() == 1);
+
         let failure: Mutex<Option<String>> = Mutex::new(None);
         // Every job is queued at once and the pool widths are the only bound. A reader hands each
         // chunk it read to the decode pool, and `batch` returns once both have run.
         batch(|b| {
             for job in jobs {
                 let (failure, ctx, task_b) = (&failure, &ctx, b.clone());
+                let pool = if inline { &**decode_pool } else { &**read_pool };
                 // SAFETY: `jobs`, `failure`, `ctx` and the pools all outlive this `batch` call.
                 unsafe {
-                    b.spawn(read_pool, move || {
-                        read_one(job, decode_pool, &task_b, failure, ctx);
+                    b.spawn(pool, move || {
+                        read_one(job, decode_pool, &task_b, failure, ctx, inline);
                     });
                 };
             }
@@ -886,6 +893,7 @@ fn read_one<'env>(
     b: &Batch,
     failure: &'env Mutex<Option<String>>,
     ctx: &'env JobContext,
+    inline: bool,
 ) {
     let held = ctx.read_ahead.acquire(expected_bytes(&job, ctx));
     let parts = match fetch(&job, ctx) {
@@ -914,6 +922,17 @@ fn read_one<'env>(
     // The last decode of the job gives its read-ahead back.
     let left = Arc::new(std::sync::atomic::AtomicUsize::new(job.units.len()));
     let (key, output) = (job.key, job.output);
+    if inline {
+        // Already on a decode worker: decode here, on the thread that read the bytes.
+        for (unit, parts) in job.units.iter().zip(&parts) {
+            let result = SCRATCH.with(|cell| decode_one(unit, parts, output, ctx, &mut cell.borrow_mut()));
+            if let Err(e) = result {
+                keep_first(failure, format!("{key}: {e}"));
+            }
+        }
+        ctx.read_ahead.release(held);
+        return;
+    }
     for (unit, parts) in job.units.into_iter().zip(parts) {
         let left = left.clone();
         // Raw units too: a reader that copies inline stops issuing reads.
