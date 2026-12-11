@@ -1003,8 +1003,8 @@ fn read_one<'env>(
     }
 }
 
-/// Every unit's ranges in one `get_partial_many`, adjacent ones merged; per unit, its ranges'
-/// bytes, sliced without a copy. `None` if the value is absent.
+/// Every unit's ranges, adjacent ones merged, each merged range read into a pooled buffer; per
+/// unit, its ranges' bytes, sliced without a copy. `None` if the value is absent.
 fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, String> {
     // (offset, length, unit, range) in file order; a whole-value range is alone in its job.
     let mut wanted: Vec<(u64, Option<u64>, usize)> = job
@@ -1023,20 +1023,25 @@ fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, Str
             _ => merged.push((at, len)),
         }
     }
-    let ranges = merged
-        .iter()
-        .map(|&(at, len)| ByteRange::FromStart(at, len))
-        .collect::<Vec<_>>();
-    let Some(blocks) = ctx
-        .store
-        .get_partial_many(job.key, Box::new(ranges.into_iter()))
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
-    let blocks = blocks
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+    // Each coalesced range is read into a buffer from the pool, which returns to it once the
+    // decode that holds the last slice of it is done -- on whatever thread that is.
+    let mut blocks = Vec::with_capacity(merged.len());
+    for &(at, len) in &merged {
+        // A whole unsharded chunk has no known encoded length: its range is open, and the store
+        // reads to the end of the value with no separate size request.
+        let mut buf = match len {
+            Some(len) => take_buffer(usize::try_from(len).map_err(|e| e.to_string())?),
+            None => take_any_buffer(),
+        };
+        if !ctx
+            .store
+            .get_partial_into(job.key, ByteRange::FromStart(at, len), &mut buf)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(None);
+        }
+        blocks.push(Bytes::from_owner(Pooled(buf)));
+    }
     // Each unit's ranges come back in its own order, which is not file order.
     let mut parts: Vec<Vec<Bytes>> = job
         .units
@@ -1062,6 +1067,58 @@ fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, Str
         }
     }
     Ok(Some(parts))
+}
+
+/// Read buffers kept for reuse. The read-ahead budget bounds how many are live at once.
+static READ_BUFFERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+const READ_BUFFERS_KEPT: usize = 1024;
+
+/// A read buffer that goes back to the pool when the last slice of it is dropped, on whatever
+/// thread that is.
+struct Pooled(Vec<u8>);
+
+impl AsRef<[u8]> for Pooled {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        let mut pool = READ_BUFFERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < READ_BUFFERS_KEPT {
+            pool.push(buf);
+        }
+    }
+}
+
+/// A buffer with room for `n` bytes: one back from an earlier read if one fits, else a new one
+/// with room rounded up to a power of two, so that it fits later reads of a similar size. A
+/// pooled buffer is never grown: that would copy it and fault in fresh pages, the costs the
+/// pool avoids.
+fn take_buffer(n: usize) -> Vec<u8> {
+    let mut pool = READ_BUFFERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = pool
+        .iter()
+        .position(|b| b.capacity() >= n)
+        .map(|i| pool.swap_remove(i));
+    drop(pool);
+    found.unwrap_or_else(|| Vec::with_capacity(n.next_power_of_two()))
+}
+
+/// Any pooled buffer, for a read whose length is not known until the store reads it; the most
+/// recently returned one, whose pages are most likely still resident.
+fn take_any_buffer() -> Vec<u8> {
+    READ_BUFFERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop()
+        .unwrap_or_default()
 }
 
 /// What a read will hold until decoded: its byte ranges, or the decoded size when the range is
