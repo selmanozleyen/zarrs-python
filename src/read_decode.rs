@@ -142,16 +142,27 @@ impl CodecPipelineImpl {
             decode_pool.width(),
         );
 
+        // A handoff from reader to decoder costs a wakeup, and pays off only when the read
+        // overlaps other work. When every job is one unit and a decoder is free for each, a
+        // job reads and decodes on that decoder at once, as a one-pool reader would. When the
+        // decoders are busy, the job reads now on the read pool, so its read overlaps the wait
+        // for a decoder. The count of free decoders is a snapshot: a stale one only picks the
+        // slower of two correct paths. All or none: an inline job that waited on read-ahead
+        // held by a queued decode could hold the worker that decode needs.
+        let inline =
+            jobs.iter().all(|job| job.units.len() == 1) && jobs.len() <= decode_pool.free();
+
         let failure: Mutex<Option<String>> = Mutex::new(None);
         // Every job is queued at once and the pool widths are the only bound. A reader hands each
         // chunk it read to the decode pool, and `batch` returns once both have run.
         batch(|b| {
             for job in jobs {
                 let (failure, ctx, task_b) = (&failure, &ctx, b.clone());
+                let pool = if inline { &**decode_pool } else { &**read_pool };
                 // SAFETY: `jobs`, `failure`, `ctx` and the pools all outlive this `batch` call.
                 unsafe {
-                    b.spawn(read_pool, move || {
-                        read_one(job, decode_pool, &task_b, failure, ctx);
+                    b.spawn(pool, move || {
+                        read_one(job, decode_pool, &task_b, failure, ctx, inline);
                     });
                 };
             }
@@ -738,6 +749,17 @@ impl QueuePool {
         self.width
     }
 
+    /// Workers parked with no task on its way to them: free to start a task now. A snapshot,
+    /// stale as soon as the lock is released, so use it only to choose between correct paths.
+    pub(crate) fn free(&self) -> usize {
+        self.shared
+            .state
+            .lock()
+            .expect("pool queue poisoned")
+            .idle
+            .len()
+    }
+
     fn send(&self, task: QueueTask) {
         let wake = {
             let mut state = self.shared.state.lock().expect("pool queue poisoned");
@@ -956,6 +978,7 @@ fn read_one<'env>(
     b: &Batch,
     failure: &'env Mutex<Option<String>>,
     ctx: &'env JobContext,
+    inline: bool,
 ) {
     let held = ctx.read_ahead.acquire(expected_bytes(&job, ctx));
     let parts = match fetch(&job, ctx) {
@@ -984,6 +1007,18 @@ fn read_one<'env>(
     // The last decode of the job gives its read-ahead back.
     let left = Arc::new(std::sync::atomic::AtomicUsize::new(job.units.len()));
     let (key, output) = (job.key, job.output);
+    if inline {
+        // Already on a decode worker: decode here, on the thread that read the bytes.
+        for (unit, parts) in job.units.iter().zip(&parts) {
+            let result =
+                SCRATCH.with(|cell| decode_one(unit, parts, output, ctx, &mut cell.borrow_mut()));
+            if let Err(e) = result {
+                keep_first(failure, format!("{key}: {e}"));
+            }
+        }
+        ctx.read_ahead.release(held);
+        return;
+    }
     for (unit, parts) in job.units.into_iter().zip(parts) {
         let left = left.clone();
         // Raw units too: a reader that copies inline stops issuing reads.
