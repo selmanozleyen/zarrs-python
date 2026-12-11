@@ -181,10 +181,100 @@ impl ChunkItems {
         self.push_shard(&layout, &axes.iter().collect::<Vec<_>>());
         Ok(())
     }
+
+    /// Push the product of runs on every axis, each axis's runs back to back in the output,
+    /// across every shard they touch, in one call. `shard_ids[k]` ascends and names the shards
+    /// touched on axis `k`; `keys` are their product in C order.
+    #[pyo3(signature = (keys, shard_ids, starts, lengths, shard_shape, inner))]
+    #[allow(clippy::needless_pass_by_value)]
+    pub(crate) fn push_runs(
+        &mut self,
+        keys: Vec<String>,
+        shard_ids: Vec<PyReadonlyArray1<'_, i64>>,
+        starts: Vec<PyReadonlyArray1<'_, i64>>,
+        lengths: Vec<PyReadonlyArray1<'_, i64>>,
+        shard_shape: Vec<u64>,
+        inner: Vec<u64>,
+    ) -> PyResult<()> {
+        let rank = shard_shape.len();
+        check_layout(
+            &[shard_ids.len(), starts.len(), lengths.len(), inner.len()],
+            &shard_shape,
+            &inner,
+            "one shard id array, run pair and inner extent per axis",
+        )?;
+        // Per axis: each shard touched (its position among `shard_ids`) and its inner pieces.
+        let mut axes: Vec<Vec<(usize, ChunkPieces)>> = Vec::with_capacity(rank);
+        let mut out_shape = Vec::with_capacity(rank);
+        for k in 0..rank {
+            let ids = shard_ids[k].as_slice().map_err(|_| {
+                PyErr::new::<PyValueError, _>("the shard id arrays must be contiguous")
+            })?;
+            let (s_arr, n_arr) = (starts[k].as_array(), lengths[k].as_array());
+            if s_arr.len() != n_arr.len() {
+                return Err(PyErr::new::<PyValueError, _>("one length per start"));
+            }
+            let shard = shard_shape[k];
+            // Back to back in the output, then split at shard boundaries like inner chunks are.
+            let mut out = 0u64;
+            let mut runs = Vec::with_capacity(s_arr.len());
+            for (s, n) in s_arr.iter().zip(n_arr.iter()) {
+                let n = non_negative(*n)?;
+                runs.push((non_negative(*s)?, n, out));
+                out = out
+                    .checked_add(n)
+                    .ok_or_else(|| PyErr::new::<PyValueError, _>("a run is too long to address"))?;
+            }
+            let by_shard = split_runs(k, runs, u64::MAX, shard, u64::MAX)?;
+            out_shape.push(out);
+            let mut per_shard = Vec::with_capacity(by_shard.len());
+            for (id, pieces) in by_shard {
+                let runs = pieces
+                    .into_iter()
+                    .map(|(lo, hi, to)| (lo - id * shard, hi - lo, to))
+                    .collect();
+                let pos = i64::try_from(id)
+                    .ok()
+                    .and_then(|id| ids.binary_search(&id).ok())
+                    .ok_or_else(|| {
+                        PyErr::new::<PyIndexError, _>(format!(
+                            "no key given for shard {id} of axis {k}"
+                        ))
+                    })?;
+                per_shard.push((pos, split_runs(k, runs, shard, inner[k], u64::MAX)?));
+            }
+            axes.push(per_shard);
+        }
+        let id_counts: Vec<usize> = shard_ids.iter().map(|ids| ids.as_array().len()).collect();
+        if keys.len() != id_counts.iter().product::<usize>() {
+            return Err(PyErr::new::<PyValueError, _>(
+                "one key per shard in the product of the shard ids",
+            ));
+        }
+        if axes.iter().any(Vec::is_empty) {
+            return Ok(());
+        }
+        // Each shard touched is one box of the selection.
+        for shard in axes.iter().map(|a| a.iter()).multi_cartesian_product() {
+            let key = shard
+                .iter()
+                .zip(&id_counts)
+                .fold(0, |acc, ((p, _), c)| acc * c + p);
+            let layout = BoxLayout::new(
+                &keys[key],
+                shard_shape.clone(),
+                inner.clone(),
+                out_shape.clone(),
+            )?;
+            let pieces: Vec<&ChunkPieces> = shard.iter().map(|(_, p)| p).collect();
+            self.push_shard(&layout, &pieces);
+        }
+        Ok(())
+    }
 }
 
-/// The rank and extents of a `push_box` call: `counts` are the per-axis argument lengths,
-/// each of which must be the rank.
+/// The rank and extents `push_box` and `push_runs` share: `counts` are the per-axis argument
+/// lengths, each of which must be the rank.
 fn check_layout(counts: &[usize], shard_shape: &[u64], inner: &[u64], what: &str) -> PyResult<()> {
     if shard_shape.is_empty() || counts.iter().any(|c| *c != shard_shape.len()) {
         return Err(PyErr::new::<PyValueError, _>(what.to_string()));
