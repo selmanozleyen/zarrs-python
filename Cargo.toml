@@ -13,7 +13,7 @@ pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
 # zarrs feat/storage-read-into 30d5089a (main ff5d0164 + get_partial_into), until zarrs releases it.
 # Its zarrs_storage is 0.5, which no published
 # zarrs_opendal or zarrs_object_store supports yet, so their adapters are in src/store/.
-zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "30d5089ad27d81142bf96e51e3a7c09346d82c9e", features = ["async", "zlib", "pcodec", "bz2"] }
+zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "0e800d9bb13696cde583a71d27be1fcdb730d294", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
 crossbeam-channel = "0.5"
