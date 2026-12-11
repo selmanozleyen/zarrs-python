@@ -139,11 +139,14 @@ impl CodecPipelineImpl {
         // Interleave so the decoders running at once write far-apart parts of the output.
         let jobs = spread(jobs(&located, output, &ctx, read_pool.width())?, decode_pool.width());
 
-        // A handoff from reader to decoder pays off only when other work overlaps it. With
-        // fewer jobs than decoders, each of one unit, there is none, so each job reads and
-        // decodes on one decode worker, as a one-pool reader would. All or none: an inline job
-        // that waited on read-ahead held by a queued decode could hold the worker it needs.
-        let inline = jobs.len() < decode_pool.width() && jobs.iter().all(|job| job.units.len() == 1);
+        // A handoff from reader to decoder costs a wakeup, and pays off only when the read
+        // overlaps other work. When every job is one unit and a decoder is free for each, a
+        // job reads and decodes on that decoder at once, as a one-pool reader would. When the
+        // decoders are busy, the job reads now on the read pool, so its read overlaps the wait
+        // for a decoder. The count of free decoders is a snapshot: a stale one only picks the
+        // slower of two correct paths. All or none: an inline job that waited on read-ahead
+        // held by a queued decode could hold the worker that decode needs.
+        let inline = jobs.iter().all(|job| job.units.len() == 1) && jobs.len() <= decode_pool.free();
 
         let failure: Mutex<Option<String>> = Mutex::new(None);
         // Every job is queued at once and the pool widths are the only bound. A reader hands each
@@ -683,6 +686,12 @@ impl QueuePool {
 
     pub(crate) fn width(&self) -> usize {
         self.width
+    }
+
+    /// Workers parked with no task on its way to them: free to start a task now. A snapshot,
+    /// stale as soon as the lock is released, so use it only to choose between correct paths.
+    pub(crate) fn free(&self) -> usize {
+        self.shared.state.lock().expect("pool queue poisoned").idle.len()
     }
 
     fn send(&self, task: QueueTask) {
