@@ -146,6 +146,38 @@ def _shards_touched(starts: np.ndarray, lengths: np.ndarray, size: int) -> np.nd
     return ids.astype(np.int64)
 
 
+def _first_axis_runs(
+    partition: Any, shape: tuple[int, ...]
+) -> tuple[tuple[np.ndarray, np.ndarray], ...] | None:
+    """(starts, lengths) per axis from a gather plan, if it is runs on axis 0, the rest whole.
+
+    The `IntervalSet` pieces are grouped by stored chunk; sorting them by `origin` puts
+    them back in request order, where they tile the first axis of the output. O(pieces).
+    """
+    from zarr_indexing import IntervalSet, StridedSet
+
+    sets = partition.sets
+    if partition.joint_sets or len(sets) != len(shape):
+        return None
+    first, *others = sets
+    if not (isinstance(first, IntervalSet) and first.input_dimension == 0):
+        return None
+    whole = []
+    for k, (axis, size) in enumerate(zip(others, shape[1:], strict=True), start=1):
+        if not (
+            isinstance(axis, StridedSet)
+            and axis.input_dimension == k
+            and axis.stride == 1
+            and int(axis.extent.sum()) == size
+        ):
+            return None
+        whole.append((np.zeros(1, np.int64), np.full(1, size, np.int64)))
+    row = np.repeat(np.arange(len(first.chunk)), np.diff(first.pointer))
+    order = np.argsort(first.origin, kind="stable")
+    starts = (first.chunk_start[row] + first.local_start)[order].astype(np.int64)
+    return ((starts, first.extent[order].astype(np.int64)), *whole)
+
+
 @dataclass
 class ZarrsCodecPipeline(CodecPipeline):
     metadata: ArrayMetadata
@@ -254,6 +286,40 @@ class ZarrsCodecPipeline(CodecPipeline):
             )
             return None
 
+    def _serves_runs(self, metadata: ArrayMetadata, out: np.ndarray) -> bool:
+        """Whether push_runs can read this array into `out`."""
+        dtype = metadata.dtype.to_native_dtype()
+        return not (
+            self.impl is None
+            or self._inner_chunk_shape is None
+            or not metadata.shape
+            or not hasattr(getattr(metadata, "chunk_grid", None), "chunk_shape")
+            or dtype.kind in {"V", "S", "U", "M", "m", "O", "T"}
+            or not dtype.isnative
+            or not out.flags.c_contiguous
+            or out.dtype != dtype
+        )
+
+    async def read_gather(self, array: Any, reads: Any) -> None:
+        """Read zarr's gather plan without listing it per element, or defer to zarr.
+
+        A view that selects `Intervals` on the first axis and takes every other axis
+        whole arrives as an `IntervalSet` table: its pieces, put back in request order,
+        are the first axis's runs, and push_runs reads them in one call. Every other
+        read goes to zarr's default.
+        """
+        metadata = array.metadata
+        mine, rest = [], []
+        for read in reads:
+            runs = _first_axis_runs(read.partition, metadata.shape)
+            if runs is not None and self._serves_runs(metadata, read.out):
+                mine.append(self.read_runs(array.store_path, metadata, runs, read.out))
+            else:
+                rest.append(read)
+        await asyncio.gather(*mine)
+        if rest:
+            await super().read_gather(array, rest)
+
     async def read_runs(
         self,
         store_path: StorePath,
@@ -268,15 +334,7 @@ class ZarrsCodecPipeline(CodecPipeline):
         grid = getattr(metadata, "chunk_grid", None)
         shape = tuple(int(v) for v in metadata.shape)
         dtype = metadata.dtype.to_native_dtype()
-        if (
-            self.impl is None
-            or inner is None
-            or not shape
-            or not hasattr(grid, "chunk_shape")
-            or dtype.kind in {"V", "S", "U", "M", "m", "O", "T"}
-            or not dtype.isnative
-            or not out_array.flags.c_contiguous
-        ):
+        if not self._serves_runs(metadata, out_array):
             await super().read_runs(store_path, metadata, runs, out, **kwargs)
             return
         if len(runs) != len(shape):
