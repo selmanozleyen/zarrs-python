@@ -1,5 +1,9 @@
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
+use itertools::Itertools as _;
+
+use numpy::PyReadonlyArray1;
 use pyo3::{
     Bound, PyErr, PyResult,
     exceptions::{PyIndexError, PyValueError},
@@ -33,6 +37,9 @@ pub(crate) struct ChunkItem {
     pub shape: Vec<NonZeroU64>,
     pub num_elements: u64,
     pub array_shape: Vec<NonZeroU64>,
+    /// What a read takes from the inner chunk: `(box of the inner chunk, box of the output)`
+    /// pairs of equal shape. Empty for a write item.
+    pub boxes: Arc<[(ArraySubset, ArraySubset)]>,
 }
 
 #[gen_stub_pymethods]
@@ -67,6 +74,7 @@ impl ChunkItem {
             shape: chunk_shape_nonzero_u64,
             num_elements,
             array_shape: shape_nonzero_u64,
+            boxes: Arc::from([]),
         })
     }
 }
@@ -103,5 +111,297 @@ fn selection_to_array_subset(
             .map(|(selection, &shape)| slice_to_range(selection, isize::try_from(shape.get())?))
             .collect::<PyResult<Vec<_>>>()?;
         Ok(ArraySubset::new_with_ranges(&chunk_ranges))
+    }
+}
+
+/// `(shard-local lo, hi, output start)` of a run within one inner chunk.
+type Piece = (u64, u64, u64);
+/// One axis of a box: each inner chunk index touched, and its pieces.
+type ChunkPieces = Vec<(u64, Vec<Piece>)>;
+
+/// A batch of read items, built and held in Rust.
+#[gen_stub_pyclass]
+#[pyclass]
+pub(crate) struct ChunkItems {
+    items: Vec<ChunkItem>,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl ChunkItems {
+    #[new]
+    pub(crate) fn new() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    /// The number of read items pushed so far.
+    fn __len__(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Push one shard's orthogonal selection: per axis, runs `lo[r]..lo[r] + len[r]` of the
+    /// shard, each written from output offset `out[r]` on. The runs need not be sorted or
+    /// adjacent, so an index array in any order is a run per index (or per consecutive group).
+    #[pyo3(signature = (key, shard_shape, inner, out_shape, lo, len, out))]
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+    pub(crate) fn push_box(
+        &mut self,
+        key: &str,
+        shard_shape: Vec<u64>,
+        inner: Vec<u64>,
+        out_shape: Vec<u64>,
+        lo: Vec<PyReadonlyArray1<'_, i64>>,
+        len: Vec<PyReadonlyArray1<'_, i64>>,
+        out: Vec<PyReadonlyArray1<'_, i64>>,
+    ) -> PyResult<()> {
+        check_layout(
+            &[inner.len(), out_shape.len(), lo.len(), len.len(), out.len()],
+            &shard_shape,
+            &inner,
+            "one inner extent, output extent and run triple per axis",
+        )?;
+        let mut axes: Vec<ChunkPieces> = Vec::with_capacity(shard_shape.len());
+        for k in 0..shard_shape.len() {
+            let (los, lens, outs) = (lo[k].as_array(), len[k].as_array(), out[k].as_array());
+            if los.len() != lens.len() || los.len() != outs.len() {
+                return Err(PyErr::new::<PyValueError, _>("one length and output per run"));
+            }
+            let runs = (los.iter().zip(lens.iter()).zip(outs.iter()))
+                .map(|((l, n), o)| Ok((non_negative(*l)?, non_negative(*n)?, non_negative(*o)?)))
+                .collect::<PyResult<Vec<_>>>()?;
+            let pieces = split_runs(k, runs, shard_shape[k], inner[k], out_shape[k])?;
+            if pieces.is_empty() {
+                return Ok(());
+            }
+            axes.push(pieces);
+        }
+        let layout = BoxLayout::new(key, shard_shape, inner, out_shape)?;
+        self.push_shard(&layout, &axes.iter().collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// Push the product of runs on every axis, each axis's runs back to back in the output,
+    /// across every shard they touch, in one call. `shard_ids[k]` ascends and names the shards
+    /// touched on axis `k`; `keys` are their product in C order.
+    #[pyo3(signature = (keys, shard_ids, starts, lengths, shard_shape, inner))]
+    #[allow(clippy::needless_pass_by_value)]
+    pub(crate) fn push_runs(
+        &mut self,
+        keys: Vec<String>,
+        shard_ids: Vec<PyReadonlyArray1<'_, i64>>,
+        starts: Vec<PyReadonlyArray1<'_, i64>>,
+        lengths: Vec<PyReadonlyArray1<'_, i64>>,
+        shard_shape: Vec<u64>,
+        inner: Vec<u64>,
+    ) -> PyResult<()> {
+        let rank = shard_shape.len();
+        check_layout(
+            &[shard_ids.len(), starts.len(), lengths.len(), inner.len()],
+            &shard_shape,
+            &inner,
+            "one shard id array, run pair and inner extent per axis",
+        )?;
+        // Per axis: each shard touched (its position among `shard_ids`) and its inner pieces.
+        let mut axes: Vec<Vec<(usize, ChunkPieces)>> = Vec::with_capacity(rank);
+        let mut out_shape = Vec::with_capacity(rank);
+        for k in 0..rank {
+            let ids = shard_ids[k].as_slice().map_err(|_| {
+                PyErr::new::<PyValueError, _>("the shard id arrays must be contiguous")
+            })?;
+            let (s_arr, n_arr) = (starts[k].as_array(), lengths[k].as_array());
+            if s_arr.len() != n_arr.len() {
+                return Err(PyErr::new::<PyValueError, _>("one length per start"));
+            }
+            let shard = shard_shape[k];
+            // Back to back in the output, then split at shard boundaries like inner chunks are.
+            let mut out = 0u64;
+            let mut runs = Vec::with_capacity(s_arr.len());
+            for (s, n) in s_arr.iter().zip(n_arr.iter()) {
+                let n = non_negative(*n)?;
+                runs.push((non_negative(*s)?, n, out));
+                out = out
+                    .checked_add(n)
+                    .ok_or_else(|| PyErr::new::<PyValueError, _>("a run is too long to address"))?;
+            }
+            let by_shard = split_runs(k, runs, u64::MAX, shard, u64::MAX)?;
+            out_shape.push(out);
+            let mut per_shard = Vec::with_capacity(by_shard.len());
+            for (id, pieces) in by_shard {
+                let runs = pieces
+                    .into_iter()
+                    .map(|(lo, hi, to)| (lo - id * shard, hi - lo, to))
+                    .collect();
+                let pos = i64::try_from(id)
+                    .ok()
+                    .and_then(|id| ids.binary_search(&id).ok())
+                    .ok_or_else(|| {
+                        PyErr::new::<PyIndexError, _>(format!(
+                            "no key given for shard {id} of axis {k}"
+                        ))
+                    })?;
+                per_shard.push((pos, split_runs(k, runs, shard, inner[k], u64::MAX)?));
+            }
+            axes.push(per_shard);
+        }
+        let id_counts: Vec<usize> = shard_ids.iter().map(|ids| ids.as_array().len()).collect();
+        if keys.len() != id_counts.iter().product::<usize>() {
+            return Err(PyErr::new::<PyValueError, _>(
+                "one key per shard in the product of the shard ids",
+            ));
+        }
+        if axes.iter().any(Vec::is_empty) {
+            return Ok(());
+        }
+        // Each shard touched is one box of the selection.
+        for shard in axes.iter().map(|a| a.iter()).multi_cartesian_product() {
+            let key = shard
+                .iter()
+                .zip(&id_counts)
+                .fold(0, |acc, ((p, _), c)| acc * c + p);
+            let layout = BoxLayout::new(
+                &keys[key],
+                shard_shape.clone(),
+                inner.clone(),
+                out_shape.clone(),
+            )?;
+            let pieces: Vec<&ChunkPieces> = shard.iter().map(|(_, p)| p).collect();
+            self.push_shard(&layout, &pieces);
+        }
+        Ok(())
+    }
+}
+
+/// The rank and extents `push_box` and `push_runs` share: `counts` are the per-axis argument
+/// lengths, each of which must be the rank.
+fn check_layout(counts: &[usize], shard_shape: &[u64], inner: &[u64], what: &str) -> PyResult<()> {
+    if shard_shape.is_empty() || counts.iter().any(|c| *c != shard_shape.len()) {
+        return Err(PyErr::new::<PyValueError, _>(what.to_string()));
+    }
+    if shard_shape.iter().chain(inner).any(|d| *d == 0) {
+        return Err(PyErr::new::<PyValueError, _>(
+            "shard and inner extents must be non-zero",
+        ));
+    }
+    Ok(())
+}
+
+fn non_negative(v: i64) -> PyResult<u64> {
+    u64::try_from(v).map_err(|_| PyErr::new::<PyValueError, _>(format!("negative run field {v}")))
+}
+
+/// What every item of one `push_box` call shares.
+struct BoxLayout {
+    key: StoreKey,
+    shard_shape: Vec<u64>,
+    inner: Vec<u64>,
+    num_elements: u64,
+    array_shape: Vec<NonZeroU64>,
+    shape: Vec<NonZeroU64>,
+}
+
+impl BoxLayout {
+    fn new(
+        key: &str,
+        shard_shape: Vec<u64>,
+        inner: Vec<u64>,
+        out_shape: Vec<u64>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            key: StoreKey::new(key.to_string()).map_py_err::<PyValueError>()?,
+            num_elements: shard_shape.iter().product(),
+            array_shape: to_nonzero_u64_vec(out_shape)?,
+            shape: to_nonzero_u64_vec(shard_shape.clone())?,
+            shard_shape,
+            inner,
+        })
+    }
+}
+
+/// One axis's shard-local runs `(lo, len, out)`, checked against the shard and the output, and
+/// split at inner chunk boundaries: each inner chunk touched, in order, with its pieces.
+fn split_runs(
+    axis: usize,
+    runs: Vec<(u64, u64, u64)>,
+    shard: u64,
+    split: u64,
+    out_extent: u64,
+) -> PyResult<ChunkPieces> {
+    let mut by_chunk: std::collections::BTreeMap<u64, Vec<Piece>> =
+        std::collections::BTreeMap::new();
+    for (mut at, count, to) in runs {
+        let end = at
+            .checked_add(count)
+            .filter(|end| *end <= shard)
+            .ok_or_else(|| {
+                PyErr::new::<PyIndexError, _>(format!("a run on axis {axis} is past the shard"))
+            })?;
+        if to.checked_add(count).is_none_or(|end| end > out_extent) {
+            return Err(PyErr::new::<PyIndexError, _>(format!(
+                "a run on axis {axis} is past the output extent {out_extent}"
+            )));
+        }
+        let first = at;
+        while at < end {
+            let hi = ((at / split + 1) * split).min(end);
+            by_chunk
+                .entry(at / split)
+                .or_default()
+                .push((at, hi, to + (at - first)));
+            at = hi;
+        }
+    }
+    Ok(by_chunk.into_iter().collect())
+}
+
+impl ChunkItems {
+    /// Every inner chunk of one shard's box: the product of each axis's chunks touched.
+    fn push_shard(&mut self, layout: &BoxLayout, axes: &[&ChunkPieces]) {
+        for chunk in axes.iter().map(|a| a.iter()).multi_cartesian_product() {
+            self.push_inner_chunk(layout, &chunk);
+        }
+    }
+
+    /// The item of one inner chunk of a box: the product of every axis's pieces, each a box
+    /// of the inner chunk and the box of the output it lands in.
+    fn push_inner_chunk(&mut self, layout: &BoxLayout, chunk: &[&(u64, Vec<Piece>)]) {
+        let origin: Vec<u64> = chunk
+            .iter()
+            .zip(&layout.inner)
+            .map(|((c, _), e)| c * e)
+            .collect();
+        let inner_box: Vec<_> = origin
+            .iter()
+            .zip(&layout.inner)
+            .zip(&layout.shard_shape)
+            .map(|((o, e), s)| *o..(*o + *e).min(*s))
+            .collect();
+        let boxes = chunk
+            .iter()
+            .zip(&origin)
+            .map(|((_, pieces), o)| pieces.iter().map(move |&(lo, hi, out)| (lo - o..hi - o, out)))
+            .multi_cartesian_product()
+            .map(|axes| {
+                let (ranges, starts): (Vec<_>, Vec<_>) = axes.into_iter().unzip();
+                let shape: Vec<u64> = ranges.iter().map(|r| r.end - r.start).collect();
+                let out_box = ArraySubset::new_with_start_shape(starts, shape)
+                    .expect("one start and one extent per axis");
+                (ArraySubset::new_with_ranges(&ranges), out_box)
+            })
+            .collect();
+        self.items.push(ChunkItem {
+            key: layout.key.clone(),
+            chunk_subset: ArraySubset::new_with_ranges(&inner_box),
+            subset: ArraySubset::new_with_shape(vec![0; chunk.len()]),
+            shape: layout.shape.clone(),
+            num_elements: layout.num_elements,
+            array_shape: layout.array_shape.clone(),
+            boxes,
+        });
+    }
+}
+
+impl ChunkItems {
+    pub(crate) fn as_slice(&self) -> &[ChunkItem] {
+        &self.items
     }
 }

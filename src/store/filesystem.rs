@@ -3,7 +3,7 @@ use std::sync::Arc;
 use pyo3::{PyErr, exceptions::PyRuntimeError};
 use zarrs::{
     filesystem::{FilesystemStore, FilesystemStoreOptions},
-    storage::ReadableWritableListableStorage,
+    storage::SyncReadableWritableListableStorage as ReadableWritableListableStorage,
 };
 
 use crate::utils::PyErrExt;
