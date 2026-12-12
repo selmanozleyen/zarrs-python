@@ -197,13 +197,117 @@ impl ChunkItems {
         }
         Ok(())
     }
+
+    /// Push the product of runs on every axis, each axis's runs back to back in the output,
+    /// across every shard they touch, in one call. `shard_ids[k]` ascends and names the shards
+    /// touched on axis `k`; `keys` are their product in C order.
+    #[pyo3(signature = (keys, shard_ids, starts, lengths, shard_shape, inner))]
+    #[allow(clippy::needless_pass_by_value)]
+    pub(crate) fn push_runs(
+        &mut self,
+        keys: Vec<String>,
+        shard_ids: Vec<PyReadonlyArray1<'_, i64>>,
+        starts: Vec<PyReadonlyArray1<'_, i64>>,
+        lengths: Vec<PyReadonlyArray1<'_, i64>>,
+        shard_shape: Vec<u64>,
+        inner: Vec<u64>,
+    ) -> PyResult<()> {
+        let rank = shard_shape.len();
+        if rank == 0 || [shard_ids.len(), starts.len(), lengths.len(), inner.len()] != [rank; 4] {
+            return Err(PyErr::new::<PyValueError, _>(
+                "one shard id array, run pair and inner extent per axis",
+            ));
+        }
+        if shard_shape.iter().chain(&inner).any(|d| *d == 0) {
+            return Err(PyErr::new::<PyValueError, _>(
+                "shard and inner extents must be non-zero",
+            ));
+        }
+        let id_counts: Vec<usize> = shard_ids.iter().map(|ids| ids.as_array().len()).collect();
+        if keys.len() != id_counts.iter().product::<usize>() {
+            return Err(PyErr::new::<PyValueError, _>(
+                "one key per shard in the product of the shard ids",
+            ));
+        }
+        // Per axis: each shard touched (its position among `shard_ids`) and its inner pieces.
+        let mut axes: Vec<Vec<(usize, ChunkPieces)>> = Vec::with_capacity(rank);
+        let mut out_shape = Vec::with_capacity(rank);
+        for k in 0..rank {
+            let ids = shard_ids[k].as_slice().map_err(|_| {
+                PyErr::new::<PyValueError, _>("the shard id arrays must be contiguous")
+            })?;
+            let (s_arr, n_arr) = (starts[k].as_array(), lengths[k].as_array());
+            if s_arr.len() != n_arr.len() {
+                return Err(PyErr::new::<PyValueError, _>("one length per start"));
+            }
+            let shard = shard_shape[k];
+            // Back to back in the output, then split at shard boundaries like inner chunks are.
+            let mut out = 0u64;
+            let mut runs = Vec::with_capacity(s_arr.len());
+            for (s, n) in s_arr.iter().zip(n_arr.iter()) {
+                let n = non_negative(*n)?;
+                runs.push((non_negative(*s)?, n, out));
+                out = out
+                    .checked_add(n)
+                    .ok_or_else(|| PyErr::new::<PyValueError, _>("a run is too long to address"))?;
+            }
+            let by_shard = split_runs(k, runs, u64::MAX, shard, u64::MAX)?;
+            out_shape.push(out);
+            let mut per_shard = Vec::with_capacity(by_shard.len());
+            for (id, pieces) in by_shard {
+                let runs = pieces
+                    .into_iter()
+                    .map(|(lo, hi, to)| (lo - id * shard, hi - lo, to))
+                    .collect();
+                let pos = i64::try_from(id)
+                    .ok()
+                    .and_then(|id| ids.binary_search(&id).ok())
+                    .ok_or_else(|| {
+                        PyErr::new::<PyIndexError, _>(format!(
+                            "no key given for shard {id} of axis {k}"
+                        ))
+                    })?;
+                per_shard.push((pos, split_runs(k, runs, shard, inner[k], u64::MAX)?));
+            }
+            axes.push(per_shard);
+        }
+        if axes.iter().any(Vec::is_empty) {
+            return Ok(());
+        }
+        let num_elements = shard_shape.iter().product();
+        let array_shape = to_nonzero_u64_vec(out_shape)?;
+        let shape = to_nonzero_u64_vec(shard_shape.clone())?;
+        // Each shard touched is one box of the selection.
+        for shard in axes.iter().map(|a| a.iter()).multi_cartesian_product() {
+            let key = shard
+                .iter()
+                .zip(&id_counts)
+                .fold(0, |acc, ((p, _), c)| acc * c + p);
+            let layout = BoxLayout {
+                key: StoreKey::new(keys[key].clone()).map_py_err::<PyValueError>()?,
+                num_elements,
+                array_shape: array_shape.clone(),
+                shape: shape.clone(),
+                shard_shape: shard_shape.clone(),
+                inner: inner.clone(),
+            };
+            for chunk in shard
+                .iter()
+                .map(|(_, p)| p.iter())
+                .multi_cartesian_product()
+            {
+                self.push_inner_chunk(&layout, &chunk);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn non_negative(v: i64) -> PyResult<u64> {
     u64::try_from(v).map_err(|_| PyErr::new::<PyValueError, _>(format!("negative run field {v}")))
 }
 
-/// What every item of one `push_box` call shares.
+/// What every item of one shard's box shares: one `push_box` call, or one shard of `push_runs`.
 struct BoxLayout {
     key: StoreKey,
     shard_shape: Vec<u64>,
