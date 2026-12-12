@@ -102,6 +102,10 @@ Chunk concurrency is typically favored because:
 
 `zarrs-python` will often favor codec concurrency with sharded arrays, as they are well suited to codec concurrency.
 
+## Multiprocessing
+
+Use the `spawn` or `forkserver` start method. A process that has used `zarrs-python` raises a `RuntimeError` in a child it forks when the child opens, reads or writes an array, since the worker threads do not survive the fork.
+
 ## Supported Indexing Methods
 
 The following methods will trigger use with the old zarr-python pipeline:

@@ -671,6 +671,8 @@ pub(crate) fn pools(
     _py: Python<'_>,
     config: ReadConfig,
 ) -> PyResult<(Arc<QueuePool>, Arc<QueuePool>)> {
+    // Inherited pools have queues but no threads, so a forked child would wait forever.
+    crate::fork::check()?;
     let io = pool(&READ_POOL, config.read_workers, "read")?;
     let cpu = pool(&DECODE_POOL, config.decode_workers, "decode")?;
     Ok((io, cpu))
