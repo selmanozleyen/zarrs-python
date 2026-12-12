@@ -152,16 +152,22 @@ impl CodecPipelineImpl {
             decode_pool.width(),
         );
 
+        // One-unit jobs read and decode on a free decoder, saving the handoff. All or none: an
+        // inline job waiting on read-ahead held by a queued decode could hold that decode's worker.
+        let inline =
+            jobs.iter().all(|job| job.units.len() == 1) && jobs.len() <= decode_pool.free();
+
         let failure: Mutex<Option<String>> = Mutex::new(None);
         // Every job is queued at once and the pool widths are the only bound. A reader hands each
         // chunk it read to the decode pool, and `batch` returns once both have run.
         batch(|b| {
             for job in jobs {
                 let (failure, ctx, task_b) = (&failure, &ctx, b.clone());
+                let pool = if inline { &**decode_pool } else { &**read_pool };
                 // SAFETY: `jobs`, `failure`, `ctx` and the pools all outlive this `batch` call.
                 unsafe {
-                    b.spawn(read_pool, move || {
-                        read_one(job, decode_pool, &task_b, failure, ctx);
+                    b.spawn(pool, move || {
+                        read_one(job, decode_pool, &task_b, failure, ctx, inline);
                     });
                 };
             }
@@ -755,6 +761,7 @@ fn read_one<'env>(
     b: &Batch,
     failure: &'env Mutex<Option<String>>,
     ctx: &'env JobContext,
+    inline: bool,
 ) {
     let held = ctx.read_ahead.acquire(expected_bytes(&job, ctx));
     let parts = match fetch(&job, ctx) {
@@ -781,9 +788,26 @@ fn read_one<'env>(
             return;
         }
     };
+    let (key, output) = (job.key, job.output);
+    if inline {
+        // Already on a decode worker, and `inline` means one unit: decode it here.
+        let result = SCRATCH.with(|cell| {
+            decode_one(
+                &job.units[0],
+                &parts[0],
+                output,
+                ctx,
+                &mut cell.borrow_mut(),
+            )
+        });
+        drop(held);
+        if let Err(e) = result {
+            keep_first(failure, format!("{key}: {e}"));
+        }
+        return;
+    }
     // The last decode of the job to finish, or to panic, gives its read-ahead back.
     let held = Arc::new(held);
-    let (key, output) = (job.key, job.output);
     for (unit, parts) in job.units.into_iter().zip(parts) {
         let held = held.clone();
         // Raw units too: a reader that copies inline stops issuing reads.

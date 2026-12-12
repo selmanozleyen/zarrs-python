@@ -83,6 +83,17 @@ impl QueuePool {
         self.threads.len()
     }
 
+    /// Workers parked with no task on its way to them: free to start a task now. A snapshot,
+    /// stale as soon as the lock is released, so use it only to choose between correct paths.
+    pub(crate) fn free(&self) -> usize {
+        self.shared
+            .state
+            .lock()
+            .expect("pool queue poisoned")
+            .idle
+            .len()
+    }
+
     fn send(&self, task: QueueTask) {
         let wake = {
             let mut state = self.shared.state.lock().expect("pool queue poisoned");
