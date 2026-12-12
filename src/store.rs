@@ -1,17 +1,12 @@
 use std::{collections::HashMap, sync::Arc};
 
-use opendal::Builder;
 use pyo3::{
     Borrowed, Bound, FromPyObject, PyAny, PyErr, PyResult,
-    exceptions::{PyNotImplementedError, PyValueError},
+    exceptions::PyNotImplementedError,
     types::{PyAnyMethods, PyStringMethods, PyTypeMethods},
 };
 use pyo3_object_store::PyExternalObjectStore;
-use zarrs::storage::{
-    ReadableWritableListableStorage, storage_adapter::async_to_sync::AsyncToSyncStorageAdapter,
-};
-
-use crate::{runtime::tokio_block_on, utils::PyErrExt};
+use zarrs::storage::SyncReadableWritableListableStorage as ReadableWritableListableStorage;
 
 mod filesystem;
 mod http;
@@ -71,7 +66,7 @@ impl<'py> FromPyObject<'_, 'py> for StoreConfig {
             "ObjectStore" => {
                 let underlying_store = store.getattr("store")?;
                 let external_object_store: PyExternalObjectStore = underlying_store.extract()?;
-                let object_store: Arc<dyn zarrs_object_store::object_store::ObjectStore> =
+                let object_store: Arc<dyn object_store::ObjectStore> =
                     external_object_store.into_dyn();
                 StoreKind::ObStore(ObStoreConfig::new(object_store))
             }
@@ -122,15 +117,4 @@ impl TryFrom<&StoreConfig> for ReadableWritableListableStorage {
             StoreKind::ObStore(config) => config.try_into(),
         }
     }
-}
-
-fn opendal_builder_to_sync_store<B: Builder>(
-    builder: B,
-) -> PyResult<ReadableWritableListableStorage> {
-    let operator = opendal::Operator::new(builder)
-        .map_py_err::<PyValueError>()?
-        .finish();
-    let store = Arc::new(zarrs_opendal::AsyncOpendalStore::new(operator));
-    let store = Arc::new(AsyncToSyncStorageAdapter::new(store, tokio_block_on()));
-    Ok(store)
 }
