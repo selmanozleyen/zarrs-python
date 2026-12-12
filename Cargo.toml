@@ -17,6 +17,7 @@ zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "e1fddf10794398e
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
 crossbeam-utils = "0.8"
+libc = "0.2"
 # fix for https://stackoverflow.com/questions/76593417/package-openssl-was-not-found-in-the-pkg-config-search-path
 openssl = { version = "0.10", features = ["vendored"] }
 numpy = "0.27.0"
