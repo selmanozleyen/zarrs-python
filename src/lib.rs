@@ -377,7 +377,7 @@ impl CodecPipelineImpl {
         })
     }
 
-    #[pyo3(signature = (chunk_items, value, read_workers=None, decode_workers=None, strict=false, read_ahead_bytes=None))]
+    #[pyo3(signature = (chunk_items, value, read_workers=None, decode_workers=None, strict=false, read_ahead_bytes=None, read_coalesce_max_gap_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn retrieve_chunk_items_and_apply_index(
         &self,
@@ -388,12 +388,14 @@ impl CodecPipelineImpl {
         decode_workers: Option<usize>,
         strict: bool,
         read_ahead_bytes: Option<usize>,
+        read_coalesce_max_gap_bytes: Option<u64>,
     ) -> PyResult<()> {
         let items = chunk_items.as_slice();
         let config = read_decode::ReadConfig::from_call(
             read_workers,
             decode_workers,
             read_ahead_bytes,
+            read_coalesce_max_gap_bytes,
             strict,
         );
         // Under the GIL: `pools` locks, and the GIL keeps that lock from being held across a fork.
@@ -418,7 +420,7 @@ impl CodecPipelineImpl {
         }
         let output = Self::nparray_to_unsafe_cell_slice(value, self.element_size()?)?;
         py.detach(|| {
-            self.retrieve_chunk_units(shard, items, output, &pools, config.read_ahead_bytes)
+            self.retrieve_chunk_units(shard, items, output, &pools, config)
         })
     }
 

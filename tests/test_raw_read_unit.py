@@ -82,6 +82,17 @@ def test_a_scattered_chunk_reads_only_its_rows(tmp_path: Path) -> None:
     assert chunk == 0
 
 
+def test_a_gap_reads_rows_and_what_lies_between_as_one(tmp_path: Path) -> None:
+    """With a gap, scattered rows across chunks are read as one range and sliced back apart."""
+    values = _write(tmp_path / "gap.zarr", compressed=False)
+    rows = np.array([1, 3, 6, 9, 14, 30, 33])
+    with zarr.config.set({"codec_pipeline.read_coalesce_max_gap_bytes": 1 << 20}):
+        got, raw, chunk = _read(tmp_path / "gap.zarr", rows)
+
+    np.testing.assert_array_equal(got, values[rows])
+    assert chunk == 0
+
+
 def test_a_foreign_endian_chunk_is_never_read_raw(tmp_path: Path) -> None:
     """The raw path copies stored bytes verbatim, so it needs the platform's byte order."""
     from zarr.codecs import BytesCodec

@@ -85,6 +85,7 @@ class CodecPipelineImpl:
         decode_workers: builtins.int | None = None,
         strict: builtins.bool = False,
         read_ahead_bytes: builtins.int | None = None,
+        read_coalesce_max_gap_bytes: builtins.int | None = None,
     ) -> None: ...
     def store_chunks_with_indices(
         self,

@@ -37,6 +37,8 @@ struct JobContext {
     decode_shape: Vec<NonZeroU64>,
     /// Undecoded bytes the readers may hold ahead of the decoders.
     read_ahead: ReadAhead,
+    /// Ranges of one job closer than this are read as one, gap included.
+    max_gap_bytes: u64,
 }
 
 /// Bytes read but not yet decoded, bounded so the read pool cannot run arbitrarily far ahead
@@ -112,7 +114,7 @@ impl CodecPipelineImpl {
         items: &[ChunkItem],
         output: UnsafeCellSlice<'_, u8>,
         (read_pool, decode_pool): &(Arc<QueuePool>, Arc<QueuePool>),
-        read_ahead_bytes: usize,
+        config: ReadConfig,
     ) -> PyResult<()> {
         let element_size = self.element_size()?;
         let Some(first) = items.first() else {
@@ -131,7 +133,8 @@ impl CodecPipelineImpl {
             element_size,
             fill_value: self.fill_value.clone(),
             decode_shape,
-            read_ahead: ReadAhead::new(read_ahead_bytes),
+            read_ahead: ReadAhead::new(config.read_ahead_bytes),
+            max_gap_bytes: config.max_gap_bytes,
         };
 
         let located = self.locate_chunks(items, &ctx, read_pool)?;
@@ -390,10 +393,11 @@ impl CodecPipelineImpl {
 pub(crate) static RAW_JOBS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CHUNK_JOBS: AtomicU64 = AtomicU64::new(0);
 
-/// Ranges of one job closer than this are read as one, gap included. Zero merges only runs that
-/// touch: an uncompressed chunk is read as exactly its wanted runs, never whole.
-// ponytail: 0 from Lustre, where buffered bytes cost read-thread CPU (a strided draw read whole
-// chunks at 8.2x amplification); a local SSD may want a gap, measure there before raising it.
+/// Default `codec_pipeline.read_coalesce_max_gap_bytes`. Zero merges only runs that touch: an
+/// uncompressed chunk is read as exactly its wanted runs, never whole.
+// ponytail: one default for every store, and no one value wins on both Lustre pools: 0 is 1.71x
+// on SSD buffered strided and 0.5x on HDD strided, where a whole chunk beats eight 8 KiB reads.
+// Set it per store until the store can say what a request costs.
 const MAX_GAP_BYTES: u64 = 0;
 
 /// A read split from a shard never takes more of it than this.
@@ -927,6 +931,7 @@ pub(crate) struct ReadConfig {
     pub(crate) read_workers: usize,
     pub(crate) decode_workers: usize,
     pub(crate) read_ahead_bytes: usize,
+    pub(crate) max_gap_bytes: u64,
     pub(crate) strict: bool,
 }
 
@@ -936,6 +941,7 @@ impl ReadConfig {
         read_workers: Option<usize>,
         decode_workers: Option<usize>,
         read_ahead_bytes: Option<usize>,
+        max_gap_bytes: Option<u64>,
         strict: bool,
     ) -> Self {
         let (read, decode) = default_widths(default_pool_size());
@@ -945,6 +951,7 @@ impl ReadConfig {
             read_ahead_bytes: read_ahead_bytes
                 .filter(|n| *n > 0)
                 .unwrap_or(READ_AHEAD_BYTES),
+            max_gap_bytes: max_gap_bytes.unwrap_or(MAX_GAP_BYTES),
             strict,
         }
     }
@@ -1043,7 +1050,7 @@ fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, Str
     let mut merged: Vec<(u64, Option<u64>)> = Vec::new();
     for &(at, len, _) in &wanted {
         match (merged.last_mut(), len) {
-            (Some((start, Some(n))), Some(len)) if *start + *n + MAX_GAP_BYTES >= at => {
+            (Some((start, Some(n))), Some(len)) if *start + *n + ctx.max_gap_bytes >= at => {
                 *n = (*n).max(at + len - *start);
             }
             _ => merged.push((at, len)),
@@ -1475,7 +1482,7 @@ mod tests {
     fn the_io_pool_is_wider_than_the_cpu_pool_and_both_report_what_they_built() {
         Python::initialize();
         Python::attach(|py| {
-            let config = ReadConfig::from_call(None, None, None, true);
+            let config = ReadConfig::from_call(None, None, None, None, true);
             let (io, cpu) = pools(py, config).expect("the pools must be buildable");
             assert_eq!(
                 (io.width(), cpu.width()),
@@ -1492,7 +1499,7 @@ mod tests {
             assert!(config.decode_workers <= cpu.width());
 
             // A later call naming a different width is answered by the pool that exists.
-            let narrower = ReadConfig::from_call(Some(1), Some(1), None, false);
+            let narrower = ReadConfig::from_call(Some(1), Some(1), None, None, false);
             let (io2, cpu2) = pools(py, narrower).expect("already built");
             assert_eq!(io2.width(), io.width());
             assert_eq!(cpu2.width(), cpu.width());
