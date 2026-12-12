@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 from warnings import warn
 
 import numpy as np
@@ -24,8 +25,9 @@ if TYPE_CHECKING:
     from zarr.core.chunk_grids import ChunkGrid
     from zarr.core.indexing import SelectorTuple
     from zarr.dtype import ZDType
+    from zarr.storage import StorePath
 
-from ._internal import CodecPipelineImpl
+from ._internal import ChunkItems, CodecPipelineImpl
 from .utils import (
     DiscontiguousArrayError,
     FillValueNoneError,
@@ -128,6 +130,20 @@ def array_metadata_to_codecs(metadata: ArrayMetadata) -> list[Codec]:
     elif isinstance(metadata, ArrayV2Metadata):
         v2_codec = V2Codec(filters=metadata.filters, compressor=metadata.compressor)
         return [v2_codec]
+
+
+def _shards_touched(starts: np.ndarray, lengths: np.ndarray, size: int) -> np.ndarray:
+    """The ascending ids of the shards of extent `size` that the runs touch."""
+    keep = lengths > 0
+    starts, lengths = starts[keep], lengths[keep]
+    first, last = starts // size, (starts + lengths - 1) // size
+    ids = np.union1d(first, last)
+    if (wide := last - first > 1).any():
+        between = [
+            np.arange(f + 1, l) for f, l in zip(first[wide], last[wide], strict=True)
+        ]
+        ids = np.union1d(ids, np.concatenate(between))
+    return ids.astype(np.int64)
 
 
 @dataclass
@@ -237,6 +253,78 @@ class ZarrsCodecPipeline(CodecPipeline):
                 *_read_config(),
             )
             return None
+
+    async def read_runs(
+        self,
+        store_path: StorePath,
+        metadata: ArrayMetadata,
+        runs: tuple[tuple[np.ndarray, np.ndarray], ...],
+        out: NDBuffer | np.ndarray,
+        **kwargs: Any,
+    ) -> None:
+        """Read the product of runs on every axis into `out`, or defer to zarr's default."""
+        out_array = out.as_ndarray_like() if hasattr(out, "as_ndarray_like") else out
+        inner = self._inner_chunk_shape
+        grid = getattr(metadata, "chunk_grid", None)
+        shape = tuple(int(v) for v in metadata.shape)
+        dtype = metadata.dtype.to_native_dtype()
+        if (
+            self.impl is None
+            or inner is None
+            or not shape
+            or not hasattr(grid, "chunk_shape")
+            or dtype.kind in {"V", "S", "U", "M", "m", "O", "T"}
+            or not dtype.isnative
+            or not out_array.flags.c_contiguous
+        ):
+            await super().read_runs(store_path, metadata, runs, out, **kwargs)
+            return
+        if len(runs) != len(shape):
+            raise ValueError(
+                f"one (starts, lengths) pair per axis is needed: {len(runs)} for {len(shape)}"
+            )
+        runs = [
+            (np.asarray(s, dtype=np.int64), np.asarray(n, dtype=np.int64))
+            for s, n in runs
+        ]
+        for axis, ((starts, lengths), size) in enumerate(zip(runs, shape, strict=True)):
+            if starts.ndim != 1 or starts.shape != lengths.shape:
+                raise ValueError("starts and lengths must be 1-D and the same length")
+            if (
+                (lengths < 0).any()
+                or (starts < 0).any()
+                or (starts + lengths > size).any()
+            ):
+                raise IndexError(
+                    f"a run falls outside axis {axis}, which has {size} elements"
+                )
+        if out_array.dtype != dtype:
+            raise ValueError(f"out must be a {dtype} array, not {out_array.dtype}")
+        shard_shape = [int(v) for v in grid.chunk_shape]
+        ids = [
+            _shards_touched(starts, lengths, size)
+            for (starts, lengths), size in zip(runs, shard_shape, strict=True)
+        ]
+        keys = [
+            (store_path / metadata.encode_chunk_key(c)).path
+            for c in itertools.product(*(i.tolist() for i in ids))
+        ]
+        handle = ChunkItems()
+        # One call for every shard: Rust splits the runs per shard and per inner chunk.
+        handle.push_runs(
+            keys,
+            ids,
+            [starts for starts, _ in runs],
+            [lengths for _, lengths in runs],
+            shard_shape,
+            list(inner or shard_shape),
+        )
+        await asyncio.to_thread(
+            self.impl.retrieve_chunk_items_and_apply_index,
+            handle,
+            out_array,
+            *_read_config(),
+        )
 
     async def write(
         self,
