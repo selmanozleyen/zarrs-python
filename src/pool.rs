@@ -1,6 +1,4 @@
 //! Worker pools that serve one queue each: reads on one, decodes on another.
-// The read path that uses them is the next change.
-#![allow(dead_code)]
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pyo3::PyResult;
