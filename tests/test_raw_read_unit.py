@@ -71,15 +71,15 @@ def test_a_dense_run_of_rows_is_one_read(tmp_path: Path) -> None:
     assert raw == 1, f"8 consecutive rows should be one read, got {raw}"
 
 
-def test_a_scattered_chunk_declines_the_raw_path(tmp_path: Path) -> None:
-    """Every other row of a chunk is 4 runs, above the limit of 2, so the chunk is read whole."""
+def test_a_scattered_chunk_reads_only_its_rows(tmp_path: Path) -> None:
+    """Every other row of a chunk is 4 runs that do not touch: 4 reads, never the whole chunk."""
     values = _write(tmp_path / "scat.zarr", compressed=False)
     rows = np.arange(0, 8, 2)
     got, raw, chunk = _read(tmp_path / "scat.zarr", rows)
 
     np.testing.assert_array_equal(got, values[rows])
-    assert raw == 0, f"4 runs in one chunk is above the limit; got {raw} raw jobs"
-    assert chunk > 0
+    assert raw == 4, f"4 separate rows should be 4 raw reads, got {raw}"
+    assert chunk == 0
 
 
 def test_a_foreign_endian_chunk_is_never_read_raw(tmp_path: Path) -> None:
