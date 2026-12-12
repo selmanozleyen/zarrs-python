@@ -151,14 +151,3 @@ fn test_push_runs_splits_runs_per_shard_in_one_call() -> PyResult<()> {
         Ok(())
     })
 }
-
-/// Few runs, or long ones, are read as byte ranges; many short ones read the whole chunk.
-#[test]
-fn test_read_runs_raw() {
-    // 4 runs of 128 KiB (u16, 65536 elements): long runs.
-    assert!(crate::read_decode::read_runs_raw(4, 4 * 65536, 2));
-    // 4 runs of 1 KiB: short runs, past RAW_MAX_READS.
-    assert!(!crate::read_decode::read_runs_raw(4, 4 * 512, 2));
-    // 2 short runs: within RAW_MAX_READS.
-    assert!(crate::read_decode::read_runs_raw(2, 2 * 512, 2));
-}

@@ -390,17 +390,11 @@ impl CodecPipelineImpl {
 pub(crate) static RAW_JOBS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CHUNK_JOBS: AtomicU64 = AtomicU64::new(0);
 
-/// Past this many reads per chunk, reading the whole chunk is cheaper...
-const RAW_MAX_READS: usize = 2;
-/// ...unless the runs are this long on average, when the bytes skipped outweigh the reads.
-// ponytail: fixed at 64 KiB from one SSD; measured off Lustre only, where an RPC is 1-4 MiB.
-const RAW_MIN_RUN_BYTES: u64 = 64 * 1024;
-
-/// Read an uncompressed item's runs as their own byte ranges, rather than its whole chunk.
-pub(crate) fn read_runs_raw(runs: usize, elements: u64, element_size: usize) -> bool {
-    let bytes = elements.saturating_mul(element_size as u64);
-    runs <= RAW_MAX_READS || bytes / runs.max(1) as u64 >= RAW_MIN_RUN_BYTES
-}
+/// Ranges of one job closer than this are read as one, gap included. Zero merges only runs that
+/// touch: an uncompressed chunk is read as exactly its wanted runs, never whole.
+// ponytail: 0 from Lustre, where buffered bytes cost read-thread CPU (a strided draw read whole
+// chunks at 8.2x amplification); a local SSD may want a gap, measure there before raising it.
+const MAX_GAP_BYTES: u64 = 0;
 
 /// A read split from a shard never takes more of it than this.
 // ponytail: fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
@@ -533,25 +527,22 @@ fn jobs<'a>(
                 .map(|(chunk_box, _)| ContiguousLinearisedIndices::new(chunk_box, &shape))
                 .collect::<Result<Vec<_>, _>>()
                 .map_py_err::<PyRuntimeError>()?;
-            let count = runs.iter().map(ContiguousLinearisedIndices::len).sum();
-            let elements = item.boxes.iter().map(|(b, _)| b.num_elements()).sum();
-            if read_runs_raw(count, elements, ctx.element_size) {
-                let ranges = runs
-                    .iter()
-                    .flatten()
-                    .map(|(at, n)| (base + at * size, Some(n * size)))
-                    .collect();
-                RAW_JOBS.fetch_add(count as u64, Ordering::Relaxed);
-                units.push((
-                    &item.key,
-                    Unit {
-                        ranges,
-                        raw: true,
-                        items: vec![item],
-                    },
-                ));
-                continue;
-            }
+            let count: usize = runs.iter().map(ContiguousLinearisedIndices::len).sum();
+            let ranges = runs
+                .iter()
+                .flatten()
+                .map(|(at, n)| (base + at * size, Some(n * size)))
+                .collect();
+            RAW_JOBS.fetch_add(count as u64, Ordering::Relaxed);
+            units.push((
+                &item.key,
+                Unit {
+                    ranges,
+                    raw: true,
+                    items: vec![item],
+                },
+            ));
+            continue;
         }
         // Items on the same chunk share one read and decode.
         if let Some(&u) = by_chunk.get(&(&item.key, base)) {
@@ -1052,7 +1043,7 @@ fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, Str
     let mut merged: Vec<(u64, Option<u64>)> = Vec::new();
     for &(at, len, _) in &wanted {
         match (merged.last_mut(), len) {
-            (Some((start, Some(n))), Some(len)) if *start + *n >= at => {
+            (Some((start, Some(n))), Some(len)) if *start + *n + MAX_GAP_BYTES >= at => {
                 *n = (*n).max(at + len - *start);
             }
             _ => merged.push((at, len)),
