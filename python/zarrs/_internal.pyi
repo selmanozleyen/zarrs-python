@@ -84,6 +84,11 @@ def pool_sizes() -> tuple[builtins.int | None, builtins.int | None]:
     The widths the read and decode pools were built with, `None` before the first read.
     """
 
+def raw_path_stats() -> tuple[builtins.int, builtins.int]:
+    r"""
+    `(runs, chunks)`: runs read raw, counted before a gap merges them, and whole inner chunks read.
+    """
+
 def read_stats() -> tuple[builtins.int, builtins.int, builtins.int]:
     r"""
     `(calls, bytes, reads)`: read calls, bytes they asked for, and the store reads they made.
