@@ -35,6 +35,7 @@ use zarrs::storage::{
 
 mod chunk_item;
 mod concurrency;
+mod pool;
 mod runtime;
 mod store;
 #[cfg(test)]
