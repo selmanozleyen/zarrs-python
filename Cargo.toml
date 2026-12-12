@@ -10,22 +10,30 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
-zarrs = { version = "0.23.6", features = ["async", "zlib", "pcodec", "bz2"] }
+# zarrs main ff5d0164 + get_partial_into (fork branch feat/storage-get-partial-into 260f1b4f),
+# until zarrs releases it. Its zarrs_storage is 0.5, which no published zarrs_opendal or
+# zarrs_object_store supports yet, so their adapters are in src/store/.
+zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "260f1b4f6595ac8e71595e751e66edd30fcee1fd", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
+crossbeam-channel = "0.5"
+crossbeam-utils = "0.8"
+libc = "0.2"
 # fix for https://stackoverflow.com/questions/76593417/package-openssl-was-not-found-in-the-pkg-config-search-path
 openssl = { version = "0.10", features = ["vendored"] }
 numpy = "0.27.0"
 unsafe_cell_slice = "0.2.0"
 serde_json = "1.0.128"
 pyo3-stub-gen = "0.17.1"
-opendal = { version = "0.55.0", features = ["services-http"] }
 tokio = { version = "1.41.1", features = ["rt-multi-thread"] }
-zarrs_opendal = "0.10.0"
 itertools = "0.14.0"
 bytemuck = { version = "1.24.0", features = ["must_cast"] }
-pyo3-object_store = "0.7.0" # object_store 0.12
-zarrs_object_store = "0.5.0" # object_store 0.12
+opendal = { version = "0.55.0", features = ["services-http"] }
+pyo3-object_store = "0.7.0"
+object_store = "0.12.4" # pyo3-object_store 0.7's
+futures = "0.3"
+bytes = "1"
+maybe_send_sync = { version = "0.1.2", features = ["async_trait"] }
 
 [profile.release]
 lto = true

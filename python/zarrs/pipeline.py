@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, TypedDict
 from warnings import warn
 
@@ -29,6 +30,7 @@ from .utils import (
     DiscontiguousArrayError,
     FillValueNoneError,
     UnsupportedVIndexingError,
+    chunk_info_for_read,
     make_chunk_info_for_rust_with_indices,
 )
 
@@ -48,6 +50,25 @@ class UnsupportedBufferError(Exception):
 def _raise_error_on_non_host_buffer(buf: NDBuffer) -> None:
     if not isinstance(buf.as_ndarray_like(), np.ndarray):
         raise UnsupportedBufferError()
+
+
+FALLBACK_TO_ZARR_PYTHON = (
+    UnsupportedMetadataError,
+    UnsupportedBufferError,
+    DiscontiguousArrayError,
+    UnsupportedVIndexingError,
+    UnsupportedDataTypeError,
+    FillValueNoneError,
+)
+
+
+def _read_config() -> tuple[int | None, int | None, bool, int | None]:
+    return (
+        config.get("codec_pipeline.read_workers", None),
+        config.get("codec_pipeline.decode_workers", None),
+        config.get("codec_pipeline.strict", False),
+        config.get("codec_pipeline.read_ahead_bytes", None),
+    )
 
 
 def get_codec_pipeline_impl(
@@ -145,6 +166,14 @@ class ZarrsCodecPipeline(CodecPipeline):
             python_impl=get_codec_pipeline_fallback(array_metadata, strict=strict),
         )
 
+    @cached_property
+    def _inner_chunk_shape(self) -> tuple[int, ...] | None:
+        """The inner chunk shape, `()` if unsharded, `None` if the read path does not serve it."""
+        if self.impl is None:
+            return None
+        shape = self.impl.inner_chunk_shape()
+        return None if shape is None else tuple(shape)
+
     @property
     def supports_partial_decode(self) -> bool:
         return False
@@ -191,17 +220,10 @@ class ZarrsCodecPipeline(CodecPipeline):
                 raise UnsupportedMetadataError()
             _raise_error_on_non_host_buffer(out)
             self._raise_error_on_unsupported_batch_dtype(batch_info)
-            chunks_desc = make_chunk_info_for_rust_with_indices(
-                batch_info, drop_axes, out.shape
+            items = chunk_info_for_read(
+                batch_info, drop_axes, out.shape, self._inner_chunk_shape
             )
-        except (
-            UnsupportedMetadataError,
-            UnsupportedBufferError,
-            DiscontiguousArrayError,
-            UnsupportedVIndexingError,
-            UnsupportedDataTypeError,
-            FillValueNoneError,
-        ):
+        except FALLBACK_TO_ZARR_PYTHON:
             if self.python_impl is None:
                 raise
             await self.python_impl.read(batch_info, out, drop_axes)
@@ -209,9 +231,10 @@ class ZarrsCodecPipeline(CodecPipeline):
         else:
             out: NDArrayLike = out.as_ndarray_like()
             await asyncio.to_thread(
-                self.impl.retrieve_chunks_and_apply_index,
-                chunks_desc.chunk_info_with_indices,
+                self.impl.retrieve_chunk_items_and_apply_index,
+                items,
                 out,
+                *_read_config(),
             )
             return None
 
@@ -231,14 +254,7 @@ class ZarrsCodecPipeline(CodecPipeline):
             chunks_desc = make_chunk_info_for_rust_with_indices(
                 batch_info, drop_axes, value.shape
             )
-        except (
-            UnsupportedMetadataError,
-            UnsupportedBufferError,
-            DiscontiguousArrayError,
-            UnsupportedVIndexingError,
-            UnsupportedDataTypeError,
-            FillValueNoneError,
-        ):
+        except FALLBACK_TO_ZARR_PYTHON:
             if self.python_impl is None:
                 raise
             await self.python_impl.write(batch_info, value, drop_axes)

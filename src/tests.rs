@@ -1,6 +1,6 @@
 use pyo3::ffi::c_str;
 
-use numpy::PyUntypedArray;
+use numpy::{PyArrayDescrMethods as _, PyUntypedArray, PyUntypedArrayMethods as _};
 use pyo3::prelude::*;
 
 use crate::CodecPipelineImpl;
@@ -23,8 +23,109 @@ fn test_nparray_to_unsafe_cell_slice_empty() -> PyResult<()> {
         .call0()?
         .extract()?;
 
-        let slice = CodecPipelineImpl::nparray_to_unsafe_cell_slice(&arr)?;
+        let element_size = arr.dtype().itemsize();
+        let slice = CodecPipelineImpl::nparray_to_unsafe_cell_slice(&arr, element_size)?;
         assert!(slice.is_empty());
         Ok(())
     })
+}
+
+/// Each item's boxes as (chunk box start, chunk box shape, output box start).
+#[allow(clippy::type_complexity)]
+fn boxes_of(
+    handle: &crate::chunk_item::ChunkItems,
+) -> Vec<(String, Vec<(Vec<u64>, Vec<u64>, Vec<u64>)>)> {
+    handle
+        .as_slice()
+        .iter()
+        .map(|i| {
+            let boxes = i
+                .boxes
+                .iter()
+                .map(|(c, o)| (c.start().to_vec(), c.shape().to_vec(), o.start().to_vec()))
+                .collect();
+            (i.key.as_str().to_string(), boxes)
+        })
+        .collect()
+}
+
+/// A box on two axes: one item per inner chunk it meets, its box in the chunk and in the output.
+#[test]
+fn test_push_box_splits_every_axis_at_inner_chunks() -> PyResult<()> {
+    use numpy::{PyArray1, PyArrayMethods as _};
+
+    Python::initialize();
+    Python::attach(|py| {
+        let a = |v: &[i64]| PyArray1::from_slice(py, v).readonly();
+        let mut handle = crate::chunk_item::ChunkItems::new();
+        // A shard of 8 x 8 in inner chunks of 4 x 4: rows 2..6 cross a seam, columns 1..3 do
+        // not; the output is 4 x 2.
+        handle.push_box(
+            "c/0/1",
+            vec![8, 8],
+            vec![4, 4],
+            vec![4, 2],
+            vec![a(&[2]), a(&[1])],
+            vec![a(&[4]), a(&[2])],
+            vec![a(&[0]), a(&[0])],
+        )?;
+        assert_eq!(
+            boxes_of(&handle),
+            vec![
+                ("c/0/1".into(), vec![(vec![2, 1], vec![2, 2], vec![0, 0])]),
+                ("c/0/1".into(), vec![(vec![0, 1], vec![2, 2], vec![2, 0])]),
+            ]
+        );
+        Ok(())
+    })
+}
+
+/// A full-width box: one box per inner chunk, whose rows zarrs reads as one run.
+#[test]
+fn test_push_box_folds_whole_trailing_axes_into_the_run() -> PyResult<()> {
+    use numpy::{PyArray1, PyArrayMethods as _};
+
+    Python::initialize();
+    Python::attach(|py| {
+        let a = |v: &[i64]| PyArray1::from_slice(py, v).readonly();
+        let mut handle = crate::chunk_item::ChunkItems::new();
+        // A shard of 8 x 6 in inner chunks of 4 x 6: rows 1..3 and row 6, every column, out
+        // to a 3 x 6 output.
+        handle.push_box(
+            "c/0/0",
+            vec![8, 6],
+            vec![4, 6],
+            vec![3, 6],
+            vec![a(&[1, 6]), a(&[0])],
+            vec![a(&[2, 1]), a(&[6])],
+            vec![a(&[0, 2]), a(&[0])],
+        )?;
+        assert_eq!(
+            boxes_of(&handle),
+            vec![
+                ("c/0/0".into(), vec![(vec![1, 0], vec![2, 6], vec![0, 0])]),
+                ("c/0/0".into(), vec![(vec![2, 0], vec![1, 6], vec![2, 0])]),
+            ]
+        );
+        // zarrs folds the whole trailing axis: two full rows are one run of 12.
+        let (chunk_box, _) = &handle.as_slice()[0].boxes[0];
+        let runs = zarrs::array::chunk_grid::api::iterators::ContiguousLinearisedIndices::new(
+            chunk_box,
+            &[4, 6],
+        )
+        .expect("in the chunk");
+        assert_eq!(runs.iter().collect::<Vec<_>>(), vec![(6, 12)]);
+        Ok(())
+    })
+}
+
+/// Few runs, or long ones, are read as byte ranges; many short ones read the whole chunk.
+#[test]
+fn test_read_runs_raw() {
+    // 4 runs of 128 KiB (u16, 65536 elements): long runs.
+    assert!(crate::read_decode::read_runs_raw(4, 4 * 65536, 2));
+    // 4 runs of 1 KiB: short runs, past RAW_MAX_READS.
+    assert!(!crate::read_decode::read_runs_raw(4, 4 * 512, 2));
+    // 2 short runs: within RAW_MAX_READS.
+    assert!(crate::read_decode::read_runs_raw(2, 2 * 512, 2));
 }

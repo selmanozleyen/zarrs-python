@@ -10,6 +10,8 @@ import pytest
 from zarr import config
 from zarr.storage import FsspecStore, LocalStore, MemoryStore, ZipStore
 
+from zarrs._internal import CodecPipelineImpl
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from pathlib import Path
@@ -24,6 +26,22 @@ class ArrayRequest:
     shape: tuple[int, ...]
     dtype: str
     order: MemoryOrder
+
+
+@pytest.fixture
+def entries(monkeypatch) -> dict[str, int]:
+    """How many batches reached the Rust read path, rather than falling back to zarr-python."""
+    counts = {"handle": 0}
+    original = CodecPipelineImpl.retrieve_chunk_items_and_apply_index
+
+    def wrapper(self, *args, **kwargs):
+        counts["handle"] += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        CodecPipelineImpl, "retrieve_chunk_items_and_apply_index", wrapper
+    )
+    return counts
 
 
 @pytest.fixture(autouse=True)
@@ -56,8 +74,7 @@ async def store(request: pytest.FixtureRequest, tmp_path: Path) -> Store:
 def array_fixture(request: pytest.FixtureRequest) -> npt.NDArray[Any]:
     array_request: ArrayRequest = request.param
     return (
-        np
-        .arange(np.prod(array_request.shape))
+        np.arange(np.prod(array_request.shape))
         .reshape(array_request.shape, order=array_request.order)
         .astype(array_request.dtype)
     )
