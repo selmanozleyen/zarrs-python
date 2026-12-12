@@ -10,10 +10,10 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
-# zarrs main ff5d0164 + get_partial_into (fork branch feat/storage-get-partial-into 260f1b4f),
+# zarrs main ff5d0164 + get_partial_into + cached O_DIRECT handles (fork branch perf/direct-io-cached-into e1fddf10),
 # until zarrs releases it. Its zarrs_storage is 0.5, which no published zarrs_opendal or
 # zarrs_object_store supports yet, so their adapters are in src/store/.
-zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "260f1b4f6595ac8e71595e751e66edd30fcee1fd", features = ["async", "zlib", "pcodec", "bz2"] }
+zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "e1fddf10794398e415d34efd47e71cb4af5e88d6", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
 crossbeam-channel = "0.5"
