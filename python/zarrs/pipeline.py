@@ -4,7 +4,7 @@ import asyncio
 import json
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 from warnings import warn
 
 import numpy as np
@@ -116,6 +116,38 @@ def array_metadata_to_codecs(metadata: ArrayMetadata) -> list[Codec]:
     elif isinstance(metadata, ArrayV2Metadata):
         v2_codec = V2Codec(filters=metadata.filters, compressor=metadata.compressor)
         return [v2_codec]
+
+
+def _first_axis_runs(
+    partition: Any, shape: tuple[int, ...]
+) -> tuple[tuple[np.ndarray, np.ndarray], ...] | None:
+    """(starts, lengths) per axis from a gather plan, if it is runs on axis 0, the rest whole.
+
+    The `IntervalSet` pieces are grouped by stored chunk; sorting them by `origin` puts
+    them back in request order, where they tile the first axis of the output. O(pieces).
+    """
+    from zarr_indexing import IntervalSet, StridedSet
+
+    sets = partition.sets
+    if partition.joint_sets or len(sets) != len(shape):
+        return None
+    first, *others = sets
+    if not (isinstance(first, IntervalSet) and first.input_dimension == 0):
+        return None
+    whole = []
+    for k, (axis, size) in enumerate(zip(others, shape[1:], strict=True), start=1):
+        if not (
+            isinstance(axis, StridedSet)
+            and axis.input_dimension == k
+            and axis.stride == 1
+            and int(axis.extent.sum()) == size
+        ):
+            return None
+        whole.append((np.zeros(1, np.int64), np.full(1, size, np.int64)))
+    row = np.repeat(np.arange(len(first.chunk)), np.diff(first.pointer))
+    order = np.argsort(first.origin, kind="stable")
+    starts = (first.chunk_start[row] + first.local_start)[order].astype(np.int64)
+    return ((starts, first.extent[order].astype(np.int64)), *whole)
 
 
 @dataclass
@@ -245,6 +277,31 @@ class ZarrsCodecPipeline(CodecPipeline):
                 config.get("codec_pipeline.strict", False),
             )
             return None
+
+    async def read_gather(self, array: Any, reads: Any) -> None:
+        """Read zarr's gather plan through `read_ranges`, or defer to zarr.
+
+        A view that selects `Intervals` on the first axis and takes every other axis
+        whole arrives as an `IntervalSet` table: its pieces, put back in request order,
+        are `read_ranges`' starts and lengths. Every other read, and any array
+        `read_ranges` declines, goes to zarr's default.
+        """
+        metadata = array.metadata
+        rest, mine = [], []
+        for read in reads:
+            runs = _first_axis_runs(read.partition, metadata.shape)
+            if runs is None:
+                rest.append(read)
+            else:
+                (starts, lengths), *_ = runs
+                mine.append((read, self.read_ranges(array.store_path, metadata, starts, lengths, read.out)))
+        for read, served in zip(
+            [read for read, _ in mine], await asyncio.gather(*(c for _, c in mine)), strict=True
+        ):
+            if not served:
+                rest.append(read)
+        if rest:
+            await super().read_gather(array, rest)
 
     async def read_ranges(
         self,
