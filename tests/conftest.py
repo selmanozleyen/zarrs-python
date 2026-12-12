@@ -11,6 +11,8 @@ import zarr
 from zarr import config
 from zarr.storage import FsspecStore, LocalStore, MemoryStore, ZipStore
 
+from zarrs._internal import CodecPipelineImpl
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from pathlib import Path
@@ -25,6 +27,22 @@ class ArrayRequest:
     shape: tuple[int, ...]
     dtype: str
     order: MemoryOrder
+
+
+@pytest.fixture
+def entries(monkeypatch) -> dict[str, int]:
+    """How many batches reached the Rust read path, rather than falling back to zarr-python."""
+    counts = {"rust_reads": 0}
+    original = CodecPipelineImpl.retrieve_chunk_items_and_apply_index
+
+    def wrapper(self, *args, **kwargs):
+        counts["rust_reads"] += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        CodecPipelineImpl, "retrieve_chunk_items_and_apply_index", wrapper
+    )
+    return counts
 
 
 def open_strict(path: Path, mode: str = "r+") -> zarr.Array:
