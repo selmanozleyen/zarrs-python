@@ -8,6 +8,11 @@ publish = false
 name = "zarrs_python"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Counters and read-back functions that tests and benchmarks use (`zarrs._internal.read_stats`,
+# `pool_sizes`, ...). Off by default, so a released build keeps no counters.
+stats = []
+
 [dependencies]
 pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
 # zarrs 0.24-dev uses zarrs_storage 0.5. The HTTP and obstore adapters live in src/store.
@@ -15,6 +20,7 @@ pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
 zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "0196e83e89e9815136602f1aae17cce5e685a425", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
+crossbeam-utils = "0.8"
 # fix for https://stackoverflow.com/questions/76593417/package-openssl-was-not-found-in-the-pkg-config-search-path
 openssl = { version = "0.10", features = ["vendored"] }
 numpy = "0.27.0"
