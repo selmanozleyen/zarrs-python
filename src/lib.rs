@@ -507,6 +507,17 @@ fn shard_index_cache_stats() -> (u64, u64, u64) {
     )
 }
 
+/// `(runs, chunks)`: runs read raw, counted before a gap merges them, and whole inner chunks read.
+#[gen_stub_pyfunction]
+#[pyfunction]
+fn raw_path_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        read_decode::RAW_RUNS.load(Ordering::Relaxed),
+        read_decode::CHUNK_UNITS.load(Ordering::Relaxed),
+    )
+}
+
 /// `(calls, bytes, reads)`: read calls, bytes they asked for, and the store reads they made.
 #[gen_stub_pyfunction]
 #[pyfunction]
@@ -549,6 +560,8 @@ pub mod _internal {
     use super::chunk_item::ChunkItems;
     #[pymodule_export]
     use super::pool_sizes;
+    #[pymodule_export]
+    use super::raw_path_stats;
     #[pymodule_export]
     use super::read_stats;
     #[pymodule_export]

@@ -10,8 +10,8 @@ use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::array::chunk_grid::api::iterators::ContiguousLinearisedIndices;
 use zarrs::array::{
     ArrayBytes, ArrayBytesFixedDisjointView, ArrayBytesTarget, ArraySubset,
-    ArrayToBytesCodecDecodeIntoExt, CowBytes, Resources, SyncBytesPartialDecoderTraits,
-    ravel_indices,
+    ArrayToBytesCodecDecodeIntoExt, CodecChainBound, CowBytes, Resources,
+    SyncBytesPartialDecoderTraits, ravel_indices,
 };
 use zarrs::storage::byte_range::ByteRange;
 use zarrs::storage::{Bytes, StoreKey};
@@ -26,6 +26,7 @@ use crate::utils::{PyCodecErrExt as _, PyErrExt as _, key_partial_decoder};
 
 /// The per-array state a decode needs, shared by every job of a call.
 struct JobContext<'a> {
+    raw: bool,
     pipeline: &'a CodecPipelineImpl,
     shard: &'a ShardInfo,
     /// One decode per job: the decode pool, not the codec, is the parallelism.
@@ -101,6 +102,16 @@ pub(crate) type IndexCache = HashMap<StoreKey, HashMap<Vec<u64>, Arc<ShardDecode
 /// `None` for a whole unsharded chunk of unknown size.
 type Extent = (u64, Option<u64>);
 
+/// The inner chunk is stored as its elements in this machine's order: no codec to run.
+fn is_raw(chain: &CodecChainBound, shape: &[NonZeroU64]) -> PyResult<bool> {
+    Ok(chain.array_to_array_codecs().is_empty()
+        && chain.bytes_to_bytes_codecs().is_empty()
+        && chain
+            .array_to_bytes_codec()
+            .is_decode_passthrough(shape)
+            .map_codec_err()?)
+}
+
 impl CodecPipelineImpl {
     /// Read and decode `items`: one read per shard (or a few MiB of it when there are fewer
     /// shards than readers), one decode per inner chunk.
@@ -121,6 +132,7 @@ impl CodecPipelineImpl {
             .subchunk_shape()
             .map_or(first.layout.shard_shape.as_slice(), Vec::as_slice);
         let ctx = JobContext {
+            raw: is_raw(&shard.inner_chain, decode_shape)?,
             pipeline: self,
             shard,
             resources: Resources::default().with_compute_target(1),
@@ -366,6 +378,9 @@ impl CodecPipelineImpl {
     }
 }
 
+pub(crate) static RAW_RUNS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CHUNK_UNITS: AtomicU64 = AtomicU64::new(0);
+
 /// A read split from a shard never takes more of it than this.
 // ponytail: fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
 const JOB_BYTES: u64 = 4 << 20;
@@ -442,9 +457,9 @@ fn prove_boxes(
     Ok(())
 }
 
-/// One inner chunk and the items it serves.
+/// One decode: an inner chunk and the items it serves, or on the raw path one item's runs.
 struct Unit<'a> {
-    /// The range of the encoded inner chunk.
+    /// One range for a chunk; on the raw path every run of the item's boxes, in box order.
     ranges: Vec<Extent>,
     items: Vec<&'a ReadItem>,
 }
@@ -487,6 +502,8 @@ fn jobs<'a>(
     ctx: &JobContext<'_>,
     readers: usize,
 ) -> PyResult<Vec<Job<'a>>> {
+    let shape = ctx.whole_chunk.shape();
+    let size = ctx.element_size as u64;
     let mut units: Vec<(&'a StoreKey, Unit<'a>)> = Vec::with_capacity(located.len());
     let mut by_chunk: HashMap<(&StoreKey, u64), usize> = HashMap::new();
     for &(item, extent) in located {
@@ -494,12 +511,33 @@ fn jobs<'a>(
             fill_boxes(item, ctx).map_py_err::<PyRuntimeError>()?;
             continue;
         };
+        if ctx.raw {
+            let mut ranges = Vec::new();
+            for (chunk_box, _) in &item.boxes {
+                let runs = ContiguousLinearisedIndices::new(chunk_box, shape)
+                    .map_py_err::<PyRuntimeError>()?;
+                ranges.extend(
+                    runs.iter()
+                        .map(|(at, n)| (base + at * size, Some(n * size))),
+                );
+            }
+            RAW_RUNS.fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            units.push((
+                &item.layout.key,
+                Unit {
+                    ranges,
+                    items: vec![item],
+                },
+            ));
+            continue;
+        }
         // Items on the same chunk share one read and decode.
         if let Some(&u) = by_chunk.get(&(&item.layout.key, base)) {
             units[u].1.items.push(item);
             continue;
         }
         by_chunk.insert((&item.layout.key, base), units.len());
+        CHUNK_UNITS.fetch_add(1, Ordering::Relaxed);
         units.push((
             &item.layout.key,
             Unit {
@@ -745,6 +783,7 @@ fn read_one<'env>(
     let held = Arc::new(held);
     for (unit, parts) in job.units.into_iter().zip(parts) {
         let held = held.clone();
+        // Raw units too: a reader that copies inline stops issuing reads.
         // SAFETY: the unit and `failure` borrow from the caller of `batch`, which outlives it.
         unsafe {
             b.spawn(dec, move || {
@@ -838,7 +877,8 @@ fn expected_bytes(job: &Job<'_>, ctx: &JobContext<'_>) -> usize {
         .fold(0, usize::saturating_add)
 }
 
-/// Decode one inner chunk and copy each item's boxes out of it.
+/// Decode one inner chunk and copy each item's boxes out of it, or on the raw path copy the
+/// item's runs straight into the output.
 fn decode_one(
     unit: &Unit<'_>,
     parts: &[Bytes],
@@ -848,6 +888,31 @@ fn decode_one(
     let size = ctx.element_size;
     let whole = &ctx.whole_chunk;
     let shape = whole.shape();
+    if ctx.raw {
+        // The parts are the item's runs in box order, so each box takes the next few.
+        let [item] = unit.items[..] else {
+            return Err("a raw unit serves one item".to_string());
+        };
+        let mut parts = parts.iter();
+        for (chunk_box, out_box) in item.boxes.iter() {
+            let runs = ContiguousLinearisedIndices::new(chunk_box, shape)
+                .map_err(|e| e.to_string())?
+                .len();
+            // SAFETY: `prove_boxes` holds, and this item is this unit's alone.
+            let mut view = unsafe { out_view(item, out_box, ctx)? };
+            let copied = if runs == 1 {
+                view.copy_from_slice(parts.next().ok_or("too few runs read")?)
+            } else {
+                scratch.clear();
+                for part in parts.by_ref().take(runs) {
+                    scratch.extend_from_slice(part);
+                }
+                view.copy_from_slice(scratch)
+            };
+            copied.map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
 
     let [bytes] = parts else {
         return Err("a chunk unit reads one range".to_string());
