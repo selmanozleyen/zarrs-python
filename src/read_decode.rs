@@ -1069,29 +1069,29 @@ fn decode_all<'env>(
     }
 }
 
-/// Every unit's ranges, adjacent ones merged; per unit, its ranges' bytes, sliced without a
-/// copy. `None` if the value is absent.
+/// Every unit's ranges, adjacent ones merged, each merged range read into a pooled buffer; per
+/// unit, its ranges' bytes, sliced without a copy. `None` if the value is absent.
 fn fetch(job: &Job<'_>, ctx: &JobContext<'_>) -> Result<Option<Vec<Vec<Bytes>>>, String> {
     let merged = merged_ranges(job);
     let mut blocks = Vec::with_capacity(merged.len());
     for &(at, len) in &merged {
-        let store = &ctx.pipeline.readable_store;
-        let block = if at == 0 && len.is_none() {
-            store.get(job.key)
-        } else {
-            store.get_partial(job.key, ByteRange::FromStart(at, len))
-        }
-        .map_err(|e| e.to_string())?;
-        let Some(block) = block else {
+        // Wrapped first, so an early return gives it back to the pool too.
+        let mut buf = new_buffer(len)?;
+        if !ctx
+            .pipeline
+            .readable_store
+            .get_partial_into(job.key, ByteRange::FromStart(at, len), &mut buf.0)
+            .map_err(|e| e.to_string())?
+        {
             return Ok(None);
-        };
-        blocks.push(block);
+        }
+        blocks.push(Bytes::from_owner(buf));
     }
     slice_parts(job, &merged, &blocks).map(Some)
 }
 
 /// `fetch` on an async store: the merged ranges are read concurrently, each holding a permit
-/// while its request is out. A failed range drops the others.
+/// while its request is out. A failed range drops the others, whose buffers go back.
 async fn fetch_async(
     job: &Job<'_>,
     store: &AsyncReadableStorage,
@@ -1100,10 +1100,12 @@ async fn fetch_async(
     let merged = merged_ranges(job);
     let blocks = futures::future::try_join_all(merged.iter().map(|&(at, len)| async move {
         let _permit = permits.acquire().await.map_err(|e| e.to_string())?;
-        store
-            .get_partial(job.key, ByteRange::FromStart(at, len))
+        let mut buf = new_buffer(len)?;
+        let found = store
+            .get_partial_into(job.key, ByteRange::FromStart(at, len), &mut buf.0)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        Ok::<_, String>(found?.then(|| Bytes::from_owner(buf)))
     }))
     .await?;
     let Some(blocks) = blocks.into_iter().collect::<Option<Vec<_>>>() else {
@@ -1133,6 +1135,17 @@ fn merged_ranges(job: &Job<'_>) -> Vec<Extent> {
         }
     });
     merged
+}
+
+/// A pooled buffer for one range. A whole unsharded chunk has no known encoded length: its
+/// range is open, and the store reads to the end of the value with no separate size request.
+fn new_buffer(len: Option<u64>) -> Result<Pooled, String> {
+    let buf = match len {
+        Some(len) => take_buffer(usize::try_from(len).map_err(|e| e.to_string())?),
+        None => take_any_buffer(),
+    };
+    count!(READ_BUFFERS_OUT, 1);
+    Ok(Pooled(buf))
 }
 
 /// Per unit, its ranges' bytes, sliced out of the merged blocks without a copy.
@@ -1166,6 +1179,64 @@ fn slice_parts(
         }
     }
     Ok(parts)
+}
+
+/// Read buffers kept for reuse. The read-ahead budget bounds how many are live at once.
+static READ_BUFFERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Read buffers taken and not yet given back: zero between calls.
+#[cfg(feature = "stats")]
+pub(crate) static READ_BUFFERS_OUT: AtomicU64 = AtomicU64::new(0);
+const READ_BUFFERS_KEPT: usize = 1024;
+
+/// A read buffer that goes back to the pool when the last slice of it is dropped, on whatever
+/// thread that is.
+struct Pooled(Vec<u8>);
+
+impl AsRef<[u8]> for Pooled {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        #[cfg(feature = "stats")]
+        READ_BUFFERS_OUT.fetch_sub(1, Ordering::Relaxed);
+        let buf = std::mem::take(&mut self.0);
+        let mut pool = READ_BUFFERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < READ_BUFFERS_KEPT {
+            pool.push(buf);
+        }
+    }
+}
+
+/// A buffer with room for `n` bytes: one back from an earlier read if one fits, else a new one
+/// with room rounded up to a power of two, so that it fits later reads of a similar size. It
+/// already fits the read, so the store never grows it: growing would copy it and fault in fresh
+/// pages, the costs the pool avoids.
+fn take_buffer(n: usize) -> Vec<u8> {
+    let mut pool = READ_BUFFERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = pool
+        .iter()
+        .position(|b| b.capacity() >= n)
+        .map(|i| pool.swap_remove(i));
+    drop(pool);
+    found.unwrap_or_else(|| Vec::with_capacity(n.next_power_of_two()))
+}
+
+/// Any pooled buffer, for a read whose length is not known until the store reads it; the most
+/// recently returned one, whose pages are most likely still resident. The store grows it if
+/// the value is larger.
+fn take_any_buffer() -> Vec<u8> {
+    READ_BUFFERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop()
+        .unwrap_or_default()
 }
 
 /// What a read will hold until decoded: its byte ranges, or the decoded size when the range is
