@@ -196,11 +196,13 @@ class RustChunkInfo:
     write_empty_chunks: bool
 
 
-def _restore_dropped_axes(chunk_spec, chunk_selection, out_selection, shape):
+def _restore_dropped_axes(chunk_sel, out_sel, shape):
     """The selections and output shape with every axis a scalar dropped put back as extent one."""
-    chunk_sel_raw, out_sel_raw = _as_selector_tuples(chunk_selection, out_selection)
+    if len(out_sel) != len(shape) or len(shape) >= len(chunk_sel):
+        return chunk_sel, out_sel, shape
+
     scalars: dict[int, int] = {}
-    for axis, sel in enumerate(chunk_sel_raw):
+    for axis, sel in enumerate(chunk_sel):
         if isinstance(sel, (int, np.integer)):
             scalars[axis] = int(sel)
         elif (
@@ -213,23 +215,17 @@ def _restore_dropped_axes(chunk_spec, chunk_selection, out_selection, shape):
         ):
             scalars[axis] = int(sel[0])
     # An equality, so a constant array on an axis the output kept is not rebuilt.
-    if (
-        scalars
-        and len(chunk_sel_raw) == len(chunk_spec.shape)
-        and len(out_sel_raw) == len(shape) == len(chunk_spec.shape) - len(scalars)
-    ):
-        kept_out = iter(out_sel_raw)
-        kept_extent = iter(shape)
-        rebuilt = [
-            (slice(scalars[axis], scalars[axis] + 1), slice(0, 1), 1)
-            if axis in scalars
-            else (sel, next(kept_out), next(kept_extent))
-            for axis, sel in enumerate(chunk_sel_raw)
-        ]
-        chunk_selection = tuple(r[0] for r in rebuilt)
-        out_selection = tuple(r[1] for r in rebuilt)
-        shape = tuple(r[2] for r in rebuilt)
-    return chunk_selection, out_selection, shape
+    if len(shape) != len(chunk_sel) - len(scalars):
+        return chunk_sel, out_sel, shape
+    kept_out = iter(out_sel)
+    kept_extent = iter(shape)
+    rebuilt = [
+        (slice(scalars[axis], scalars[axis] + 1), slice(0, 1), 1)
+        if axis in scalars
+        else (sel, next(kept_out), next(kept_extent))
+        for axis, sel in enumerate(chunk_sel)
+    ]
+    return tuple(zip(*rebuilt, strict=True))
 
 
 def _positions(sel: Any, extent: int) -> np.ndarray | None:
@@ -278,24 +274,21 @@ def _box_args(
     list of runs, and the item is their product. A coordinate read of points is not served.
     """
     byte_getter, chunk_spec, chunk_selection, out_selection, _ = entry
+    chunk_sel, out_sel = _as_selector_tuples(chunk_selection, out_selection)
+    chunk_shape = tuple(int(s) for s in chunk_spec.shape)
+    if len(chunk_sel) != len(chunk_shape):
+        return None
     if drop_axes:
-        out_selection, shape = list(out_selection), list(shape)
+        out_sel, shape = list(out_sel), list(shape)
         for axis in sorted(drop_axes):
-            out_selection.insert(axis, slice(0, 1))
+            out_sel.insert(axis, slice(0, 1))
             shape.insert(axis, 1)
-        out_selection, shape = tuple(out_selection), tuple(shape)
     else:
         # A coordinate read whose other index arrays are constant is one array and scalars;
         # with two varying arrays it is points, and the ranks below no longer match.
-        chunk_selection, out_selection, shape = _restore_dropped_axes(
-            chunk_spec, chunk_selection, out_selection, shape
-        )
-    chunk_sel, out_sel = _as_selector_tuples(chunk_selection, out_selection)
-    chunk_shape = tuple(int(s) for s in chunk_spec.shape)
+        chunk_sel, out_sel, shape = _restore_dropped_axes(chunk_sel, out_sel, shape)
     inner = tuple(int(s) for s in inner_shape) or chunk_shape
-    if not (
-        len(chunk_shape) == len(chunk_sel) == len(out_sel) == len(shape) == len(inner)
-    ):
+    if not len(chunk_shape) == len(out_sel) == len(shape) == len(inner):
         return None
     runs = [
         _axis_runs(c, o, n, m)
@@ -316,21 +309,18 @@ def chunk_info_for_read(
     inner_chunk_shape: tuple[int, ...] | None,
 ) -> ChunkItems:
     """A `ChunkItems` handle for a read batch; raises if any entry is not served."""
+    unsupported = "this selection is not served by the chunk-unit path"
     if inner_chunk_shape is None:
-        raise DiscontiguousArrayError(
-            "this selection is not served by the chunk-unit path"
-        )
-    entries = list(_as_int64_batch_info(batch_info))
-    unit_args = [
-        _box_args(entry, shape, drop_axes, inner_chunk_shape) for entry in entries
-    ]
-    if unit_args and all(args is not None for args in unit_args):
-        handle = ChunkItems()
-        for args in unit_args:
-            handle.push_box(*args)
-        return handle
-
-    raise DiscontiguousArrayError("this selection is not served by the chunk-unit path")
+        raise DiscontiguousArrayError(unsupported)
+    handle = ChunkItems()
+    for entry in _as_int64_batch_info(batch_info):
+        args = _box_args(entry, shape, drop_axes, inner_chunk_shape)
+        if args is None:
+            raise DiscontiguousArrayError(unsupported)
+        handle.push_box(*args)
+    if not handle:
+        raise DiscontiguousArrayError(unsupported)
+    return handle
 
 
 def make_chunk_info_for_rust_with_indices(
