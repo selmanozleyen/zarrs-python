@@ -379,12 +379,6 @@ impl CodecPipelineImpl {
 pub(crate) static RAW_RUNS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CHUNK_UNITS: AtomicU64 = AtomicU64::new(0);
 
-/// Ranges of one job closer than this are read as one, gap included. Zero merges only runs that
-/// touch: an uncompressed chunk is read as exactly its wanted runs, never whole.
-// ponytail: 0 from Lustre, where buffered bytes cost read-thread CPU (a strided draw read whole
-// chunks at 8.2x amplification); a local SSD may want a gap, measure there before raising it.
-const MAX_GAP_BYTES: u64 = 0;
-
 /// A read split from a shard never takes more of it than this.
 // ponytail: fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
 const JOB_BYTES: u64 = 4 << 20;
@@ -822,23 +816,24 @@ fn read_one<'env>(
 /// Every unit's ranges, adjacent ones merged, each merged range read into a pooled buffer; per
 /// unit, its ranges' bytes, sliced without a copy. `None` if the value is absent.
 fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, String> {
-    // (offset, length, unit, range) in file order; a whole-value range is alone in its job.
-    let mut wanted: Vec<(u64, Option<u64>, usize)> = job
+    // A whole-value range is alone in its job.
+    let mut merged: Vec<Extent> = job
         .units
         .iter()
-        .enumerate()
-        .flat_map(|(u, unit)| unit.ranges.iter().map(move |&(at, len)| (at, len, u)))
+        .flat_map(|unit| unit.ranges.iter().copied())
         .collect();
-    wanted.sort_by_key(|w| w.0);
-    let mut merged: Vec<(u64, Option<u64>)> = Vec::new();
-    for &(at, len, _) in &wanted {
-        match (merged.last_mut(), len) {
-            (Some((start, Some(n))), Some(len)) if *start + *n + MAX_GAP_BYTES >= at => {
+    merged.sort_unstable_by_key(|range| range.0);
+    // Fold touching ranges into the previous retained range.
+    merged.dedup_by(|next, (start, previous_len)| {
+        let (at, len) = *next;
+        match (previous_len, len) {
+            (Some(n), Some(len)) if *start + *n >= at => {
                 *n = (*n).max(at + len - *start);
+                true
             }
-            _ => merged.push((at, len)),
+            _ => false,
         }
-    }
+    });
     let mut blocks = Vec::with_capacity(merged.len());
     for &(at, len) in &merged {
         // A whole unsharded chunk has no known encoded length: its range is open, and the store
