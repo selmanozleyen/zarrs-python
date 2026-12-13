@@ -147,16 +147,12 @@ impl CodecPipelineImpl {
 
         prove_boxes(items, decode_shape, output.len(), element_size)?;
         let located = self.locate_chunks(items, &ctx, read_pool)?;
-        // Split a shard only if an idle decoder can start on the first piece. When all
-        // decoders are busy, keep each shard in one job to reduce reads and handoffs.
-        let readers = if decode_pool.free() > 0 {
-            read_pool.width()
-        } else {
-            1
-        };
         // Jobs come in output order; interleave them so the decoders running at once write
         // far-apart parts of the output.
-        let jobs = spread(jobs(&located, &ctx, readers)?, decode_pool.width());
+        let jobs = spread(
+            jobs(&located, &ctx, read_pool.width(), decode_pool.free() > 0)?,
+            decode_pool.width(),
+        );
 
         // One-unit jobs read and decode on a free decoder, saving the handoff. All or none: an
         // inline job waiting on read-ahead held by a queued decode could hold that decode's worker.
@@ -389,7 +385,7 @@ pub(crate) static CHUNK_UNITS: AtomicU64 = AtomicU64::new(0);
 // ponytail: fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
 const JOB_BYTES: u64 = 4 << 20;
 /// Reads per reader a call aims for, so a small call still keeps every reader busy and its
-/// first decodes start early.
+/// first decodes start early. Calls running at once are seen only through idle decoders.
 const READS_PER_READER: u64 = 4;
 
 pub(crate) static READ_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -505,6 +501,7 @@ fn jobs<'a>(
     located: &[(&'a ReadItem, Option<Extent>)],
     ctx: &JobContext<'_>,
     readers: usize,
+    decoders_idle: bool,
 ) -> PyResult<Vec<Job<'a>>> {
     let shape = ctx.whole_chunk.shape();
     let size = ctx.element_size as u64;
@@ -564,8 +561,12 @@ fn jobs<'a>(
     // has a read, and each piece costs a read and a buffer that the decoders free on another
     // thread: measured 7% of a whole-array read of 64 shards on 4 cores.
     let shards = units.chunk_by(|a, b| a.0 == b.0).count();
+    // With every decoder busy (calls running at once), small pieces only add reads and
+    // handoffs; pieces of `JOB_BYTES` still bound a read of a big shard.
     let cut = if shards >= readers.max(1) {
         u64::MAX
+    } else if !decoders_idle {
+        JOB_BYTES
     } else {
         (total / (READS_PER_READER * readers.max(1) as u64)).clamp(1, JOB_BYTES)
     };
