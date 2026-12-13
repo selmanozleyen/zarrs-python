@@ -147,12 +147,16 @@ impl CodecPipelineImpl {
 
         prove_boxes(items, decode_shape, output.len(), element_size)?;
         let located = self.locate_chunks(items, &ctx, read_pool)?;
+        // Split a shard only if an idle decoder can start on the first piece. When all
+        // decoders are busy, keep each shard in one job to reduce reads and handoffs.
+        let readers = if decode_pool.free() > 0 {
+            read_pool.width()
+        } else {
+            1
+        };
         // Jobs come in output order; interleave them so the decoders running at once write
         // far-apart parts of the output.
-        let jobs = spread(
-            jobs(&located, &ctx, read_pool.width())?,
-            decode_pool.width(),
-        );
+        let jobs = spread(jobs(&located, &ctx, readers)?, decode_pool.width());
 
         // One-unit jobs read and decode on a free decoder, saving the handoff. All or none: an
         // inline job waiting on read-ahead held by a queued decode could hold that decode's worker.
