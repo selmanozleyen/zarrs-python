@@ -17,7 +17,7 @@ use zarrs::storage::byte_range::ByteRange;
 use zarrs::storage::{Bytes, StoreKey, SyncReadableStorage as ReadableStorage};
 
 use crate::CodecPipelineImpl;
-use crate::chunk_item::ChunkItem;
+use crate::chunk_item::ReadItem;
 use crate::pool::{Batch, QueuePool, batch, cores, default_widths, keep_first};
 use crate::shard_index::{ShardDecoder, ShardInfo};
 use zarrs::array::codec::api::ByteIntervalPartialDecoder;
@@ -118,19 +118,19 @@ impl CodecPipelineImpl {
     pub(crate) fn retrieve_chunk_units(
         &self,
         shard: &Arc<ShardInfo>,
-        items: &[ChunkItem],
+        items: &[ReadItem],
         output: UnsafeCellSlice<'_, u8>,
         (read_pool, decode_pool): &(Arc<QueuePool>, Arc<QueuePool>),
         read_ahead_bytes: usize,
     ) -> PyResult<()> {
         let element_size = self.element_size()?;
         let Some(first) = items.first() else {
-            return prove_boxes(&[], output.len(), element_size);
+            return prove_boxes(&[], &[], output.len(), element_size);
         };
         // Unsharded: chunk shapes are uniform, so any item's will do.
         let decode_shape = shard
             .subchunk_shape()
-            .map_or_else(|| first.shape.clone(), |shape| shape.to_vec());
+            .map_or_else(|| first.layout.shard_shape.clone(), |shape| shape.to_vec());
         let ctx = JobContext {
             raw: is_raw(&shard.inner_chain, &decode_shape)?,
             shard: shard.clone(),
@@ -143,8 +143,8 @@ impl CodecPipelineImpl {
             read_ahead: ReadAhead::new(read_ahead_bytes),
         };
 
+        prove_boxes(items, &ctx.decode_shape, output.len(), element_size)?;
         let located = self.locate_chunks(items, &ctx, read_pool)?;
-        prove_boxes(&located, output.len(), element_size)?;
         // Jobs come in output order; interleave them so the decoders running at once write
         // far-apart parts of the output.
         let jobs = spread(
@@ -234,7 +234,7 @@ impl CodecPipelineImpl {
     /// was never written.
     fn locate(
         &self,
-        item: &ChunkItem,
+        item: &ReadItem,
         ctx: &JobContext,
         decoders: &mut IndexCache,
     ) -> PyResult<Option<Extent>> {
@@ -243,8 +243,8 @@ impl CodecPipelineImpl {
         if shard.depth() == 0 {
             return Ok(Some((0, None)));
         }
-        let mut shard_shape = item.shape.clone();
-        let mut offset: Vec<u64> = item.chunk_subset.start().to_vec();
+        let mut shard_shape = item.layout.shard_shape.clone();
+        let mut offset: Vec<u64> = item.origin.clone();
         // (offset, length) of the level being descended into, absolute in the store value.
         let mut extent: Option<(u64, u64)> = None;
         let mut path: Vec<u64> = Vec::new();
@@ -254,7 +254,7 @@ impl CodecPipelineImpl {
             if level_shape.len() != shard_shape.len() || level_shape.len() != offset.len() {
                 return Err(PyRuntimeError::new_err(format!(
                     "{}: level {depth} has {} axes against a chunk of {} and a position of {}",
-                    item.key,
+                    item.layout.key,
                     level_shape.len(),
                     shard_shape.len(),
                     offset.len()
@@ -267,8 +267,8 @@ impl CodecPipelineImpl {
                 offset[axis] %= subchunk;
             }
 
-            let decoder = self.index_decoder(decoders, &item.key, &path, || {
-                let file = key_partial_decoder(&self.readable_store, &item.key);
+            let decoder = self.index_decoder(decoders, &item.layout.key, &path, || {
+                let file = key_partial_decoder(&self.readable_store, &item.layout.key);
                 let input: Arc<dyn SyncBytesPartialDecoderTraits> = match extent {
                     None => file,
                     Some((base, len)) => Arc::new(ByteIntervalPartialDecoder::new(file, base, len)),
@@ -294,25 +294,6 @@ impl CodecPipelineImpl {
                 path.extend_from_slice(&grid_index);
             }
         }
-        // `push_box` takes arbitrary arguments, and an item overflowing its inner chunk would
-        // read the wrong elements.
-        let held = item.chunk_subset.shape();
-        if held.len() != offset.len()
-            || held
-                .iter()
-                .zip(offset.iter())
-                .zip(shard_shape.iter())
-                .any(|((want, at), extent)| at + want > extent.get())
-        {
-            return Err(PyRuntimeError::new_err(format!(
-                "{}: the item spans {} from {:?} within an inner chunk of {:?}, so it is not \
-                 one decode unit",
-                item.key,
-                item.chunk_subset,
-                offset,
-                shard_shape.iter().map(|d| d.get()).collect::<Vec<_>>()
-            )));
-        }
         Ok(extent.map(|(base, len)| (base, Some(len))))
     }
 
@@ -320,10 +301,10 @@ impl CodecPipelineImpl {
     /// outermost indexes missing from the cache are read in parallel first, on the read pool.
     fn locate_chunks<'a>(
         &self,
-        items: &'a [ChunkItem],
+        items: &'a [ReadItem],
         ctx: &JobContext,
         read_pool: &QueuePool,
-    ) -> PyResult<Vec<(&'a ChunkItem, Option<Extent>)>> {
+    ) -> PyResult<Vec<(&'a ReadItem, Option<Extent>)>> {
         let mut decoders = IndexCache::new();
         if ctx.shard.depth() > 0 {
             self.prefetch_indexes(items, ctx, read_pool, &mut decoders)?;
@@ -338,12 +319,12 @@ impl CodecPipelineImpl {
     /// parallel, into `decoders`.
     fn prefetch_indexes(
         &self,
-        items: &[ChunkItem],
+        items: &[ReadItem],
         ctx: &JobContext,
         read_pool: &QueuePool,
         decoders: &mut IndexCache,
     ) -> PyResult<()> {
-        let mut missing: Vec<&ChunkItem> = Vec::new();
+        let mut missing: Vec<&ReadItem> = Vec::new();
         {
             let cached = self.cache_shard_indexes().then(|| {
                 self.shard_indexes
@@ -352,10 +333,11 @@ impl CodecPipelineImpl {
             });
             let mut seen = std::collections::HashSet::new();
             for item in items {
-                let have = cached
-                    .as_ref()
-                    .is_some_and(|c| c.get(&item.key).is_some_and(|l| l.contains_key(&[][..])));
-                if !have && seen.insert(&item.key) {
+                let have = cached.as_ref().is_some_and(|c| {
+                    c.get(&item.layout.key)
+                        .is_some_and(|l| l.contains_key(&[][..]))
+                });
+                if !have && seen.insert(&item.layout.key) {
                     missing.push(item);
                 }
             }
@@ -373,15 +355,15 @@ impl CodecPipelineImpl {
                     b.spawn(read_pool, move || {
                         let decoder = ctx.shard.level_decoder(
                             0,
-                            key_partial_decoder(&self.readable_store, &item.key),
-                            item.shape.clone(),
+                            key_partial_decoder(&self.readable_store, &item.layout.key),
+                            item.layout.shard_shape.clone(),
                             &ctx.codec_options,
                             &ctx.resources,
                         );
                         built
                             .lock()
                             .expect("index slot poisoned")
-                            .push((&item.key, decoder));
+                            .push((&item.layout.key, decoder));
                     });
                 }
             }
@@ -420,20 +402,30 @@ pub(crate) static READS: AtomicU64 = AtomicU64::new(0);
 /// over the output take disjointness on trust, so this is what makes them sound. Bounds are
 /// checked by the views themselves.
 fn prove_boxes(
-    located: &[(&ChunkItem, Option<Extent>)],
+    items: &[ReadItem],
+    decode_shape: &[NonZeroU64],
     output_len: usize,
     element_size: usize,
 ) -> PyResult<()> {
     let bad = |message: String| PyRuntimeError::new_err(message);
     let mut boxes: Vec<(&StoreKey, &[u64], &[u64])> = Vec::new();
     let mut total = 0u64;
-    for (item, _) in located {
-        if item.array_shape != located[0].0.array_shape {
-            return Err(bad(format!("{}: a different output shape", item.key)));
+    for item in items {
+        if item.layout.output_shape != items[0].layout.output_shape {
+            return Err(bad(format!(
+                "{}: a different output shape",
+                item.layout.key
+            )));
+        }
+        if item.layout.inner_shape != bytemuck::must_cast_slice::<_, u64>(decode_shape) {
+            return Err(bad(format!(
+                "{}: a different inner chunk shape",
+                item.layout.key
+            )));
         }
         for (_, out_box) in item.boxes.iter() {
             total += out_box.num_elements();
-            boxes.push((&item.key, out_box.start(), out_box.shape()));
+            boxes.push((&item.layout.key, out_box.start(), out_box.shape()));
         }
     }
     if usize::try_from(total)
@@ -474,7 +466,7 @@ fn prove_boxes(
 struct Unit<'a> {
     /// One range for a chunk; on the raw path every run of the item's boxes, in box order.
     ranges: Vec<Extent>,
-    items: Vec<&'a ChunkItem>,
+    items: Vec<&'a ReadItem>,
 }
 
 /// One read: units of one store key, fetched in one call so the value is opened once.
@@ -512,7 +504,7 @@ fn spread<T>(items: Vec<T>, ways: usize) -> Vec<T> {
 /// the whole call, each at most `JOB_BYTES` and at least one unit. An absent chunk is filled
 /// here and needs no read.
 fn jobs<'a>(
-    located: &[(&'a ChunkItem, Option<Extent>)],
+    located: &[(&'a ReadItem, Option<Extent>)],
     output: UnsafeCellSlice<'a, u8>,
     ctx: &'a JobContext,
     readers: usize,
@@ -541,7 +533,7 @@ fn jobs<'a>(
                 .collect();
             RAW_RUNS.fetch_add(count as u64, Ordering::Relaxed);
             units.push((
-                &item.key,
+                &item.layout.key,
                 Unit {
                     ranges,
                     items: vec![item],
@@ -550,14 +542,14 @@ fn jobs<'a>(
             continue;
         }
         // Items on the same chunk share one read and decode.
-        if let Some(&u) = by_chunk.get(&(&item.key, base)) {
+        if let Some(&u) = by_chunk.get(&(&item.layout.key, base)) {
             units[u].1.items.push(item);
             continue;
         }
-        by_chunk.insert((&item.key, base), units.len());
+        by_chunk.insert((&item.layout.key, base), units.len());
         CHUNK_UNITS.fetch_add(1, Ordering::Relaxed);
         units.push((
-            &item.key,
+            &item.layout.key,
             Unit {
                 ranges: vec![(base, len)],
                 items: vec![item],
@@ -622,11 +614,11 @@ fn jobs<'a>(
 /// `prove_boxes` must have accepted the call's boxes, and each box viewed by one job only.
 unsafe fn out_view<'a>(
     output: UnsafeCellSlice<'a, u8>,
-    item: &ChunkItem,
+    item: &ReadItem,
     out_box: &ArraySubset,
     ctx: &JobContext,
 ) -> Result<ArrayBytesFixedDisjointView<'a>, String> {
-    let shape: &[u64] = bytemuck::must_cast_slice(&item.array_shape);
+    let shape: &[u64] = bytemuck::must_cast_slice(&item.layout.output_shape);
     // SAFETY: passed on from the caller.
     unsafe { ArrayBytesFixedDisjointView::new(output, ctx.element_size, shape, out_box.clone()) }
         .map_err(|e| e.to_string())
@@ -634,7 +626,7 @@ unsafe fn out_view<'a>(
 
 /// An absent chunk contributes only fill value.
 fn fill_boxes(
-    item: &ChunkItem,
+    item: &ReadItem,
     output: UnsafeCellSlice<'_, u8>,
     ctx: &JobContext,
 ) -> Result<(), String> {
@@ -648,8 +640,8 @@ fn fill_boxes(
 }
 
 /// Where an item's output starts, as a flat element offset. Orders jobs only.
-fn output_offset(item: &ChunkItem) -> u64 {
-    let shape = bytemuck::must_cast_slice::<_, u64>(&item.array_shape);
+fn output_offset(item: &ReadItem) -> u64 {
+    let shape = bytemuck::must_cast_slice::<_, u64>(&item.layout.output_shape);
     item.boxes
         .first()
         .and_then(|(_, out_box)| ravel_indices(out_box.start(), shape))
@@ -1117,8 +1109,12 @@ mod tests {
                 Ok(handle)
             };
             let check = |handle: &crate::chunk_item::ChunkItems| {
-                let located: Vec<_> = handle.as_slice().iter().map(|i| (i, None)).collect();
-                prove_boxes(&located, 16 * 2, 2)
+                prove_boxes(
+                    handle.as_slice(),
+                    &[NonZeroU64::MIN.saturating_add(3); 2],
+                    16 * 2,
+                    2,
+                )
             };
             assert!(
                 check(&items(&[(0, 2, 0), (5, 2, 2)])?).is_ok(),

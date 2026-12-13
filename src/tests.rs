@@ -44,7 +44,7 @@ fn boxes_of(
                 .iter()
                 .map(|(c, o)| (c.start().to_vec(), c.shape().to_vec(), o.start().to_vec()))
                 .collect();
-            (i.key.as_str().to_string(), boxes)
+            (i.layout.key.as_str().to_string(), boxes)
         })
         .collect()
 }

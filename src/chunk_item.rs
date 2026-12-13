@@ -37,9 +37,6 @@ pub(crate) struct ChunkItem {
     pub shape: Vec<NonZeroU64>,
     pub num_elements: u64,
     pub array_shape: Vec<NonZeroU64>,
-    /// What a read takes from the inner chunk: `(box of the inner chunk, box of the output)`
-    /// pairs of equal shape. Empty for a write item.
-    pub boxes: Arc<[(ArraySubset, ArraySubset)]>,
 }
 
 #[gen_stub_pymethods]
@@ -74,7 +71,6 @@ impl ChunkItem {
             shape: chunk_shape_nonzero_u64,
             num_elements,
             array_shape: shape_nonzero_u64,
-            boxes: Arc::from([]),
         })
     }
 }
@@ -119,11 +115,24 @@ type Piece = (u64, u64, u64);
 /// One axis of a box: each inner chunk index touched, and its pieces.
 type ChunkPieces = Vec<(u64, Vec<Piece>)>;
 
+pub(crate) struct ReadItem {
+    pub layout: Arc<ReadLayout>,
+    pub origin: Vec<u64>,
+    pub boxes: Vec<(ArraySubset, ArraySubset)>,
+}
+
+pub(crate) struct ReadLayout {
+    pub key: StoreKey,
+    pub shard_shape: Vec<NonZeroU64>,
+    pub inner_shape: Vec<u64>,
+    pub output_shape: Vec<NonZeroU64>,
+}
+
 /// A batch of read items, built and held in Rust.
 #[gen_stub_pyclass]
 #[pyclass]
 pub(crate) struct ChunkItems {
-    items: Vec<ChunkItem>,
+    items: Vec<ReadItem>,
 }
 
 #[gen_stub_pymethods]
@@ -183,14 +192,12 @@ impl ChunkItems {
             }
             axes.push(pieces);
         }
-        let layout = BoxLayout {
+        let layout = Arc::new(ReadLayout {
             key: StoreKey::new(key.to_string()).map_py_err::<PyValueError>()?,
-            num_elements: shard_shape.iter().product(),
-            array_shape: to_nonzero_u64_vec(out_shape)?,
-            shape: to_nonzero_u64_vec(shard_shape.clone())?,
-            shard_shape,
-            inner,
-        };
+            output_shape: to_nonzero_u64_vec(out_shape)?,
+            shard_shape: to_nonzero_u64_vec(shard_shape)?,
+            inner_shape: inner,
+        });
         // Every inner chunk of the box: the product of each axis's chunks touched.
         for chunk in axes.iter().map(|a| a.iter()).multi_cartesian_product() {
             self.push_inner_chunk(&layout, &chunk);
@@ -201,16 +208,6 @@ impl ChunkItems {
 
 fn non_negative(v: i64) -> PyResult<u64> {
     u64::try_from(v).map_err(|_| PyErr::new::<PyValueError, _>(format!("negative run field {v}")))
-}
-
-/// What every item of one `push_box` call shares.
-struct BoxLayout {
-    key: StoreKey,
-    shard_shape: Vec<u64>,
-    inner: Vec<u64>,
-    num_elements: u64,
-    array_shape: Vec<NonZeroU64>,
-    shape: Vec<NonZeroU64>,
 }
 
 /// One axis's shard-local runs `(lo, len, out)`, checked against the shard and the output, and
@@ -250,23 +247,17 @@ fn split_runs(
 }
 
 impl ChunkItems {
-    pub(crate) fn as_slice(&self) -> &[ChunkItem] {
+    pub(crate) fn as_slice(&self) -> &[ReadItem] {
         &self.items
     }
 
     /// The item of one inner chunk of a box: the product of every axis's pieces, each a box
     /// of the inner chunk and the box of the output it lands in.
-    fn push_inner_chunk(&mut self, layout: &BoxLayout, chunk: &[&(u64, Vec<Piece>)]) {
+    fn push_inner_chunk(&mut self, layout: &Arc<ReadLayout>, chunk: &[&(u64, Vec<Piece>)]) {
         let origin: Vec<u64> = chunk
             .iter()
-            .zip(&layout.inner)
+            .zip(&layout.inner_shape)
             .map(|((c, _), e)| c * e)
-            .collect();
-        let inner_box: Vec<_> = origin
-            .iter()
-            .zip(&layout.inner)
-            .zip(&layout.shard_shape)
-            .map(|((o, e), s)| *o..(*o + *e).min(*s))
             .collect();
         let boxes = chunk
             .iter()
@@ -285,13 +276,9 @@ impl ChunkItems {
                 (ArraySubset::new_with_ranges(&ranges), out_box)
             })
             .collect();
-        self.items.push(ChunkItem {
-            key: layout.key.clone(),
-            chunk_subset: ArraySubset::new_with_ranges(&inner_box),
-            subset: ArraySubset::new_with_shape(vec![0; chunk.len()]),
-            shape: layout.shape.clone(),
-            num_elements: layout.num_elements,
-            array_shape: layout.array_shape.clone(),
+        self.items.push(ReadItem {
+            layout: layout.clone(),
+            origin,
             boxes,
         });
     }

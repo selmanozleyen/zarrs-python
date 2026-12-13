@@ -396,12 +396,12 @@ impl CodecPipelineImpl {
             |dims: &mut dyn Iterator<Item = u64>| dims.filter(|d| *d != 1).collect::<Vec<_>>();
         if let Some(item) = items.first()
             && squeezed(&mut value.shape().iter().map(|&d| d as u64))
-                != squeezed(&mut item.array_shape.iter().map(|d| d.get()))
+                != squeezed(&mut item.layout.output_shape.iter().map(|d| d.get()))
         {
             return Err(PyValueError::new_err(format!(
                 "the output has shape {:?}, the selection {:?}",
                 value.shape(),
-                item.array_shape
+                item.layout.output_shape
             )));
         }
         let output = Self::nparray_to_unsafe_cell_slice(value, self.element_size()?)?;
