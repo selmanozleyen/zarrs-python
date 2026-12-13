@@ -231,17 +231,24 @@ def _restore_dropped_axes(chunk_sel, out_sel, shape):
     return tuple(zip(*rebuilt, strict=True))
 
 
-def _axis_runs(sel: Any, out: Any, extent: int, out_extent: int) -> tuple | None:
-    """`(lo, len, out)` arrays of the runs one axis reads and where each lands, or None."""
-    # A step-one index array is the slice it spans; other index arrays are not served yet.
+def _positions(sel: Any, extent: int) -> np.ndarray | None:
+    """Every position one axis selector names, in order, or None if it is not an axis list."""
+    if isinstance(sel, slice):
+        return np.arange(*sel.indices(extent), dtype=np.int64)
+    if isinstance(sel, (int, np.integer)):
+        return np.array([int(sel)], dtype=np.int64)
+    # zarr broadcasts orthogonal index arrays against each other: at most one axis is long.
     if (
         isinstance(sel, np.ndarray)
-        and sel.ndim == 1
-        and sel.size > 0
         and sel.dtype.kind in "iu"
-        and bool((np.diff(sel) == 1).all())
+        and sum(d > 1 for d in sel.shape) <= 1
     ):
-        sel = slice(int(sel[0]), int(sel[-1]) + 1)
+        return sel.reshape(-1).astype(np.int64, copy=False)
+    return None
+
+
+def _axis_runs(sel: Any, out: Any, extent: int, out_extent: int) -> tuple | None:
+    """`(lo, len, out)` arrays of the runs one axis reads and where each lands, or None."""
     if isinstance(sel, slice) and isinstance(out, slice):
         lo, hi, step = sel.indices(extent)
         out_lo, out_hi, out_step = out.indices(out_extent)
@@ -249,13 +256,26 @@ def _axis_runs(sel: Any, out: Any, extent: int, out_extent: int) -> tuple | None
             if hi - lo != out_hi - out_lo or hi <= lo:
                 return None
             return (np.array([lo]), np.array([hi - lo]), np.array([out_lo]))
-    return None
+    idx, pos = _positions(sel, extent), _positions(out, out_extent)
+    if idx is None or pos is None or idx.size != pos.size or idx.size == 0:
+        return None
+    # A run continues while both the read and the write step by one.
+    breaks = np.flatnonzero((np.diff(idx) != 1) | (np.diff(pos) != 1)) + 1
+    heads = np.empty(breaks.size + 1, dtype=np.intp)
+    heads[0], heads[1:] = 0, breaks
+    ends = np.empty_like(heads)
+    ends[:-1], ends[-1] = breaks, idx.size
+    return idx[heads], ends - heads, pos[heads]
 
 
 def _box_args(
     entry, shape: tuple[int, ...], drop_axes: tuple[int, ...], inner_shape
 ) -> tuple | None:
-    """Describe one basic selection as a box."""
+    """`ChunkItems.push_box` arguments for one orthogonal entry, or None if it is not served.
+
+    Any mix of step-1 or strided slices, scalars and index arrays in any order: each axis is a
+    list of runs, and the item is their product. A coordinate read of points is not served.
+    """
     byte_getter, chunk_spec, chunk_selection, out_selection, _ = entry
     chunk_sel, out_sel = _as_selector_tuples(chunk_selection, out_selection)
     chunk_shape = tuple(int(s) for s in chunk_spec.shape)
@@ -267,18 +287,20 @@ def _box_args(
             out_sel.insert(axis, slice(0, 1))
             shape.insert(axis, 1)
     else:
+        # A coordinate read whose other index arrays are constant is one array and scalars;
+        # with two varying arrays it is points, and the ranks below no longer match.
         chunk_sel, out_sel, shape = _restore_dropped_axes(chunk_sel, out_sel, shape)
     inner = tuple(int(s) for s in inner_shape) or chunk_shape
     if not len(chunk_shape) == len(out_sel) == len(shape) == len(inner):
         return None
     runs = []
     for c, o, n, m in zip(chunk_sel, out_sel, chunk_shape, shape, strict=True):
-        if isinstance(c, (int, np.integer)):
-            c = slice(int(c), int(c) + 1)
         axis = _axis_runs(c, o, n, m)
         if axis is None:
             return None
         runs.append(axis)
+    # The description is 16 bytes per run, so a read of one-element runs (a strided
+    # last axis) holds up to 4x a float32 output in coordinates while it runs.
     return byte_getter.path, chunk_shape, inner, tuple(shape), runs
 
 
@@ -293,7 +315,7 @@ def chunk_info_for_read(
     if inner_chunk_shape is None:
         raise DiscontiguousArrayError(unsupported)
     handle = ChunkItems()
-    for entry in batch_info:
+    for entry in _as_int64_batch_info(batch_info):
         args = _box_args(entry, shape, drop_axes, inner_chunk_shape)
         if args is None:
             raise DiscontiguousArrayError(unsupported)
