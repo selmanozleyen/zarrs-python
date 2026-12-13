@@ -10,11 +10,11 @@ use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::array::chunk_grid::api::iterators::ContiguousLinearisedIndices;
 use zarrs::array::{
     ArrayBytes, ArrayBytesFixedDisjointView, ArrayBytesTarget, ArraySubset,
-    ArrayToBytesCodecDecodeIntoExt, CodecChainBound, CodecOptions, CowBytes, FillValue, Resources,
+    ArrayToBytesCodecDecodeIntoExt, CodecChainBound, CowBytes, Resources,
     SyncBytesPartialDecoderTraits, ravel_indices,
 };
 use zarrs::storage::byte_range::ByteRange;
-use zarrs::storage::{Bytes, StoreKey, SyncReadableStorage as ReadableStorage};
+use zarrs::storage::{Bytes, StoreKey};
 
 use crate::CodecPipelineImpl;
 use crate::chunk_item::ReadItem;
@@ -25,17 +25,17 @@ use zarrs::array::codec::api::ByteIntervalPartialDecoder;
 use crate::utils::{PyCodecErrExt as _, PyErrExt as _, key_partial_decoder};
 
 /// The per-array state a decode needs, shared by every job of a call.
-struct JobContext {
+struct JobContext<'a> {
     raw: bool,
-    shard: Arc<ShardInfo>,
-    store: ReadableStorage,
-    codec_options: CodecOptions,
+    pipeline: &'a CodecPipelineImpl,
+    shard: &'a ShardInfo,
     /// One decode per job: the decode pool, not the codec, is the parallelism.
     resources: Resources,
     element_size: usize,
-    fill_value: FillValue,
     /// The inner chunk when sharded, the chunk when not.
-    decode_shape: Vec<NonZeroU64>,
+    decode_shape: &'a [NonZeroU64],
+    whole_chunk: ArraySubset,
+    output: UnsafeCellSlice<'a, u8>,
     /// Undecoded bytes the readers may hold ahead of the decoders.
     read_ahead: ReadAhead,
 }
@@ -117,7 +117,7 @@ impl CodecPipelineImpl {
     /// shards than readers), one decode per inner chunk.
     pub(crate) fn retrieve_chunk_units(
         &self,
-        shard: &Arc<ShardInfo>,
+        shard: &ShardInfo,
         items: &[ReadItem],
         output: UnsafeCellSlice<'_, u8>,
         (read_pool, decode_pool): &(Arc<QueuePool>, Arc<QueuePool>),
@@ -130,25 +130,27 @@ impl CodecPipelineImpl {
         // Unsharded: chunk shapes are uniform, so any item's will do.
         let decode_shape = shard
             .subchunk_shape()
-            .map_or_else(|| first.layout.shard_shape.clone(), |shape| shape.to_vec());
+            .map_or(first.layout.shard_shape.as_slice(), Vec::as_slice);
         let ctx = JobContext {
-            raw: is_raw(&shard.inner_chain, &decode_shape)?,
-            shard: shard.clone(),
-            store: self.readable_store.clone(),
-            codec_options: self.codec_options.clone(),
+            raw: is_raw(&shard.inner_chain, decode_shape)?,
+            pipeline: self,
+            shard,
             resources: Resources::default().with_compute_target(1),
             element_size,
-            fill_value: self.fill_value.clone(),
             decode_shape,
+            whole_chunk: ArraySubset::new_with_shape(
+                bytemuck::must_cast_slice(decode_shape).to_vec(),
+            ),
+            output,
             read_ahead: ReadAhead::new(read_ahead_bytes),
         };
 
-        prove_boxes(items, &ctx.decode_shape, output.len(), element_size)?;
+        prove_boxes(items, decode_shape, output.len(), element_size)?;
         let located = self.locate_chunks(items, &ctx, read_pool)?;
         // Jobs come in output order; interleave them so the decoders running at once write
         // far-apart parts of the output.
         let jobs = spread(
-            jobs(&located, output, &ctx, read_pool.width())?,
+            jobs(&located, &ctx, read_pool.width())?,
             decode_pool.width(),
         );
 
@@ -235,10 +237,10 @@ impl CodecPipelineImpl {
     fn locate(
         &self,
         item: &ReadItem,
-        ctx: &JobContext,
+        ctx: &JobContext<'_>,
         decoders: &mut IndexCache,
     ) -> PyResult<Option<Extent>> {
-        let shard = &ctx.shard;
+        let shard = ctx.shard;
         // Not sharded: the store value is the chunk.
         if shard.depth() == 0 {
             return Ok(Some((0, None)));
@@ -277,7 +279,7 @@ impl CodecPipelineImpl {
                     depth,
                     input,
                     shard_shape.clone(),
-                    &ctx.codec_options,
+                    &self.codec_options,
                     &ctx.resources,
                 )
             })?;
@@ -302,7 +304,7 @@ impl CodecPipelineImpl {
     fn locate_chunks<'a>(
         &self,
         items: &'a [ReadItem],
-        ctx: &JobContext,
+        ctx: &JobContext<'_>,
         read_pool: &QueuePool,
     ) -> PyResult<Vec<(&'a ReadItem, Option<Extent>)>> {
         let mut decoders = IndexCache::new();
@@ -320,7 +322,7 @@ impl CodecPipelineImpl {
     fn prefetch_indexes(
         &self,
         items: &[ReadItem],
-        ctx: &JobContext,
+        ctx: &JobContext<'_>,
         read_pool: &QueuePool,
         decoders: &mut IndexCache,
     ) -> PyResult<()> {
@@ -357,7 +359,7 @@ impl CodecPipelineImpl {
                             0,
                             key_partial_decoder(&self.readable_store, &item.layout.key),
                             item.layout.shard_shape.clone(),
-                            &ctx.codec_options,
+                            &self.codec_options,
                             &ctx.resources,
                         );
                         built
@@ -467,7 +469,6 @@ struct Unit<'a> {
 struct Job<'a> {
     key: &'a StoreKey,
     units: Vec<Unit<'a>>,
-    output: UnsafeCellSlice<'a, u8>,
 }
 
 /// `items` in the order `ways` workers would start them if each took one contiguous run, as
@@ -499,24 +500,23 @@ fn spread<T>(items: Vec<T>, ways: usize) -> Vec<T> {
 /// here and needs no read.
 fn jobs<'a>(
     located: &[(&'a ReadItem, Option<Extent>)],
-    output: UnsafeCellSlice<'a, u8>,
-    ctx: &'a JobContext,
+    ctx: &JobContext<'_>,
     readers: usize,
 ) -> PyResult<Vec<Job<'a>>> {
-    let shape: Vec<u64> = ctx.decode_shape.iter().map(|d| d.get()).collect();
+    let shape = ctx.whole_chunk.shape();
     let size = ctx.element_size as u64;
     let mut units: Vec<(&'a StoreKey, Unit<'a>)> = Vec::with_capacity(located.len());
     let mut by_chunk: HashMap<(&StoreKey, u64), usize> = HashMap::new();
     for &(item, extent) in located {
         let Some((base, len)) = extent else {
-            fill_boxes(item, output, ctx).map_py_err::<PyRuntimeError>()?;
+            fill_boxes(item, ctx).map_py_err::<PyRuntimeError>()?;
             continue;
         };
         if ctx.raw {
             let runs = item
                 .boxes
                 .iter()
-                .map(|(chunk_box, _)| ContiguousLinearisedIndices::new(chunk_box, &shape))
+                .map(|(chunk_box, _)| ContiguousLinearisedIndices::new(chunk_box, shape))
                 .collect::<Result<Vec<_>, _>>()
                 .map_py_err::<PyRuntimeError>()?;
             let count: usize = runs.iter().map(ContiguousLinearisedIndices::len).sum();
@@ -583,7 +583,6 @@ fn jobs<'a>(
                 jobs.push(Job {
                     key,
                     units: vec![unit],
-                    output,
                 });
             }
         }
@@ -607,27 +606,24 @@ fn jobs<'a>(
 /// # Safety
 /// `prove_boxes` must have accepted the call's boxes, and each box viewed by one job only.
 unsafe fn out_view<'a>(
-    output: UnsafeCellSlice<'a, u8>,
     item: &ReadItem,
     out_box: &ArraySubset,
-    ctx: &JobContext,
+    ctx: &JobContext<'a>,
 ) -> Result<ArrayBytesFixedDisjointView<'a>, String> {
     let shape: &[u64] = bytemuck::must_cast_slice(&item.layout.output_shape);
     // SAFETY: passed on from the caller.
-    unsafe { ArrayBytesFixedDisjointView::new(output, ctx.element_size, shape, out_box.clone()) }
-        .map_err(|e| e.to_string())
+    unsafe {
+        ArrayBytesFixedDisjointView::new(ctx.output, ctx.element_size, shape, out_box.clone())
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// An absent chunk contributes only fill value.
-fn fill_boxes(
-    item: &ReadItem,
-    output: UnsafeCellSlice<'_, u8>,
-    ctx: &JobContext,
-) -> Result<(), String> {
+fn fill_boxes(item: &ReadItem, ctx: &JobContext<'_>) -> Result<(), String> {
     for (_, out_box) in item.boxes.iter() {
         // SAFETY: `prove_boxes` holds, and an absent item has no job.
-        let mut view = unsafe { out_view(output, item, out_box, ctx)? };
-        view.fill(ctx.fill_value.as_ne_bytes())
+        let mut view = unsafe { out_view(item, out_box, ctx)? };
+        view.fill(ctx.pipeline.fill_value.as_ne_bytes())
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -748,7 +744,7 @@ fn read_one<'env>(
     dec: &'env QueuePool,
     b: &Batch,
     failure: &'env Mutex<Option<String>>,
-    ctx: &'env JobContext,
+    ctx: &'env JobContext<'_>,
     inline: bool,
 ) {
     let held = ctx.read_ahead.acquire(expected_bytes(&job, ctx));
@@ -760,7 +756,7 @@ fn read_one<'env>(
                 job.units
                     .iter()
                     .flat_map(|u| &u.items)
-                    .try_for_each(|item| fill_boxes(item, job.output, ctx))
+                    .try_for_each(|item| fill_boxes(item, ctx))
             } else {
                 Err("vanished between index and read".to_string())
             };
@@ -776,18 +772,11 @@ fn read_one<'env>(
             return;
         }
     };
-    let (key, output) = (job.key, job.output);
+    let key = job.key;
     if inline {
         // Already on a decode worker, and `inline` means one unit: decode it here.
-        let result = SCRATCH.with(|cell| {
-            decode_one(
-                &job.units[0],
-                &parts[0],
-                output,
-                ctx,
-                &mut cell.borrow_mut(),
-            )
-        });
+        let result =
+            SCRATCH.with(|cell| decode_one(&job.units[0], &parts[0], ctx, &mut cell.borrow_mut()));
         drop(held);
         if let Err(e) = result {
             keep_first(failure, format!("{key}: {e}"));
@@ -802,8 +791,8 @@ fn read_one<'env>(
         // SAFETY: the unit and `failure` borrow from the caller of `batch`, which outlives it.
         unsafe {
             b.spawn(dec, move || {
-                let result = SCRATCH
-                    .with(|cell| decode_one(&unit, &parts, output, ctx, &mut cell.borrow_mut()));
+                let result =
+                    SCRATCH.with(|cell| decode_one(&unit, &parts, ctx, &mut cell.borrow_mut()));
                 drop(held);
                 if let Err(e) = result {
                     keep_first(failure, format!("{key}: {e}"));
@@ -815,7 +804,7 @@ fn read_one<'env>(
 
 /// Every unit's ranges, adjacent ones merged, each merged range read into a pooled buffer; per
 /// unit, its ranges' bytes, sliced without a copy. `None` if the value is absent.
-fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, String> {
+fn fetch(job: &Job<'_>, ctx: &JobContext<'_>) -> Result<Option<Vec<Vec<Bytes>>>, String> {
     // A whole-value range is alone in its job.
     let mut merged: Vec<Extent> = job
         .units
@@ -844,7 +833,8 @@ fn fetch(job: &Job<'_>, ctx: &JobContext) -> Result<Option<Vec<Vec<Bytes>>>, Str
             None => take_any_buffer(),
         });
         if !ctx
-            .store
+            .pipeline
+            .readable_store
             .get_partial_into(job.key, ByteRange::FromStart(at, len), &mut buf.0)
             .map_err(|e| e.to_string())?
         {
@@ -934,7 +924,7 @@ fn take_any_buffer() -> Vec<u8> {
 
 /// What a read will hold until decoded: its byte ranges, or the decoded size when the range is
 /// a whole unsharded chunk of unknown encoded length.
-fn expected_bytes(job: &Job<'_>, ctx: &JobContext) -> usize {
+fn expected_bytes(job: &Job<'_>, ctx: &JobContext<'_>) -> usize {
     job.units
         .iter()
         .flat_map(|u| &u.ranges)
@@ -954,24 +944,24 @@ fn expected_bytes(job: &Job<'_>, ctx: &JobContext) -> usize {
 fn decode_one(
     unit: &Unit<'_>,
     parts: &[Bytes],
-    output: UnsafeCellSlice<'_, u8>,
-    ctx: &JobContext,
+    ctx: &JobContext<'_>,
     scratch: &mut Vec<u8>,
 ) -> Result<(), String> {
     let size = ctx.element_size;
+    let whole = &ctx.whole_chunk;
+    let shape = whole.shape();
     if ctx.raw {
         // The parts are the item's runs in box order, so each box takes the next few.
         let [item] = unit.items[..] else {
             return Err("a raw unit serves one item".to_string());
         };
-        let shape: Vec<u64> = ctx.decode_shape.iter().map(|s| s.get()).collect();
         let mut parts = parts.iter();
         for (chunk_box, out_box) in item.boxes.iter() {
-            let runs = ContiguousLinearisedIndices::new(chunk_box, &shape)
+            let runs = ContiguousLinearisedIndices::new(chunk_box, shape)
                 .map_err(|e| e.to_string())?
                 .len();
             // SAFETY: `prove_boxes` holds, and this item is this unit's alone.
-            let mut view = unsafe { out_view(output, item, out_box, ctx)? };
+            let mut view = unsafe { out_view(item, out_box, ctx)? };
             let copied = if runs == 1 {
                 view.copy_from_slice(parts.next().ok_or("too few runs read")?)
             } else {
@@ -989,18 +979,16 @@ fn decode_one(
     let [bytes] = parts else {
         return Err("a chunk unit reads one range".to_string());
     };
-    let shape: Vec<u64> = ctx.decode_shape.iter().map(|s| s.get()).collect();
-    let whole = ArraySubset::new_with_shape(shape.clone());
     // One box that is the whole decode unit, and one contiguous run of the output: decode
     // straight into it. Anything else -- a box that is a strided part of the output, a stepped
     // or partial selection, several items -- decodes into this thread's scratch and copies out,
     // so no read allocates a buffer of the chunk's size.
     if let [item] = unit.items[..]
         && let [(chunk_box, out_box)] = &item.boxes[..]
-        && *chunk_box == whole
+        && chunk_box == whole
     {
         // SAFETY: `prove_boxes` holds, and this box is this unit's alone.
-        let view = unsafe { out_view(output, item, out_box, ctx)? };
+        let view = unsafe { out_view(item, out_box, ctx)? };
         if view.num_contiguous_elements() as u64 == whole.num_elements() {
             return decode_into(bytes, view, ctx);
         }
@@ -1017,8 +1005,8 @@ fn decode_one(
             ArrayBytesFixedDisjointView::new(
                 UnsafeCellSlice::new(&mut scratch[..needed]),
                 size,
-                &shape,
-                whole,
+                shape,
+                whole.clone(),
             )
         }
         .map_err(|e| e.to_string())?;
@@ -1029,9 +1017,9 @@ fn decode_one(
     for item in &unit.items {
         for (chunk_box, out_box) in item.boxes.iter() {
             let runs =
-                ContiguousLinearisedIndices::new(chunk_box, &shape).map_err(|e| e.to_string())?;
+                ContiguousLinearisedIndices::new(chunk_box, shape).map_err(|e| e.to_string())?;
             // SAFETY: `prove_boxes` holds, and each item is in exactly one unit.
-            let view = unsafe { out_view(output, item, out_box, ctx)? };
+            let view = unsafe { out_view(item, out_box, ctx)? };
             decoded
                 .extract_runs_into(&runs, &mut ArrayBytesTarget::Fixed(view))
                 .map_err(|e| e.to_string())?;
@@ -1044,15 +1032,15 @@ fn decode_one(
 fn decode_into(
     bytes: &[u8],
     view: ArrayBytesFixedDisjointView<'_>,
-    ctx: &JobContext,
+    ctx: &JobContext<'_>,
 ) -> Result<(), String> {
     ctx.shard
         .inner_chain
         .decode_into(
             CowBytes::from(bytes).into(),
-            &ctx.decode_shape,
+            ctx.decode_shape,
             &mut ArrayBytesTarget::Fixed(view),
-            &ctx.codec_options,
+            &ctx.pipeline.codec_options,
             ctx.resources.compute(),
         )
         .map_err(|e| e.to_string())
