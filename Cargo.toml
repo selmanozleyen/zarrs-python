@@ -13,7 +13,7 @@ pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
 # The same zarrs as box/read-path pins: main ff5d0164 + get_partial_into (260f1b4f), which this
 # branch does not call. A bench arm, so the two differ only in zarrs-python. Its zarrs_storage is
 # 0.5, which no published zarrs_opendal or zarrs_object_store supports yet, so their adapters are in src/store/.
-zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "260f1b4f6595ac8e71595e751e66edd30fcee1fd", features = ["async", "zlib", "pcodec", "bz2"] }
+zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "4dcc79bcc005d209f38a457f2bf1ab2f91c1fa9c", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
 # fix for https://stackoverflow.com/questions/76593417/package-openssl-was-not-found-in-the-pkg-config-search-path
