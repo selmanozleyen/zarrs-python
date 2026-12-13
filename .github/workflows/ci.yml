@@ -54,6 +54,9 @@ jobs:
             Cargo.toml
 
       - name: Install python deps + Build
+        # The tests read the library's counters, so build with them.
+        env:
+          MATURIN_PEP517_ARGS: --features stats
         run: |
           uv pip install --system -e . --group dev --verbose
 

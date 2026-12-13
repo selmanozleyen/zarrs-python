@@ -1,5 +1,9 @@
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
+use itertools::{Itertools as _, izip};
+
+use numpy::PyReadonlyArray1;
 use pyo3::{
     Bound, PyErr, PyResult,
     exceptions::{PyIndexError, PyValueError},
@@ -103,5 +107,182 @@ fn selection_to_array_subset(
             .map(|(selection, &shape)| slice_to_range(selection, isize::try_from(shape.get())?))
             .collect::<PyResult<Vec<_>>>()?;
         Ok(ArraySubset::new_with_ranges(&chunk_ranges))
+    }
+}
+
+/// `(shard-local lo, hi, output start)` of a run within one inner chunk.
+type Piece = (u64, u64, u64);
+/// One axis of a box: each inner chunk index touched, and its pieces.
+type ChunkPieces = Vec<(u64, Vec<Piece>)>;
+type AxisRuns<'py> = (
+    PyReadonlyArray1<'py, i64>,
+    PyReadonlyArray1<'py, i64>,
+    PyReadonlyArray1<'py, i64>,
+);
+
+pub(crate) struct ReadItem {
+    pub layout: Arc<ReadLayout>,
+    pub origin: Vec<u64>,
+    pub boxes: Vec<(ArraySubset, ArraySubset)>,
+}
+
+pub(crate) struct ReadLayout {
+    pub key: StoreKey,
+    pub shard_shape: Vec<NonZeroU64>,
+    pub inner_shape: Vec<u64>,
+    pub output_shape: Vec<NonZeroU64>,
+}
+
+/// A batch of read items, built and held in Rust.
+#[gen_stub_pyclass]
+#[pyclass]
+pub(crate) struct ChunkItems {
+    items: Vec<ReadItem>,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl ChunkItems {
+    #[new]
+    pub(crate) fn new() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    /// The number of read items pushed so far.
+    fn __len__(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Push one shard's orthogonal selection: per axis, runs `lo[r]..lo[r] + len[r]` of the
+    /// shard, each written from output offset `out[r]` on. The runs need not be sorted or
+    /// adjacent, so an index array in any order is a run per index (or per consecutive group).
+    #[allow(clippy::needless_pass_by_value)]
+    pub(crate) fn push_box(
+        &mut self,
+        key: &str,
+        shard_shape: Vec<u64>,
+        inner: Vec<u64>,
+        out_shape: Vec<u64>,
+        runs: Vec<AxisRuns<'_>>,
+    ) -> PyResult<()> {
+        let rank = shard_shape.len();
+        if rank == 0 || [inner.len(), out_shape.len(), runs.len()] != [rank; 3] {
+            return Err(PyErr::new::<PyValueError, _>(
+                "one inner extent, output extent and run triple per axis",
+            ));
+        }
+        if shard_shape.iter().chain(&inner).any(|d| *d == 0) {
+            return Err(PyErr::new::<PyValueError, _>(
+                "shard and inner extents must be non-zero",
+            ));
+        }
+        let mut axes: Vec<ChunkPieces> = Vec::with_capacity(shard_shape.len());
+        for (k, (&shard, &inner, &out_extent, (lo, len, out))) in
+            izip!(&shard_shape, &inner, &out_shape, runs).enumerate()
+        {
+            let (los, lens, outs) = (lo.as_array(), len.as_array(), out.as_array());
+            if los.len() != lens.len() || los.len() != outs.len() {
+                return Err(PyErr::new::<PyValueError, _>(
+                    "one length and output per run",
+                ));
+            }
+            let runs = izip!(los.iter(), lens.iter(), outs.iter())
+                .map(|(&l, &n, &o)| Ok((non_negative(l)?, non_negative(n)?, non_negative(o)?)));
+            let pieces = split_runs(k, runs, shard, inner, out_extent)?;
+            if pieces.is_empty() {
+                return Ok(());
+            }
+            axes.push(pieces);
+        }
+        let layout = Arc::new(ReadLayout {
+            key: StoreKey::new(key.to_string()).map_py_err::<PyValueError>()?,
+            output_shape: to_nonzero_u64_vec(out_shape)?,
+            shard_shape: to_nonzero_u64_vec(shard_shape)?,
+            inner_shape: inner,
+        });
+        // Every inner chunk of the box: the product of each axis's chunks touched.
+        for chunk in axes.iter().map(|a| a.iter()).multi_cartesian_product() {
+            self.push_inner_chunk(&layout, &chunk);
+        }
+        Ok(())
+    }
+}
+
+fn non_negative(v: i64) -> PyResult<u64> {
+    u64::try_from(v).map_err(|_| PyErr::new::<PyValueError, _>(format!("negative run field {v}")))
+}
+
+/// One axis's shard-local runs `(lo, len, out)`, checked against the shard and the output, and
+/// split at inner chunk boundaries: each inner chunk touched, in order, with its pieces.
+fn split_runs(
+    axis: usize,
+    runs: impl Iterator<Item = PyResult<(u64, u64, u64)>>,
+    shard: u64,
+    inner: u64,
+    out_extent: u64,
+) -> PyResult<ChunkPieces> {
+    let mut by_chunk: std::collections::BTreeMap<u64, Vec<Piece>> =
+        std::collections::BTreeMap::new();
+    for run in runs {
+        let (mut at, count, to) = run?;
+        let end = at
+            .checked_add(count)
+            .filter(|end| *end <= shard)
+            .ok_or_else(|| {
+                PyErr::new::<PyIndexError, _>(format!("a run on axis {axis} is past the shard"))
+            })?;
+        if to.checked_add(count).is_none_or(|end| end > out_extent) {
+            return Err(PyErr::new::<PyIndexError, _>(format!(
+                "a run on axis {axis} is past the output extent {out_extent}"
+            )));
+        }
+        let first = at;
+        while at < end {
+            let hi = ((at / inner + 1) * inner).min(end);
+            by_chunk
+                .entry(at / inner)
+                .or_default()
+                .push((at, hi, to + (at - first)));
+            at = hi;
+        }
+    }
+    Ok(by_chunk.into_iter().collect())
+}
+
+impl ChunkItems {
+    pub(crate) fn as_slice(&self) -> &[ReadItem] {
+        &self.items
+    }
+
+    /// The item of one inner chunk of a box: the product of every axis's pieces, each a box
+    /// of the inner chunk and the box of the output it lands in.
+    fn push_inner_chunk(&mut self, layout: &Arc<ReadLayout>, chunk: &[&(u64, Vec<Piece>)]) {
+        let origin: Vec<u64> = chunk
+            .iter()
+            .zip(&layout.inner_shape)
+            .map(|((c, _), e)| c * e)
+            .collect();
+        let boxes = chunk
+            .iter()
+            .zip(&origin)
+            .map(|((_, pieces), o)| {
+                pieces
+                    .iter()
+                    .map(move |&(lo, hi, out)| (lo - o..hi - o, out))
+            })
+            .multi_cartesian_product()
+            .map(|axes| {
+                let (ranges, starts): (Vec<_>, Vec<_>) = axes.into_iter().unzip();
+                let shape: Vec<u64> = ranges.iter().map(|r| r.end - r.start).collect();
+                let out_box = ArraySubset::new_with_start_shape(starts, shape)
+                    .expect("one start and one extent per axis");
+                (ArraySubset::new_with_ranges(&ranges), out_box)
+            })
+            .collect();
+        self.items.push(ReadItem {
+            layout: layout.clone(),
+            origin,
+            boxes,
+        });
     }
 }

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from zarr.core.indexing import is_integer
 
-from zarrs._internal import ChunkItem
+from zarrs._internal import ChunkItem, ChunkItems
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -107,6 +107,15 @@ def selector_tuple_to_slice_selection(selector_tuple: SelectorTuple) -> list[sli
     return make_slice_selection(selector_tuple)
 
 
+def _as_selector_tuples(
+    chunk_selection: SelectorTuple, out_selection: SelectorTuple
+) -> tuple[tuple, tuple]:
+    return (
+        chunk_selection if isinstance(chunk_selection, tuple) else (chunk_selection,),
+        out_selection if isinstance(out_selection, tuple) else (out_selection,),
+    )
+
+
 def resulting_shape_from_index(
     array_shape: tuple[int, ...],
     index_tuple: tuple[int | slice | EllipsisType | np.ndarray],
@@ -188,6 +197,110 @@ def get_implicit_fill_value(dtype: ZDType, fill_value: Any) -> Any:
 class RustChunkInfo:
     chunk_info_with_indices: list[ChunkItem]
     write_empty_chunks: bool
+
+
+def _restore_dropped_axes(chunk_sel, out_sel, shape):
+    """The selections and output shape with every axis a scalar dropped put back as extent one."""
+    if len(out_sel) != len(shape) or len(shape) >= len(chunk_sel):
+        return chunk_sel, out_sel, shape
+
+    scalars: dict[int, int] = {}
+    for axis, sel in enumerate(chunk_sel):
+        if isinstance(sel, (int, np.integer)):
+            scalars[axis] = int(sel)
+        elif (
+            axis > 0
+            and isinstance(sel, np.ndarray)
+            and sel.ndim == 1
+            and sel.size > 0
+            and np.issubdtype(sel.dtype, np.integer)
+            and bool((sel == sel[0]).all())
+        ):
+            scalars[axis] = int(sel[0])
+    # An equality, so a constant array on an axis the output kept is not rebuilt.
+    if len(shape) != len(chunk_sel) - len(scalars):
+        return chunk_sel, out_sel, shape
+    kept_out = iter(out_sel)
+    kept_extent = iter(shape)
+    rebuilt = [
+        (slice(scalars[axis], scalars[axis] + 1), slice(0, 1), 1)
+        if axis in scalars
+        else (sel, next(kept_out), next(kept_extent))
+        for axis, sel in enumerate(chunk_sel)
+    ]
+    return tuple(zip(*rebuilt, strict=True))
+
+
+def _axis_runs(sel: Any, out: Any, extent: int, out_extent: int) -> tuple | None:
+    """`(lo, len, out)` arrays of the runs one axis reads and where each lands, or None."""
+    # A step-one index array is the slice it spans; other index arrays are not served yet.
+    if (
+        isinstance(sel, np.ndarray)
+        and sel.ndim == 1
+        and sel.size > 0
+        and sel.dtype.kind in "iu"
+        and bool((np.diff(sel) == 1).all())
+    ):
+        sel = slice(int(sel[0]), int(sel[-1]) + 1)
+    if isinstance(sel, slice) and isinstance(out, slice):
+        lo, hi, step = sel.indices(extent)
+        out_lo, out_hi, out_step = out.indices(out_extent)
+        if step == out_step == 1:
+            if hi - lo != out_hi - out_lo or hi <= lo:
+                return None
+            return (np.array([lo]), np.array([hi - lo]), np.array([out_lo]))
+    return None
+
+
+def _box_args(
+    entry, shape: tuple[int, ...], drop_axes: tuple[int, ...], inner_shape
+) -> tuple | None:
+    """Describe one basic selection as a box."""
+    byte_getter, chunk_spec, chunk_selection, out_selection, _ = entry
+    chunk_sel, out_sel = _as_selector_tuples(chunk_selection, out_selection)
+    chunk_shape = tuple(int(s) for s in chunk_spec.shape)
+    if len(chunk_sel) != len(chunk_shape):
+        return None
+    if drop_axes:
+        out_sel, shape = list(out_sel), list(shape)
+        for axis in sorted(drop_axes):
+            out_sel.insert(axis, slice(0, 1))
+            shape.insert(axis, 1)
+    else:
+        chunk_sel, out_sel, shape = _restore_dropped_axes(chunk_sel, out_sel, shape)
+    inner = tuple(int(s) for s in inner_shape) or chunk_shape
+    if not len(chunk_shape) == len(out_sel) == len(shape) == len(inner):
+        return None
+    runs = []
+    for c, o, n, m in zip(chunk_sel, out_sel, chunk_shape, shape, strict=True):
+        if isinstance(c, (int, np.integer)):
+            c = slice(int(c), int(c) + 1)
+        axis = _axis_runs(c, o, n, m)
+        if axis is None:
+            return None
+        runs.append(axis)
+    return byte_getter.path, chunk_shape, inner, tuple(shape), runs
+
+
+def chunk_info_for_read(
+    batch_info: BatchInfo,
+    drop_axes: tuple[int, ...],
+    shape: tuple[int, ...],
+    inner_chunk_shape: tuple[int, ...] | None,
+) -> ChunkItems:
+    """A `ChunkItems` handle for a read batch; raises if any entry is not served."""
+    unsupported = "this selection is not served by the chunk-unit path"
+    if inner_chunk_shape is None:
+        raise DiscontiguousArrayError(unsupported)
+    handle = ChunkItems()
+    for entry in batch_info:
+        args = _box_args(entry, shape, drop_axes, inner_chunk_shape)
+        if args is None:
+            raise DiscontiguousArrayError(unsupported)
+        handle.push_box(*args)
+    if not handle:
+        raise DiscontiguousArrayError(unsupported)
+    return handle
 
 
 def make_chunk_info_for_rust_with_indices(

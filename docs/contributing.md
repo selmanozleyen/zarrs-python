@@ -34,9 +34,12 @@ For more information on the `Rust`-`Python` bridge, see the [`PyO3` docs](https:
 To run tests
 
 ```shell
-uv run maturin develop
+uv run maturin develop --features stats
 uv run pytest -n auto
 ```
+
+The `stats` feature compiles in the counters some tests read (`zarrs._internal.read_stats` and the
+like); without it those tests skip what they cannot check.
 
 Most tests have been copied from the `zarr-python` repository with the exception of `test_pipeline.py` which we have written.
 
