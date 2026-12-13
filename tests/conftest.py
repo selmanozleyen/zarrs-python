@@ -7,8 +7,11 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import numpy.typing as npt
 import pytest
+import zarr
 from zarr import config
 from zarr.storage import FsspecStore, LocalStore, MemoryStore, ZipStore
+
+from zarrs._internal import CodecPipelineImpl
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -24,6 +27,34 @@ class ArrayRequest:
     shape: tuple[int, ...]
     dtype: str
     order: MemoryOrder
+
+
+@pytest.fixture
+def entries(monkeypatch) -> dict[str, int]:
+    """How many batches reached the Rust read path, rather than falling back to zarr-python."""
+    counts = {"rust_reads": 0}
+    original = CodecPipelineImpl.retrieve_chunk_items_and_apply_index
+
+    def wrapper(self, *args, **kwargs):
+        counts["rust_reads"] += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        CodecPipelineImpl, "retrieve_chunk_items_and_apply_index", wrapper
+    )
+    return counts
+
+
+def open_strict(path: Path, mode: str = "r+") -> zarr.Array:
+    """Open with no fallback, so a selection the Rust path declines raises.
+
+    `strict` is read at open, when the pipeline is built, so it is set around the open.
+    """
+    with config.set({
+        "codec_pipeline.path": "zarrs.ZarrsCodecPipeline",
+        "codec_pipeline.strict": True,
+    }):
+        return zarr.open_array(path, mode=mode)
 
 
 @pytest.fixture(autouse=True)

@@ -19,6 +19,8 @@ import numpy as np
 import pytest
 import zarr
 
+from .conftest import open_strict
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -31,13 +33,6 @@ def array(tmp_path: Path) -> tuple[Path, np.ndarray]:
         values
     )
     return path, values
-
-
-def open_strict(path: Path, mode: str) -> zarr.Array:
-    """Open with no fallback. `strict` has to be set BEFORE the open: that is when the
-    pipeline decides whether it has one."""
-    with zarr.config.set({"codec_pipeline.strict": True}):
-        return zarr.open_array(path, mode=mode)
 
 
 def test_write_to_a_read_only_array_raises(array: tuple[Path, np.ndarray]) -> None:

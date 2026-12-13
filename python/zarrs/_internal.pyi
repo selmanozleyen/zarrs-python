@@ -4,6 +4,7 @@
 import builtins
 import typing
 
+import numpy
 import numpy.typing
 import zarr.abc.store
 
@@ -19,7 +20,41 @@ class ChunkItem:
     ) -> ChunkItem: ...
 
 @typing.final
+class ChunkItems:
+    r"""
+    A batch of read items, built and held in Rust.
+    """
+    def __new__(cls) -> ChunkItems: ...
+    def __len__(self) -> builtins.int:
+        r"""
+        The number of read items pushed so far.
+        """
+    def push_box(
+        self,
+        key: builtins.str,
+        shard_shape: typing.Sequence[builtins.int],
+        inner: typing.Sequence[builtins.int],
+        out_shape: typing.Sequence[builtins.int],
+        runs: typing.Sequence[
+            tuple[
+                numpy.typing.NDArray[numpy.int64],
+                numpy.typing.NDArray[numpy.int64],
+                numpy.typing.NDArray[numpy.int64],
+            ]
+        ],
+    ) -> None:
+        r"""
+        Push one shard's orthogonal selection: per axis, runs `lo[r]..lo[r] + len[r]` of the
+        shard, each written from output offset `out[r]` on. The runs need not be sorted or
+        adjacent, so an index array in any order is a run per index (or per consecutive group).
+        """
+
+@typing.final
 class CodecPipelineImpl:
+    def inner_chunk_shape(self) -> builtins.list[builtins.int]:
+        r"""
+        The inner chunk shape, empty if unsharded.
+        """
     def __new__(
         cls,
         array_metadata: builtins.str,
@@ -32,10 +67,14 @@ class CodecPipelineImpl:
         direct_io: builtins.bool = False,
         file_handle_cache_size: builtins.int = 0,
     ) -> CodecPipelineImpl: ...
-    def retrieve_chunks_and_apply_index(
+    def retrieve_chunk_items_and_apply_index(
         self,
-        chunk_descriptions: typing.Sequence[ChunkItem],
+        chunk_items: ChunkItems,
         value: numpy.typing.NDArray[typing.Any],
+        read_workers: builtins.int | None = None,
+        decode_workers: builtins.int | None = None,
+        strict: builtins.bool = False,
+        read_ahead_bytes: builtins.int | None = None,
     ) -> None: ...
     def store_chunks_with_indices(
         self,
@@ -43,3 +82,19 @@ class CodecPipelineImpl:
         value: numpy.typing.NDArray[typing.Any],
         write_empty_chunks: builtins.bool,
     ) -> None: ...
+
+def pool_sizes() -> tuple[builtins.int | None, builtins.int | None]:
+    r"""
+    The widths the read and decode pools were built with, `None` before the first read.
+    """
+
+def read_stats() -> tuple[builtins.int, builtins.int, builtins.int]:
+    r"""
+    `(calls, bytes, reads)`: read calls, bytes they asked for, and the store reads they made.
+    """
+
+def reset_shard_index_cache_stats() -> None: ...
+def shard_index_cache_stats() -> tuple[builtins.int, builtins.int, builtins.int]:
+    r"""
+    `(call_hits, array_hits, builds)` for the shard index cache.
+    """

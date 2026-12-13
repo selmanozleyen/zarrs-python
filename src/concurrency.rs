@@ -1,23 +1,22 @@
 use pyo3::PyResult;
 use zarrs::array::{
-    ArrayCodecTraits, CodecOptions, RecommendedConcurrency, Resources,
-    concurrency::calc_concurrency_outer_inner,
+    ArrayCodecTraits, RecommendedConcurrency, Resources, concurrency::calc_concurrency_outer_inner,
 };
 
 use crate::{CodecPipelineImpl, chunk_item::ChunkItem, utils::PyCodecErrExt as _};
 
-pub trait ChunkConcurrentLimitAndCodecOptions {
-    fn get_chunk_concurrent_limit_and_codec_options(
+pub trait ChunkConcurrentLimit {
+    fn get_chunk_concurrent_limit(
         &self,
         codec_pipeline_impl: &CodecPipelineImpl,
-    ) -> PyResult<Option<(usize, CodecOptions, Resources)>>;
+    ) -> PyResult<Option<(usize, Resources)>>;
 }
 
-impl ChunkConcurrentLimitAndCodecOptions for Vec<ChunkItem> {
-    fn get_chunk_concurrent_limit_and_codec_options(
+impl ChunkConcurrentLimit for Vec<ChunkItem> {
+    fn get_chunk_concurrent_limit(
         &self,
         codec_pipeline_impl: &CodecPipelineImpl,
-    ) -> PyResult<Option<(usize, CodecOptions, Resources)>> {
+    ) -> PyResult<Option<(usize, Resources)>> {
         let num_chunks = self.len();
         let Some(item) = self.first() else {
             return Ok(None);
@@ -38,10 +37,6 @@ impl ChunkConcurrentLimitAndCodecOptions for Vec<ChunkItem> {
             &codec_concurrency,
         );
         let resources = Resources::default().with_compute_target(codec_concurrent_limit);
-        Ok(Some((
-            chunk_concurrent_limit,
-            codec_pipeline_impl.codec_options.clone(),
-            resources,
-        )))
+        Ok(Some((chunk_concurrent_limit, resources)))
     }
 }
