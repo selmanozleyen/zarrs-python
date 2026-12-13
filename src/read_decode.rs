@@ -516,19 +516,16 @@ fn jobs<'a>(
             continue;
         };
         if ctx.raw {
-            let runs = item
-                .boxes
-                .iter()
-                .map(|(chunk_box, _)| ContiguousLinearisedIndices::new(chunk_box, shape))
-                .collect::<Result<Vec<_>, _>>()
-                .map_py_err::<PyRuntimeError>()?;
-            let count: usize = runs.iter().map(ContiguousLinearisedIndices::len).sum();
-            let ranges = runs
-                .iter()
-                .flatten()
-                .map(|(at, n)| (base + at * size, Some(n * size)))
-                .collect();
-            RAW_RUNS.fetch_add(count as u64, Ordering::Relaxed);
+            let mut ranges = Vec::new();
+            for (chunk_box, _) in &item.boxes {
+                let runs = ContiguousLinearisedIndices::new(chunk_box, shape)
+                    .map_py_err::<PyRuntimeError>()?;
+                ranges.extend(
+                    runs.iter()
+                        .map(|(at, n)| (base + at * size, Some(n * size))),
+                );
+            }
+            RAW_RUNS.fetch_add(ranges.len() as u64, Ordering::Relaxed);
             units.push((
                 &item.layout.key,
                 Unit {
