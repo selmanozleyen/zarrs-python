@@ -65,9 +65,7 @@ fn test_push_box_splits_every_axis_at_inner_chunks() -> PyResult<()> {
             vec![8, 8],
             vec![4, 4],
             vec![4, 2],
-            vec![a(&[2]), a(&[1])],
-            vec![a(&[4]), a(&[2])],
-            vec![a(&[0]), a(&[0])],
+            vec![(a(&[2]), a(&[4]), a(&[0])), (a(&[1]), a(&[2]), a(&[0]))],
         )?;
         assert_eq!(
             boxes_of(&handle),
@@ -96,9 +94,10 @@ fn test_push_box_folds_whole_trailing_axes_into_the_run() -> PyResult<()> {
             vec![8, 6],
             vec![4, 6],
             vec![3, 6],
-            vec![a(&[1, 6]), a(&[0])],
-            vec![a(&[2, 1]), a(&[6])],
-            vec![a(&[0, 2]), a(&[0])],
+            vec![
+                (a(&[1, 6]), a(&[2, 1]), a(&[0, 2])),
+                (a(&[0]), a(&[6]), a(&[0])),
+            ],
         )?;
         assert_eq!(
             boxes_of(&handle),

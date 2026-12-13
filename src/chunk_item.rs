@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use itertools::Itertools as _;
+use itertools::{Itertools as _, izip};
 
 use numpy::PyReadonlyArray1;
 use pyo3::{
@@ -114,6 +114,11 @@ fn selection_to_array_subset(
 type Piece = (u64, u64, u64);
 /// One axis of a box: each inner chunk index touched, and its pieces.
 type ChunkPieces = Vec<(u64, Vec<Piece>)>;
+type AxisRuns<'py> = (
+    PyReadonlyArray1<'py, i64>,
+    PyReadonlyArray1<'py, i64>,
+    PyReadonlyArray1<'py, i64>,
+);
 
 pub(crate) struct ReadItem {
     pub layout: Arc<ReadLayout>,
@@ -151,21 +156,17 @@ impl ChunkItems {
     /// Push one shard's orthogonal selection: per axis, runs `lo[r]..lo[r] + len[r]` of the
     /// shard, each written from output offset `out[r]` on. The runs need not be sorted or
     /// adjacent, so an index array in any order is a run per index (or per consecutive group).
-    #[pyo3(signature = (key, shard_shape, inner, out_shape, lo, len, out))]
-    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+    #[allow(clippy::needless_pass_by_value)]
     pub(crate) fn push_box(
         &mut self,
         key: &str,
         shard_shape: Vec<u64>,
         inner: Vec<u64>,
         out_shape: Vec<u64>,
-        lo: Vec<PyReadonlyArray1<'_, i64>>,
-        len: Vec<PyReadonlyArray1<'_, i64>>,
-        out: Vec<PyReadonlyArray1<'_, i64>>,
+        runs: Vec<AxisRuns<'_>>,
     ) -> PyResult<()> {
         let rank = shard_shape.len();
-        if rank == 0 || [inner.len(), out_shape.len(), lo.len(), len.len(), out.len()] != [rank; 5]
-        {
+        if rank == 0 || [inner.len(), out_shape.len(), runs.len()] != [rank; 3] {
             return Err(PyErr::new::<PyValueError, _>(
                 "one inner extent, output extent and run triple per axis",
             ));
@@ -176,17 +177,18 @@ impl ChunkItems {
             ));
         }
         let mut axes: Vec<ChunkPieces> = Vec::with_capacity(shard_shape.len());
-        for k in 0..shard_shape.len() {
-            let (los, lens, outs) = (lo[k].as_array(), len[k].as_array(), out[k].as_array());
+        for (k, (&shard, &inner, &out_extent, (lo, len, out))) in
+            izip!(&shard_shape, &inner, &out_shape, runs).enumerate()
+        {
+            let (los, lens, outs) = (lo.as_array(), len.as_array(), out.as_array());
             if los.len() != lens.len() || los.len() != outs.len() {
                 return Err(PyErr::new::<PyValueError, _>(
                     "one length and output per run",
                 ));
             }
-            let runs = (los.iter().zip(lens.iter()).zip(outs.iter()))
-                .map(|((l, n), o)| Ok((non_negative(*l)?, non_negative(*n)?, non_negative(*o)?)))
-                .collect::<PyResult<Vec<_>>>()?;
-            let pieces = split_runs(k, runs, shard_shape[k], inner[k], out_shape[k])?;
+            let runs = izip!(los.iter(), lens.iter(), outs.iter())
+                .map(|(&l, &n, &o)| Ok((non_negative(l)?, non_negative(n)?, non_negative(o)?)));
+            let pieces = split_runs(k, runs, shard, inner, out_extent)?;
             if pieces.is_empty() {
                 return Ok(());
             }
@@ -214,14 +216,15 @@ fn non_negative(v: i64) -> PyResult<u64> {
 /// split at inner chunk boundaries: each inner chunk touched, in order, with its pieces.
 fn split_runs(
     axis: usize,
-    runs: Vec<(u64, u64, u64)>,
+    runs: impl Iterator<Item = PyResult<(u64, u64, u64)>>,
     shard: u64,
     inner: u64,
     out_extent: u64,
 ) -> PyResult<ChunkPieces> {
     let mut by_chunk: std::collections::BTreeMap<u64, Vec<Piece>> =
         std::collections::BTreeMap::new();
-    for (mut at, count, to) in runs {
+    for run in runs {
+        let (mut at, count, to) = run?;
         let end = at
             .checked_add(count)
             .filter(|end| *end <= shard)

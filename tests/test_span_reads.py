@@ -63,15 +63,15 @@ def axis0_runs(monkeypatch) -> list[int]:
     """How many runs each box describes on axis 0, one entry per box built."""
     import zarrs.utils as utils
 
-    seen, original = [], utils._box_args
+    seen, original = [], utils._axis_runs
 
     def watched(*args, **kwargs):
         out = original(*args, **kwargs)
         if out is not None:
-            seen.append(len(out[4][0]))
+            seen.append(len(out[0]))
         return out
 
-    monkeypatch.setattr(utils, "_box_args", watched)
+    monkeypatch.setattr(utils, "_axis_runs", watched)
     return seen
 
 

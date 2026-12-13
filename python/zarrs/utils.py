@@ -290,16 +290,15 @@ def _box_args(
     inner = tuple(int(s) for s in inner_shape) or chunk_shape
     if not len(chunk_shape) == len(out_sel) == len(shape) == len(inner):
         return None
-    runs = [
-        _axis_runs(c, o, n, m)
-        for c, o, n, m in zip(chunk_sel, out_sel, chunk_shape, shape, strict=True)
-    ]
+    runs = []
+    for c, o, n, m in zip(chunk_sel, out_sel, chunk_shape, shape, strict=True):
+        axis = _axis_runs(c, o, n, m)
+        if axis is None:
+            return None
+        runs.append(axis)
     # ponytail: the description is 16 bytes per run, so a read of one-element runs (a strided
     # last axis) holds up to 4x a float32 output in coordinates while it runs.
-    if any(r is None for r in runs):
-        return None
-    lo, length, out = (list(column) for column in zip(*runs, strict=True))
-    return byte_getter.path, chunk_shape, inner, tuple(shape), lo, length, out
+    return byte_getter.path, chunk_shape, inner, tuple(shape), runs
 
 
 def chunk_info_for_read(

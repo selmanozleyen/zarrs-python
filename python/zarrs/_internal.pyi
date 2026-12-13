@@ -35,9 +35,13 @@ class ChunkItems:
         shard_shape: typing.Sequence[builtins.int],
         inner: typing.Sequence[builtins.int],
         out_shape: typing.Sequence[builtins.int],
-        lo: typing.Sequence[numpy.typing.NDArray[numpy.int64]],
-        len: typing.Sequence[numpy.typing.NDArray[numpy.int64]],
-        out: typing.Sequence[numpy.typing.NDArray[numpy.int64]],
+        runs: typing.Sequence[
+            tuple[
+                numpy.typing.NDArray[numpy.int64],
+                numpy.typing.NDArray[numpy.int64],
+                numpy.typing.NDArray[numpy.int64],
+            ]
+        ],
     ) -> None:
         r"""
         Push one shard's orthogonal selection: per axis, runs `lo[r]..lo[r] + len[r]` of the

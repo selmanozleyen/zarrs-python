@@ -1084,9 +1084,10 @@ mod tests {
                         vec![8, 4],
                         vec![4, 4],
                         vec![4, 4],
-                        vec![a(&[start]), a(&[0])],
-                        vec![a(&[len]), a(&[4])],
-                        vec![a(&[out]), a(&[0])],
+                        vec![
+                            (a(&[start]), a(&[len]), a(&[out])),
+                            (a(&[0]), a(&[4]), a(&[0])),
+                        ],
                     )?;
                 }
                 Ok(handle)
