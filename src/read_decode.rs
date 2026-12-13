@@ -147,10 +147,14 @@ impl CodecPipelineImpl {
 
         prove_boxes(items, decode_shape, output.len(), element_size)?;
         let located = self.locate_chunks(items, &ctx, read_pool)?;
+        // Small pieces keep every reader busy. Skip them only when every decoder is busy (calls
+        // running at once) and decodes, not reads, are the slower side.
+        let split_small =
+            decode_pool.free() > 0 || reads_are_slower(read_pool.width(), decode_pool.width());
         // Jobs come in output order; interleave them so the decoders running at once write
         // far-apart parts of the output.
         let jobs = spread(
-            jobs(&located, &ctx, read_pool.width())?,
+            jobs(&located, &ctx, read_pool.width(), split_small)?,
             decode_pool.width(),
         );
 
@@ -385,12 +389,33 @@ pub(crate) static CHUNK_UNITS: AtomicU64 = AtomicU64::new(0);
 // ponytail: fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
 const JOB_BYTES: u64 = 4 << 20;
 /// Reads per reader a call aims for, so a small call still keeps every reader busy and its
-/// first decodes start early.
+/// first decodes start early. Calls running at once are seen only through idle decoders, and
+/// only matter while decodes, not reads, are the slower side.
 const READS_PER_READER: u64 = 4;
 
 pub(crate) static READ_CALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static READ_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static READS: AtomicU64 = AtomicU64::new(0);
+/// Time spent in `fetch` and in `decode_one`, summed over threads.
+static READ_NS: AtomicU64 = AtomicU64::new(0);
+static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the readers, per thread, have spent longer than the decoders: reads, not decodes,
+/// hold the call up, so a call keeps its small pieces even while every decoder is busy.
+// ponytail: summed since the first read; a process that moves to a different store keeps the
+// old verdict until the new times outweigh it. Decay the sums if that matters.
+fn reads_are_slower(readers: usize, decoders: usize) -> bool {
+    u128::from(READ_NS.load(Ordering::Relaxed)) * decoders as u128
+        > u128::from(DECODE_NS.load(Ordering::Relaxed)) * readers as u128
+}
+
+/// `f`, with its time added to `total`.
+fn timed<T>(total: &AtomicU64, f: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let out = f();
+    total.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    out
+}
 
 /// Every output box of the call is inside one output, no two overlap, and together they hold
 /// exactly the output's elements: every byte is written exactly once. The views the jobs build
@@ -501,6 +526,7 @@ fn jobs<'a>(
     located: &[(&'a ReadItem, Option<Extent>)],
     ctx: &JobContext<'_>,
     readers: usize,
+    split_small: bool,
 ) -> PyResult<Vec<Job<'a>>> {
     let shape = ctx.whole_chunk.shape();
     let size = ctx.element_size as u64;
@@ -560,8 +586,12 @@ fn jobs<'a>(
     // has a read, and each piece costs a read and a buffer that the decoders free on another
     // thread: measured 7% of a whole-array read of 64 shards on 4 cores.
     let shards = units.chunk_by(|a, b| a.0 == b.0).count();
+    // Without `split_small`, small pieces only add reads and handoffs; pieces of `JOB_BYTES`
+    // still bound a read of a big shard.
     let cut = if shards >= readers.max(1) {
         u64::MAX
+    } else if !split_small {
+        JOB_BYTES
     } else {
         (total / (READS_PER_READER * readers.max(1) as u64)).clamp(1, JOB_BYTES)
     };
@@ -744,7 +774,7 @@ fn read_one<'env>(
     inline: bool,
 ) {
     let held = ctx.read_ahead.acquire(expected_bytes(&job, ctx));
-    let parts = match fetch(&job, ctx) {
+    let parts = match timed(&READ_NS, || fetch(&job, ctx)) {
         Ok(Some(parts)) => parts,
         Ok(None) => {
             // An unsharded chunk may be missing; a chunk its shard index names may not.
@@ -771,8 +801,9 @@ fn read_one<'env>(
     let key = job.key;
     if inline {
         // Already on a decode worker, and `inline` means one unit: decode it here.
-        let result =
-            SCRATCH.with(|cell| decode_one(&job.units[0], &parts[0], ctx, &mut cell.borrow_mut()));
+        let result = timed(&DECODE_NS, || {
+            SCRATCH.with(|cell| decode_one(&job.units[0], &parts[0], ctx, &mut cell.borrow_mut()))
+        });
         drop(held);
         if let Err(e) = result {
             keep_first(failure, format!("{key}: {e}"));
@@ -787,8 +818,9 @@ fn read_one<'env>(
         // SAFETY: the unit and `failure` borrow from the caller of `batch`, which outlives it.
         unsafe {
             b.spawn(dec, move || {
-                let result =
-                    SCRATCH.with(|cell| decode_one(&unit, &parts, ctx, &mut cell.borrow_mut()));
+                let result = timed(&DECODE_NS, || {
+                    SCRATCH.with(|cell| decode_one(&unit, &parts, ctx, &mut cell.borrow_mut()))
+                });
                 drop(held);
                 if let Err(e) = result {
                     keep_first(failure, format!("{key}: {e}"));
