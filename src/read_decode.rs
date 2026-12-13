@@ -150,7 +150,12 @@ impl CodecPipelineImpl {
         // Jobs come in output order; interleave them so the decoders running at once write
         // far-apart parts of the output.
         let jobs = spread(
-            jobs(&located, &ctx, read_pool.width(), decode_pool.free() > 0)?,
+            jobs(
+                &located,
+                &ctx,
+                read_pool.width(),
+                decode_pool.free() > 0 || reads_are_slower(read_pool.width(), decode_pool.width()),
+            )?,
             decode_pool.width(),
         );
 
@@ -385,12 +390,33 @@ pub(crate) static CHUNK_UNITS: AtomicU64 = AtomicU64::new(0);
 // ponytail: fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
 const JOB_BYTES: u64 = 4 << 20;
 /// Reads per reader a call aims for, so a small call still keeps every reader busy and its
-/// first decodes start early. Calls running at once are seen only through idle decoders.
+/// first decodes start early. Calls running at once are seen only through idle decoders, and
+/// only matter while decodes, not reads, are the slower side.
 const READS_PER_READER: u64 = 4;
 
 pub(crate) static READ_CALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static READ_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static READS: AtomicU64 = AtomicU64::new(0);
+/// Time readers spent in `fetch` and decoders in `decode_one`, summed over threads.
+static READ_NS: AtomicU64 = AtomicU64::new(0);
+static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the readers, per thread, have spent longer than the decoders: reads, not decodes,
+/// hold the call up, so a call keeps its small pieces even while every decoder is busy.
+// ponytail: summed since the first read; a process that moves to a different store keeps the
+// old verdict until the new times outweigh it. Decay the sums if that matters.
+fn reads_are_slower(readers: usize, decoders: usize) -> bool {
+    u128::from(READ_NS.load(Ordering::Relaxed)) * decoders as u128
+        > u128::from(DECODE_NS.load(Ordering::Relaxed)) * readers as u128
+}
+
+/// `f`, with its time added to `total`.
+fn timed<T>(total: &AtomicU64, f: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let out = f();
+    total.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    out
+}
 
 /// Every output box of the call is inside one output, no two overlap, and together they hold
 /// exactly the output's elements: every byte is written exactly once. The views the jobs build
@@ -749,7 +775,7 @@ fn read_one<'env>(
     inline: bool,
 ) {
     let held = ctx.read_ahead.acquire(expected_bytes(&job, ctx));
-    let parts = match fetch(&job, ctx) {
+    let parts = match timed(&READ_NS, || fetch(&job, ctx)) {
         Ok(Some(parts)) => parts,
         Ok(None) => {
             // An unsharded chunk may be missing; a chunk its shard index names may not.
@@ -777,7 +803,9 @@ fn read_one<'env>(
     if inline {
         // Already on a decode worker, and `inline` means one unit: decode it here.
         let result =
-            SCRATCH.with(|cell| decode_one(&job.units[0], &parts[0], ctx, &mut cell.borrow_mut()));
+            timed(&DECODE_NS, || {
+                SCRATCH.with(|cell| decode_one(&job.units[0], &parts[0], ctx, &mut cell.borrow_mut()))
+            });
         drop(held);
         if let Err(e) = result {
             keep_first(failure, format!("{key}: {e}"));
@@ -793,7 +821,9 @@ fn read_one<'env>(
         unsafe {
             b.spawn(dec, move || {
                 let result =
-                    SCRATCH.with(|cell| decode_one(&unit, &parts, ctx, &mut cell.borrow_mut()));
+                    timed(&DECODE_NS, || {
+                        SCRATCH.with(|cell| decode_one(&unit, &parts, ctx, &mut cell.borrow_mut()))
+                    });
                 drop(held);
                 if let Err(e) = result {
                     keep_first(failure, format!("{key}: {e}"));
