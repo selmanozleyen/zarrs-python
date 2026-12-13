@@ -384,6 +384,9 @@ pub(crate) static CHUNK_UNITS: AtomicU64 = AtomicU64::new(0);
 /// A read split from a shard never takes more of it than this.
 // ponytail: fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
 const JOB_BYTES: u64 = 4 << 20;
+/// The piece a shard is cut into while every decoder is busy.
+// ponytail: 1 MiB is a guess between one read per shard and one per reader.
+const BUSY_JOB_BYTES: u64 = 1 << 20;
 /// Reads per reader a call aims for, so a small call still keeps every reader busy and its
 /// first decodes start early. Calls running at once are seen only through idle decoders.
 const READS_PER_READER: u64 = 4;
@@ -562,11 +565,12 @@ fn jobs<'a>(
     // thread: measured 7% of a whole-array read of 64 shards on 4 cores.
     let shards = units.chunk_by(|a, b| a.0 == b.0).count();
     // With every decoder busy (calls running at once), small pieces only add reads and
-    // handoffs; pieces of `JOB_BYTES` still bound a read of a big shard.
+    // handoffs; pieces of `BUSY_JOB_BYTES` still bound a read of a big shard and keep some
+    // read parallelism for a call over many scattered chunks.
     let cut = if shards >= readers.max(1) {
         u64::MAX
     } else if !decoders_idle {
-        JOB_BYTES
+        BUSY_JOB_BYTES
     } else {
         (total / (READS_PER_READER * readers.max(1) as u64)).clamp(1, JOB_BYTES)
     };
