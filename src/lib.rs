@@ -21,7 +21,7 @@ use zarrs::array::{
     ArrayBytes, ArrayMetadata, ArrayToBytesCodecTraits, CodecChain, CodecChainBound, CodecOptions,
     CodecSpecificOptions, CowBytes, DataType, FillValue, Resources, update_array_bytes,
 };
-use zarrs::config::{ValidateChecksums, global_config};
+use zarrs::config::global_config;
 use zarrs::convert::array_metadata_v2_to_v3;
 use zarrs::plugin::ZarrVersion;
 use zarrs::storage::{
@@ -308,12 +308,7 @@ impl CodecPipelineImpl {
         };
         let codec_chain =
             CodecChain::from_metadata(&metadata_v3.codecs).map_py_err::<PyTypeError>()?;
-        let codec_options =
-            CodecOptions::default().with_validate_checksums(if validate_checksums {
-                ValidateChecksums::Always
-            } else {
-                ValidateChecksums::Never
-            });
+        let codec_options = CodecOptions::default().with_validate_checksums(validate_checksums);
 
         let chunk_concurrency_asked = chunk_concurrent_minimum.is_some()
             || chunk_concurrent_maximum.is_some()
