@@ -39,11 +39,7 @@ class TestStrictMode:
         zarr.config.set({"codec_pipeline.strict": False})
 
     def test_unsupported_store(self, *, codec_pipeline_strict: bool) -> None:
-        """A store zarrs-python cannot open warns and falls back, or raises under strict.
-
-        It used to fall back silently: the store error was a NotImplementedError, which
-        zarr's create_codec_pipeline swallows before strict mode sees it.
-        """
+        """A store zarrs-python cannot open warns and falls back, or raises under strict."""
         store = MemoryStore()
         if codec_pipeline_strict:
             with pytest.raises(UnsupportedMetadataError):

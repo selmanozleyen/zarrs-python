@@ -61,9 +61,12 @@ impl<'py> FromPyObject<'_, 'py> for StoreConfig {
                     "HTTPFileSystem" => {
                         StoreKind::Http(HttpStoreConfig::new(&path, &storage_options)?)
                     }
-                    // Writes to a ReferenceFileSystem land in its in-memory references, which
-                    // zarrs would not see; only a read-only store is read through zarrs.
-                    "ReferenceFileSystem" if store.getattr("read_only")?.extract()? => {
+                    // A writable store's writes land in fsspec's references, which zarrs does
+                    // not see. Other allowed_exceptions change which reads are fill values.
+                    "ReferenceFileSystem"
+                        if store.getattr("read_only")?.extract()?
+                            && default_allowed_exceptions(&store) =>
+                    {
                         StoreKind::Reference(ReferenceStoreConfig::new(&fs, &path)?)
                     }
                     _ => {
@@ -90,6 +93,17 @@ impl<'py> FromPyObject<'_, 'py> for StoreConfig {
             kind,
             read_only: store.getattr("read_only")?.extract()?,
         })
+    }
+}
+
+fn default_allowed_exceptions(store: &Borrowed<'_, '_, PyAny>) -> bool {
+    let default = store
+        .py()
+        .import("zarr.storage._fsspec")
+        .and_then(|m| m.getattr("ALLOWED_EXCEPTIONS"));
+    match (store.getattr("allowed_exceptions"), default) {
+        (Ok(allowed), Ok(default)) => allowed.eq(default).unwrap_or(false),
+        _ => false,
     }
 }
 
