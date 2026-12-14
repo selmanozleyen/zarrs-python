@@ -65,7 +65,7 @@ impl<'py> FromPyObject<'_, 'py> for StoreConfig {
                     // not see. Other allowed_exceptions change which reads are fill values.
                     "ReferenceFileSystem"
                         if store.getattr("read_only")?.extract()?
-                            && default_allowed_exceptions(&store) =>
+                            && default_allowed_exceptions(store) =>
                     {
                         StoreKind::Reference(ReferenceStoreConfig::new(&fs, &path)?)
                     }
@@ -96,7 +96,7 @@ impl<'py> FromPyObject<'_, 'py> for StoreConfig {
     }
 }
 
-fn default_allowed_exceptions(store: &Borrowed<'_, '_, PyAny>) -> bool {
+fn default_allowed_exceptions(store: Borrowed<'_, '_, PyAny>) -> bool {
     let default = store
         .py()
         .import("zarr.storage._fsspec")
