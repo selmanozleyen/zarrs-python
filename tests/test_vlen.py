@@ -34,6 +34,10 @@ if hasattr(np.dtypes, "StringDType"):
 @pytest.mark.filterwarnings(
     "ignore::zarr.core.dtype.common.UnstableSpecificationWarning"
 )
+# zarrs-python cannot open a MemoryStore; the "memory" case runs on the fallback pipeline.
+@pytest.mark.filterwarnings(
+    "ignore:Array is unsupported by ZarrsCodecPipeline.*does not support MemoryStore stores:UserWarning"
+)
 @pytest.mark.parametrize("store", ["memory", "local"], indirect=["store"])
 @pytest.mark.parametrize(
     "dtype",
