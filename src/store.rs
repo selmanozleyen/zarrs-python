@@ -6,7 +6,9 @@ use pyo3::{
     types::{PyAnyMethods, PyStringMethods, PyTypeMethods},
 };
 use pyo3_object_store::PyExternalObjectStore;
-use zarrs::storage::SyncReadableWritableStorage as ReadableWritableStorage;
+use zarrs::storage::{
+    AsyncReadableStorageTraits, SyncReadableWritableStorage as ReadableWritableStorage,
+};
 
 mod filesystem;
 mod http;
@@ -98,6 +100,21 @@ impl StoreConfig {
             StoreKind::Http(_config) => (),
             StoreKind::ObStore(_config) => (),
         }
+    }
+}
+
+/// A store whose reads are futures: the read stage keeps many in flight on a few threads.
+pub type AsyncReadableStorage = Arc<dyn AsyncReadableStorageTraits>;
+
+impl StoreConfig {
+    /// The store's async reads, for stores that are async underneath (HTTP and obstore).
+    pub fn async_readable(&self) -> PyResult<Option<AsyncReadableStorage>> {
+        Ok(match &self.kind {
+            StoreKind::Http(config) => Some(config.async_store()?),
+            StoreKind::ObStore(config) => Some(config.async_store()),
+            #[allow(unreachable_patterns)] // stores added later default to thread reads
+            _ => None,
+        })
     }
 }
 

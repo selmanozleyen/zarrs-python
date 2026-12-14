@@ -31,6 +31,12 @@ impl ObStoreConfig {
     }
 }
 
+impl ObStoreConfig {
+    pub fn async_store(&self) -> super::AsyncReadableStorage {
+        Arc::new(AsyncObjectStore(self.store.clone()))
+    }
+}
+
 impl TryInto<ReadableWritableStorage> for &ObStoreConfig {
     type Error = PyErr;
 

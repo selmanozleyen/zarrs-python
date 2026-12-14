@@ -46,15 +46,24 @@ impl HttpStoreConfig {
     }
 }
 
+impl HttpStoreConfig {
+    fn operator(&self) -> PyResult<Operator> {
+        let builder = opendal::services::Http::default().endpoint(&self.endpoint);
+        Ok(Operator::new(builder)
+            .map_py_err::<PyValueError>()?
+            .finish())
+    }
+
+    pub fn async_store(&self) -> PyResult<super::AsyncReadableStorage> {
+        Ok(Arc::new(AsyncOpendalStore(self.operator()?)))
+    }
+}
+
 impl TryInto<ReadableWritableStorage> for &HttpStoreConfig {
     type Error = PyErr;
 
     fn try_into(self) -> Result<ReadableWritableStorage, Self::Error> {
-        let builder = opendal::services::Http::default().endpoint(&self.endpoint);
-        let operator = Operator::new(builder)
-            .map_py_err::<PyValueError>()?
-            .finish();
-        let store = Arc::new(AsyncOpendalStore(operator));
+        let store = Arc::new(AsyncOpendalStore(self.operator()?));
         Ok(Arc::new(AsyncToSyncStorageAdapter::new(
             store,
             tokio_block_on(),

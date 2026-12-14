@@ -13,6 +13,12 @@ impl AsyncToSyncBlockOn for TokioBlockOn {
 }
 
 pub fn tokio_block_on() -> TokioBlockOn {
-    let runtime = RUNTIME.get_or_init(|| Runtime::new().expect("Failed to create Tokio runtime"));
-    TokioBlockOn(runtime.handle().clone())
+    TokioBlockOn(handle())
+}
+
+pub fn handle() -> tokio::runtime::Handle {
+    RUNTIME
+        .get_or_init(|| Runtime::new().expect("Failed to create Tokio runtime"))
+        .handle()
+        .clone()
 }
