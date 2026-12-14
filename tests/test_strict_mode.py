@@ -14,11 +14,12 @@ import numpy as np
 import pytest
 import zarr
 from zarr.codecs import ShardingCodec, TransposeCodec, ZstdCodec
-from zarr.storage import StorePath
+from zarr.storage import MemoryStore, StorePath
 
 from zarrs.pipeline import (
     DiscontiguousArrayError,
     UnsupportedDataTypeError,
+    UnsupportedMetadataError,
 )
 
 if TYPE_CHECKING:
@@ -36,6 +37,22 @@ class TestStrictMode:
         yield
         # Reset to default after test
         zarr.config.set({"codec_pipeline.strict": False})
+
+    def test_unsupported_store(self, *, codec_pipeline_strict: bool) -> None:
+        """A store zarrs-python cannot open warns and falls back, or raises under strict.
+
+        It used to fall back silently: the store error was a NotImplementedError, which
+        zarr's create_codec_pipeline swallows before strict mode sees it.
+        """
+        store = MemoryStore()
+        if codec_pipeline_strict:
+            with pytest.raises(UnsupportedMetadataError):
+                zarr.create_array(store, shape=(4,), dtype="i4")
+            return
+        with pytest.warns(UserWarning, match=r"does not support MemoryStore stores"):
+            arr = zarr.create_array(store, shape=(4,), dtype="i4")
+        arr[:] = np.arange(4)
+        np.testing.assert_array_equal(arr[:], np.arange(4))
 
     @pytest.mark.filterwarnings(
         "ignore:Array is unsupported by ZarrsCodecPipeline:UserWarning"

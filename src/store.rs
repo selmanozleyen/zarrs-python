@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use pyo3::{
     Borrowed, Bound, FromPyObject, PyAny, PyErr, PyResult,
-    exceptions::PyNotImplementedError,
+    exceptions::PyTypeError,
     types::{PyAnyMethods, PyStringMethods, PyTypeMethods},
 };
 use pyo3_object_store::PyExternalObjectStore;
@@ -11,10 +11,12 @@ use zarrs::storage::SyncReadableWritableStorage as ReadableWritableStorage;
 mod filesystem;
 mod http;
 mod obstore;
+mod reference;
 
 pub use self::filesystem::FilesystemStoreConfig;
 pub use self::http::HttpStoreConfig;
 pub use self::obstore::ObStoreConfig;
+pub use self::reference::ReferenceStoreConfig;
 
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
@@ -31,6 +33,7 @@ pub enum StoreKind {
     Filesystem(FilesystemStoreConfig),
     Http(HttpStoreConfig),
     ObStore(ObStoreConfig),
+    Reference(ReferenceStoreConfig),
     // TODO: Add support for more stores
 }
 
@@ -56,8 +59,11 @@ impl<'py> FromPyObject<'_, 'py> for StoreConfig {
                     "HTTPFileSystem" => {
                         StoreKind::Http(HttpStoreConfig::new(&path, &storage_options)?)
                     }
+                    "ReferenceFileSystem" => {
+                        StoreKind::Reference(ReferenceStoreConfig::new(&fs, &path)?)
+                    }
                     _ => {
-                        return Err(PyErr::new::<PyNotImplementedError, _>(format!(
+                        return Err(PyErr::new::<PyTypeError, _>(format!(
                             "zarrs-python does not support {fs_name} (FsspecStore) stores"
                         )));
                     }
@@ -71,7 +77,7 @@ impl<'py> FromPyObject<'_, 'py> for StoreConfig {
                 StoreKind::ObStore(ObStoreConfig::new(object_store))
             }
             _ => {
-                return Err(PyErr::new::<PyNotImplementedError, _>(format!(
+                return Err(PyErr::new::<PyTypeError, _>(format!(
                     "zarrs-python does not support {name} stores"
                 )));
             }
@@ -87,6 +93,7 @@ impl StoreConfig {
     pub fn direct_io(&mut self, flag: bool) {
         match &mut self.kind {
             StoreKind::Filesystem(config) => config.direct_io(flag),
+            StoreKind::Reference(config) => config.filesystem.direct_io(flag),
             StoreKind::Http(_config) => (),
             StoreKind::ObStore(_config) => (),
         }
@@ -95,6 +102,7 @@ impl StoreConfig {
     pub fn file_handle_cache_size(&mut self, size: usize) {
         match &mut self.kind {
             StoreKind::Filesystem(config) => config.file_handle_cache_size(size),
+            StoreKind::Reference(config) => config.filesystem.file_handle_cache_size(size),
             StoreKind::Http(_config) => (),
             StoreKind::ObStore(_config) => (),
         }
@@ -115,6 +123,7 @@ impl TryFrom<&StoreConfig> for ReadableWritableStorage {
             StoreKind::Filesystem(config) => config.try_into(),
             StoreKind::Http(config) => config.try_into(),
             StoreKind::ObStore(config) => config.try_into(),
+            StoreKind::Reference(config) => config.try_into(),
         }
     }
 }
