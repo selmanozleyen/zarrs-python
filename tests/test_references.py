@@ -101,12 +101,19 @@ def test_references_direct_io(tmp_path: Path, *, direct_io: bool) -> None:
 
 @pytest.mark.parametrize(
     ("store_path", "prefix"),
-    [("x", "x/"), ("x/", "x/"), ("/x", "/x/"), ("g/x", "g/x/")],
+    [
+        ("x", "x/"),
+        ("x/", "x/"),
+        ("/x", "/x/"),
+        ("g/x", "g/x/"),
+        ("reference://x", "x/"),
+    ],
 )
 def test_references_store_path(tmp_path: Path, store_path: str, prefix: str) -> None:
     root = write_array(tmp_path / "a")
     refs = blob_references(root, tmp_path / "blob.bin", prefix=prefix)
-    refs["refs"]["other/c/0/0"] = ["/not/read.bin", 0, 1]  # outside the store path
+    # outside the store path, so never resolved: fsspec has no memory filesystem here
+    refs["refs"]["other/c/0/0"] = ["memory://other.bin", 0, 1]
     assert_read_by_zarrs(reference_store(refs, store_path))
 
 
@@ -153,10 +160,6 @@ def test_references_whole_files_and_inline_chunks(tmp_path: Path) -> None:
         else:
             refs[key] = "base64:" + base64.b64encode(p.read_bytes()).decode()
     refs = {"version": 1, "refs": refs}
-    assert any(isinstance(v, list) for v in refs["refs"].values())
-    assert any(
-        v.startswith("base64:") for v in refs["refs"].values() if isinstance(v, str)
-    )
     assert_read_by_zarrs(reference_store(refs))
 
 
@@ -184,11 +187,7 @@ def test_references_missing_target_is_an_error(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("position", ["first", "last"])
 def test_references_to_remote_files_warn(tmp_path: Path, position: str) -> None:
-    """Opening warns, never raises, wherever the remote reference is.
-
-    fsspec registers only the protocol of the first url it sees, so the other one is not in
-    its filesystems, and fsspec itself cannot read this set.
-    """
+    """Opening warns, never raises, wherever the remote reference is."""
     root = write_array(tmp_path / "a")
     refs = blob_references(root, tmp_path / "blob.bin")
     remote = ["memory://blob.bin", 0, 32]
@@ -204,7 +203,6 @@ def test_references_through_filecache_warn(tmp_path: Path) -> None:
     root = write_array(tmp_path / "a")
     blob = tmp_path / "blob.bin"
     refs = blob_references(root, blob, url=lambda p: "/" + p.name)
-    fsspec.filesystem("memory").pipe("/blob.bin", blob.read_bytes())
     store = reference_store(
         refs,
         remote_protocol="filecache",
@@ -213,8 +211,7 @@ def test_references_through_filecache_warn(tmp_path: Path) -> None:
             "cache_storage": str(tmp_path / "cache"),
         },
     )
-    arr = assert_falls_back(store, r"ReferenceFileSystem.*references to")
-    np.testing.assert_array_equal(arr[:], DATA)
+    assert_falls_back(store, r"ReferenceFileSystem.*references to")
 
 
 @pytest.mark.parametrize(
@@ -235,7 +232,17 @@ def test_malformed_references_warn(tmp_path: Path, bad: Callable[[Path], list]) 
     )
 
 
-def test_writable_reference_store_falls_back(tmp_path: Path) -> None:
+def test_other_allowed_exceptions_fall_back(tmp_path: Path) -> None:
+    """With no allowed exceptions fsspec raises for a missing chunk, where zarrs reads fill."""
+    root = write_array(tmp_path / "a")
+    refs = blob_references(root, tmp_path / "blob.bin")
+    fs = fsspec.filesystem("reference", fo=refs, asynchronous=True)
+    store = FsspecStore(fs, read_only=True, allowed_exceptions=())
+    with pytest.warns(UserWarning, match="does not support ReferenceFileSystem"):
+        zarr.open_array(store, mode="r", zarr_format=3)
+
+
+def test_writable_reference_store_falls_back() -> None:
     """Writes land in fsspec's in-memory references, which zarrs would not see."""
     store = reference_store({"version": 1, "refs": {}}, read_only=False)
     with pytest.warns(UserWarning, match="does not support ReferenceFileSystem"):

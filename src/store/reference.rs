@@ -1,15 +1,11 @@
-//! fsspec's `ReferenceFileSystem` (kerchunk references) with in-memory references to local files.
-//!
-//! Each reference is decoded by fsspec itself (`ReferenceFileSystem._cat_common`, which handles
-//! inline, base64 and `[url]` / `[url, offset, length]` values). The bytes are then
-//! read by zarrs' `ReferenceStorageAdapter` over a `FilesystemStore` rooted at `/`, so `direct_io`
-//! and the read pool apply as they do for `LocalStore`.
+//! fsspec's `ReferenceFileSystem` with in-memory references to local files, decoded by fsspec's
+//! `_cat_common` and read by zarrs over a `FilesystemStore` rooted at `/`.
 
 use std::{collections::HashMap, sync::Arc};
 
 use pyo3::{
     Bound, PyAny, PyErr, PyResult,
-    exceptions::PyTypeError,
+    exceptions::{PyException, PyTypeError},
     types::{PyAnyMethods, PyBytes, PyBytesMethods, PyDict, PyDictMethods},
 };
 use zarrs::storage::{
@@ -39,10 +35,11 @@ impl ReferenceStoreConfig {
     /// zarr-python, which reads (or rejects) it as fsspec does.
     pub fn new(fs: &Bound<'_, PyAny>, path: &str) -> PyResult<Self> {
         Self::read(fs, path).map_err(|err| {
-            if err.is_instance_of::<PyTypeError>(fs.py()) {
-                err
-            } else {
+            let py = fs.py();
+            if err.is_instance_of::<PyException>(py) && !err.is_instance_of::<PyTypeError>(py) {
                 unsupported(&format!("references it cannot resolve ({err})"))
+            } else {
+                err
             }
         })
     }
@@ -59,8 +56,9 @@ impl ReferenceStoreConfig {
             .getattr("LocalFileSystem")?
             .getattr("_strip_protocol")?;
         let fss = fs.getattr("fss")?;
-        // As zarr's `_dereference_path`: only a trailing `/` is dropped from the root
-        let prefix = path.trim_end_matches('/');
+        // fsspec looks a key up as `_strip_protocol(root + "/" + key)`
+        let root: String = fs.call_method1("_strip_protocol", (path,))?.extract()?;
+        let prefix = root.as_str();
 
         let mut references = HashMap::with_capacity(refs.len());
         for name in refs.keys() {
