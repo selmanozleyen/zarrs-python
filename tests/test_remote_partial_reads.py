@@ -18,7 +18,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zarr
-from zarr.storage import ObjectStore
+from zarr.storage import FsspecStore, ObjectStore
+
+from zarrs._internal import (
+    read_buffers_out,
+    read_in_flight,
+    reset_shard_index_cache_stats,
+    shard_index_cache_stats,
+)
 
 FILL = -1.0
 SHAPE = (16, 16)
@@ -40,7 +47,11 @@ class RangeHandler(SimpleHTTPRequestHandler):
         if m := re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "")):
             lo, hi = m.groups()
             start = int(lo) if lo else len(data) - int(hi)
-            stop = int(hi) + 1 if lo and hi else len(data)
+            stop = min(int(hi) + 1, len(data)) if lo and hi else len(data)
+            if start >= len(data):
+                # Past the end, as for a value truncated after its index was read.
+                self.send_error(416)
+                return None
             status, body = 206, data[start:stop]
             self.server.ranges.append((self.path, start, stop))
         self.send_response(status)
@@ -95,23 +106,70 @@ def _check(arr: zarr.Array, expected: np.ndarray, ranges: list) -> None:
     assert any(path.endswith(("/c/0/0", "/c/1/0")) for path, *_ in ranges), (
         "no ranged read of a shard reached the server"
     )
+    _assert_settled()
 
 
-def test_http_partial_reads(served) -> None:
-    url, expected, ranges = served
-    _check(zarr.open_array(url, mode="r"), expected, ranges)
+def _assert_settled() -> None:
+    """Between calls every request permit is free and every read buffer is back."""
+    in_flight = read_in_flight()
+    assert in_flight is not None, "the read did not take the async-store path"
+    width, free = in_flight
+    assert free == width, f"{width - free} of {width} request permits still held"
+    assert read_buffers_out() == 0, f"{read_buffers_out()} read buffers not given back"
 
 
-def test_obstore_http_partial_reads(served) -> None:
+def _open(kind: str, url: str) -> zarr.Array:
+    """Read-only, so the shard indexes read once are remembered by the array."""
+    if kind == "http":
+        arr = zarr.open_array(url, mode="r")
+        assert isinstance(arr.store, FsspecStore)
+        return arr
     from obstore.store import HTTPStore
 
-    url, expected, ranges = served
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        arr = zarr.open_array(
+        return zarr.open_array(
             store=ObjectStore(
                 HTTPStore.from_url(url, client_options={"allow_http": True}),
                 read_only=True,
             )
         )
-        _check(arr, expected, ranges)
+
+
+@pytest.mark.parametrize("kind", ["http", "obstore"])
+def test_partial_reads(served, kind: str) -> None:
+    url, expected, ranges = served
+    _check(_open(kind, url), expected, ranges)
+
+
+@pytest.mark.parametrize("kind", ["http", "obstore"])
+def test_a_range_error_partway_through_a_read(
+    served, tmp_path: Path, kind: str
+) -> None:
+    """A shard cut short after its index was remembered: its later ranges fail mid-read.
+
+    The failure must reach the caller, the requests still out must give back their permits
+    and buffers, and the array must go on reading the shards that are intact.
+    """
+    url, expected, _ = served
+    arr = _open(kind, url)
+    np.testing.assert_array_equal(arr.oindex[ROWS, COLS], expected[ROWS][:, COLS])
+
+    shard = tmp_path / "a.zarr" / "c" / "0" / "0"
+    data = shard.read_bytes()
+    shard.write_bytes(data[: len(data) // 2])
+
+    reset_shard_index_cache_stats()
+    with pytest.raises(Exception, match=r"c/0/0"):
+        arr.oindex[ROWS, COLS]
+    assert shard_index_cache_stats()[1] > 0, (
+        "the index was read again, so no data range was asked past the cut"
+    )
+    _assert_settled()
+
+    # Rows 8.. live in shards c/1/*, which are whole; the cut shard still fails, not hangs.
+    np.testing.assert_array_equal(arr[8:, :], expected[8:, :])
+    _assert_settled()
+    with pytest.raises(Exception, match=r"c/0/0"):
+        arr[:]
+    _assert_settled()
