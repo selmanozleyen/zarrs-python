@@ -55,6 +55,7 @@ The `ZarrsCodecPipeline` specific options are:
 - `codec_pipeline.read_workers` / `codec_pipeline.decode_workers`: the sizes of the thread pools a read fetches and decodes on.
   - `read_workers` defaults to the number of CPUs, but at least 64; storage that rewards more reads in flight (a parallel file system with many targets) may want more. `decode_workers` defaults to the number of CPUs up to 16, and half of them beyond that.
 - `codec_pipeline.read_ahead_bytes`: how many read but not yet decoded bytes a read may hold, default 256 MiB. Readers wait for room, so a wide read pool keeps many small chunks in flight without holding as many large ones.
+- `codec_pipeline.read_in_flight`: for HTTP and obstore stores, how many byte-range requests may be in flight at once over the process, default 256. Their reads are futures on the calling thread rather than read threads, so this, not `read_workers`, sets how many requests are out. Like the pools, it is sized by the first such read and cannot change.
   - Both pools are built by the first read of the process and never resized. A later read asking for other widths warns, or raises if `strict` is set.
 - `codec_pipeline.direct_io`: enable `O_DIRECT` read/write, needs support from the operating system (currently only Linux) and file system.
   - Defaults to `False`.
@@ -77,6 +78,7 @@ zarr.config.set({
         "read_workers": None,
         "decode_workers": None,
         "read_ahead_bytes": None,
+        "read_in_flight": None,
         "direct_io": False,
         "strict": False,
     },

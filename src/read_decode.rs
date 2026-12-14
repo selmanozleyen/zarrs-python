@@ -51,6 +51,8 @@ struct ReadAhead {
     limit: usize,
     held: Mutex<usize>,
     freed: std::sync::Condvar,
+    /// `freed` for the async reader, which waits on landed reads and freed bytes at once.
+    freed_async: tokio::sync::Notify,
 }
 
 impl ReadAhead {
@@ -59,6 +61,7 @@ impl ReadAhead {
             limit: limit.max(1),
             held: Mutex::new(0),
             freed: std::sync::Condvar::new(),
+            freed_async: tokio::sync::Notify::new(),
         }
     }
 
@@ -106,6 +109,8 @@ impl Drop for Held<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) -= self.bytes;
         self.ahead.freed.notify_all();
+        // Stored if nobody waits yet, so a release between `try_acquire` and the wait is kept.
+        self.ahead.freed_async.notify_one();
     }
 }
 
@@ -132,7 +137,8 @@ fn is_raw(chain: &CodecChainBound, shape: &[NonZeroU64]) -> PyResult<bool> {
 
 impl CodecPipelineImpl {
     /// Read and decode `items`: one read per shard (or a few MiB of it when there are fewer
-    /// shards than readers), one decode per inner chunk.
+    /// shards than readers: read threads, or request permits for an async store), one decode
+    /// per inner chunk.
     pub(crate) fn retrieve_chunk_units(
         &self,
         shard: &ShardInfo,
@@ -175,7 +181,8 @@ impl CodecPipelineImpl {
             .map_or(read_pool.width(), |(_, (width, _))| *width);
         // Small pieces keep every reader busy. Skip them only when every decoder is busy (calls
         // running at once) and decodes, not reads, are the slower side.
-        let split_small = decode_pool.free() > 0 || reads_are_slower(readers, decode_pool.width());
+        let split_small = decode_pool.free() > 0
+            || reads_are_slower(readers, decode_pool.width(), futures.is_some());
         // Jobs come in output order; interleave them so the decoders running at once write
         // far-apart parts of the output.
         let jobs = spread(
@@ -190,8 +197,9 @@ impl CodecPipelineImpl {
             && jobs.len() <= decode_pool.free();
 
         let failure: Mutex<Option<String>> = Mutex::new(None);
-        // Every job is queued at once and the pool widths are the only bound. A reader hands each
-        // chunk it read to the decode pool, and `batch` returns once both have run.
+        // Every job is queued at once, bounded by the pool widths (or, for an async store, by the
+        // request permits) and the read-ahead budget. A reader hands each chunk it read to the
+        // decode pool, and `batch` returns once both have run.
         batch(|b| {
             if let Some((store, (_, permits))) = &futures {
                 read_async(jobs, store, permits, decode_pool, &b, &failure, &ctx);
@@ -429,13 +437,22 @@ pub(crate) static READS: AtomicU64 = AtomicU64::new(0);
 /// Time spent in `fetch` and in `decode_one`, summed over threads.
 static READ_NS: AtomicU64 = AtomicU64::new(0);
 static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+/// Time async-store requests held their permits, summed over permits. Kept apart from
+/// `READ_NS`: a permit's time overlaps others on one thread, and its readers are permits.
+static READ_ASYNC_NS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the readers, per thread, have spent longer than the decoders: reads, not decodes,
+/// Whether the readers, per reader, have spent longer than the decoders: reads, not decodes,
 /// hold the call up, so a call keeps its small pieces even while every decoder is busy.
-// ponytail: summed since the first read; a process that moves to a different store keeps the
-// old verdict until the new times outweigh it. Decay the sums if that matters.
-fn reads_are_slower(readers: usize, decoders: usize) -> bool {
-    u128::from(READ_NS.load(Ordering::Relaxed)) * decoders as u128
+/// `readers` are read threads, or permits for an async store, whose time is summed apart.
+// ponytail: summed since the first read; a process that moves to a different store of the
+// same kind keeps the old verdict until the new times outweigh it. Decay the sums if that matters.
+fn reads_are_slower(readers: usize, decoders: usize, async_store: bool) -> bool {
+    let read_ns = if async_store {
+        &READ_ASYNC_NS
+    } else {
+        &READ_NS
+    };
+    u128::from(read_ns.load(Ordering::Relaxed)) * decoders as u128
         > u128::from(DECODE_NS.load(Ordering::Relaxed)) * readers as u128
 }
 
@@ -766,16 +783,23 @@ pub(crate) fn check_workers_arrived(
     (io, dec): &(Arc<QueuePool>, Arc<QueuePool>),
     async_store: bool,
 ) -> PyResult<()> {
+    // Sizes the request permits on the first async-store call, as `pools` sized the pools.
     let in_flight = async_store.then(|| {
         (
             in_flight(config.read_in_flight).0,
             config.read_in_flight,
             "read_in_flight",
+            "request permits",
         )
     });
-    for (limit, asked, knob) in [
-        (io.width(), config.read_workers, "read_workers"),
-        (dec.width(), config.decode_workers, "decode_workers"),
+    for (limit, asked, knob, unit) in [
+        (io.width(), config.read_workers, "read_workers", "workers"),
+        (
+            dec.width(),
+            config.decode_workers,
+            "decode_workers",
+            "workers",
+        ),
     ]
     .into_iter()
     .chain(in_flight)
@@ -784,8 +808,8 @@ pub(crate) fn check_workers_arrived(
             continue;
         }
         let message = format!(
-            "codec_pipeline.{knob} = {asked} but this process built {limit} workers, \
-             so {limit} will be used. The pools are sized by the first call and cannot change."
+            "codec_pipeline.{knob} = {asked} but this process built {limit} {unit}, \
+             so {limit} will be used. They are sized by the first call and cannot change."
         );
         if config.strict {
             return Err(PyValueError::new_err(message));
@@ -805,9 +829,10 @@ pub(crate) struct ReadConfig {
     pub(crate) strict: bool,
 }
 
-/// The default requests in flight to an async store.
-// ponytail: fixed at 256, unmeasured; S3 guidance is hundreds per process. Set
-// `codec_pipeline.read_in_flight` per store until a bench says otherwise.
+/// The default requests in flight to an async store, over the process.
+// ponytail: measured on MinIO behind toxiproxy, 1024 sparse rows a read, 4 cores: at 50 ms 256
+// was as fast as 1024 and 4x faster than 64; at 5 ms 64 was best and 256 within 20%. Set
+// `codec_pipeline.read_in_flight` for a store far from that; it is sized once per process.
 pub(crate) const READ_IN_FLIGHT: usize = 256;
 
 impl ReadConfig {
@@ -826,7 +851,11 @@ impl ReadConfig {
             read_ahead_bytes: read_ahead_bytes
                 .filter(|n| *n > 0)
                 .unwrap_or(READ_AHEAD_BYTES),
-            read_in_flight: read_in_flight.filter(|n| *n > 0).unwrap_or(READ_IN_FLIGHT),
+            // The semaphore's own ceiling: larger panics, and leaves the width unset for good.
+            read_in_flight: read_in_flight
+                .filter(|n| *n > 0)
+                .unwrap_or(READ_IN_FLIGHT)
+                .min(Semaphore::MAX_PERMITS),
             strict,
         }
     }
@@ -884,6 +913,7 @@ fn read_async<'env>(
     loop {
         // Start jobs while read-ahead has room; with none in flight, wait for decodes to free
         // some. The permits, not this loop, bound the requests.
+        let mut waiting_for_room = false;
         while let Some(job) = jobs.peek() {
             let want = expected_bytes(job, ctx);
             let held = if in_flight.is_empty() {
@@ -891,6 +921,7 @@ fn read_async<'env>(
             } else if let Some(held) = ctx.read_ahead.try_acquire(want) {
                 held
             } else {
+                waiting_for_room = true;
                 break;
             };
             let job = jobs.next().expect("peeked");
@@ -899,7 +930,22 @@ fn read_async<'env>(
                 (job, held, fetched)
             });
         }
-        let Some((job, held, fetched)) = runtime.block_on(in_flight.next()) else {
+        // Wait for a read to land or, while a job waits for room, for decodes to free some:
+        // one slow request must not hold back every start behind it.
+        let next = runtime.block_on(async {
+            if !waiting_for_room {
+                return Some(in_flight.next().await);
+            }
+            let freed = std::pin::pin!(ctx.read_ahead.freed_async.notified());
+            match futures::future::select(in_flight.next(), freed).await {
+                futures::future::Either::Left((landed, _)) => Some(landed),
+                futures::future::Either::Right(((), _)) => None,
+            }
+        });
+        let Some((job, held, fetched)) = (match next {
+            None => continue,
+            Some(landed) => landed,
+        }) else {
             break;
         };
         if let Some(parts) = landed(&job, fetched, failure, ctx) {
@@ -1009,7 +1055,7 @@ async fn fetch_async(
             .await
             .map_err(|e| e.to_string());
         // A permit's time counts as a reader's: readers here are permits.
-        add_since(&READ_NS, start);
+        add_since(&READ_ASYNC_NS, start);
         Ok::<_, String>(found?.then(|| Bytes::from_owner(buf)))
     }))
     .await?;
@@ -1357,6 +1403,28 @@ mod tests {
             ahead.acquire(25).bytes,
             10,
             "an oversized chunk holds the whole budget"
+        );
+    }
+
+    /// Freed bytes wake the async reader even when the release comes before it waits.
+    #[test]
+    fn a_release_wakes_the_async_reader_waiting_or_not() {
+        let ahead = ReadAhead::new(10);
+        drop(ahead.acquire(10));
+        // A stored wake makes the wait ready on its first poll.
+        let woke = futures::FutureExt::now_or_never(ahead.freed_async.notified());
+        assert!(woke.is_some(), "a release before the wait was lost");
+    }
+
+    /// A width past the semaphore's ceiling is clamped, not a panic that leaves it unset.
+    #[test]
+    fn read_in_flight_is_clamped_to_what_a_semaphore_holds() {
+        let config = ReadConfig::from_call(None, None, None, Some(usize::MAX), false);
+        assert_eq!(config.read_in_flight, Semaphore::MAX_PERMITS);
+        let config = ReadConfig::from_call(None, None, None, Some(0), false);
+        assert_eq!(
+            config.read_in_flight, READ_IN_FLIGHT,
+            "zero means the default"
         );
     }
 

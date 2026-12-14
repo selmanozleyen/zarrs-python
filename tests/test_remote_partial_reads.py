@@ -144,6 +144,15 @@ def test_partial_reads(served, kind: str) -> None:
 
 
 @pytest.mark.parametrize("kind", ["http", "obstore"])
+def test_a_one_byte_read_ahead_still_reads_everything(served, kind: str) -> None:
+    """Every job takes the whole budget, so each start waits for a decode to free it while a
+    read is in flight: the wait must wake on freed bytes and lose none."""
+    url, expected, server = served
+    with zarr.config.set({"codec_pipeline.read_ahead_bytes": 1}):
+        _check(_open(kind, url), expected, server.ranges)
+
+
+@pytest.mark.parametrize("kind", ["http", "obstore"])
 def test_a_bounded_range_needs_no_head(served, kind: str) -> None:
     """A chunk's range comes from its shard index, so its GET needs no HEAD for the size first.
 
