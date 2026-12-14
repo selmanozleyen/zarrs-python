@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+import base64
 from typing import TYPE_CHECKING
 
 import fsspec
@@ -13,61 +13,151 @@ import zarr
 from zarr.storage import FsspecStore
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 METADATA = ("zarr.json", ".zarray", ".zattrs", ".zgroup")
+STRICT = {"codec_pipeline.strict": True}
+DATA = np.arange(64 * 16, dtype="f4").reshape(64, 16)
 
 
-def blob_references(root: Path, blob: Path) -> dict:
-    """Metadata inline, every chunk as ``[blob, offset, length]`` into one file."""
+def blob_references(
+    root: Path,
+    blob: Path,
+    *,
+    prefix: str = "",
+    url: Callable[[Path], str | None] = str,
+) -> dict:
+    """Metadata inline, every chunk as ``[url, offset, length]`` into one file."""
     refs = {}
     with blob.open("wb") as out:
         out.write(b"header")  # so no chunk starts at offset 0
-        for dirpath, _, files in os.walk(root):
-            for f in sorted(files):
-                p = os.path.join(dirpath, f)
-                key = os.path.relpath(p, root)
-                data = open(p, "rb").read()  # noqa: PTH123, SIM115
-                if f in METADATA:
-                    refs[key] = data.decode()
-                else:
-                    refs[key] = [str(blob), out.tell(), len(data)]
-                    out.write(data)
-                    out.write(b"gap")  # bytes that must not leak into the chunk
+        for p in sorted(root.rglob("*")):
+            if not p.is_file():
+                continue
+            key = prefix + p.relative_to(root).as_posix()
+            if p.name in METADATA:
+                refs[key] = p.read_text()
+            else:
+                data = p.read_bytes()
+                refs[key] = [url(blob), out.tell(), len(data)]
+                out.write(data + b"gap")  # bytes that must not leak into the chunk
     return {"version": 1, "refs": refs}
 
 
-def reference_store(refs: dict, **kwargs) -> FsspecStore:
+def reference_store(
+    refs: dict, path: str = "", *, read_only: bool = True, **kwargs
+) -> FsspecStore:
     fs = fsspec.filesystem("reference", fo=refs, asynchronous=True, **kwargs)
-    return FsspecStore(fs, path="", read_only=True)
+    return FsspecStore(fs, path=path, read_only=read_only)
+
+
+def write_array(root: Path, **kwargs) -> Path:
+    zarr.create_array(root, shape=DATA.shape, dtype="f4", chunks=(8, 16), **kwargs)[
+        :
+    ] = DATA
+    return root
+
+
+def assert_read_by_zarrs(store: FsspecStore, **kwargs) -> None:
+    with zarr.config.set(STRICT):
+        arr = zarr.open_array(store, mode="r", **kwargs)
+        np.testing.assert_array_equal(arr[:], DATA)
+        np.testing.assert_array_equal(arr[[1, 9, 40], 2:5], DATA[[1, 9, 40], 2:5])
+        np.testing.assert_array_equal(arr[33:35, 15], DATA[33:35, 15])
+
+
+def assert_falls_back(store: FsspecStore, match: str, **kwargs) -> zarr.Array:
+    with pytest.warns(UserWarning, match=match):
+        return zarr.open_array(store, mode="r", **kwargs)
 
 
 CASES = {
-    "v3_sharded": {"zarr_format": 3, "chunks": (8, 16), "shards": (32, 16)},
-    "v3_plain": {"zarr_format": 3, "chunks": (8, 16)},
-    "v2_zlib": {
-        "zarr_format": 2,
-        "chunks": (8, 16),
-        "compressors": numcodecs.Zlib(level=1),
-    },
+    "v3_sharded": {"zarr_format": 3, "shards": (32, 16)},
+    "v3_plain": {"zarr_format": 3},
+    "v2_zlib": {"zarr_format": 2, "compressors": numcodecs.Zlib(level=1)},
 }
 
 
 @pytest.mark.parametrize("case", CASES)
 def test_references_read_through_zarrs(tmp_path: Path, case: str) -> None:
-    data = np.arange(64 * 16, dtype="f4").reshape(64, 16)
-    a = zarr.create_array(
-        tmp_path / case, shape=data.shape, dtype="f4", **CASES[case]
-    )
-    a[:] = data
-    refs = blob_references(tmp_path / case, tmp_path / "blob.bin")
+    root = write_array(tmp_path / case, **CASES[case])
+    refs = blob_references(root, tmp_path / "blob.bin")
+    assert_read_by_zarrs(reference_store(refs, remote_protocol="file"))
 
-    with zarr.config.set({"codec_pipeline.strict": True}):
-        arr = zarr.open_array(reference_store(refs, remote_protocol="file"), mode="r")
-        assert arr._async_array.codec_pipeline.impl is not None
-        np.testing.assert_array_equal(arr[:], data)
-        np.testing.assert_array_equal(arr[[1, 9, 40], 2:5], data[[1, 9, 40], 2:5])
-        np.testing.assert_array_equal(arr[33:35, 15], data[33:35, 15])
+
+@pytest.mark.parametrize("direct_io", [False, True])
+def test_references_direct_io(tmp_path: Path, *, direct_io: bool) -> None:
+    root = write_array(tmp_path / "a", shards=(32, 16))
+    refs = blob_references(root, tmp_path / "blob.bin")
+    with zarr.config.set(
+        {
+            "codec_pipeline.direct_io": direct_io,
+            "codec_pipeline.file_handle_cache_size": 8,
+        }
+    ):
+        assert_read_by_zarrs(reference_store(refs))
+
+
+@pytest.mark.parametrize(
+    ("store_path", "prefix"),
+    [("x", "x/"), ("x/", "x/"), ("/x", "/x/"), ("g/x", "g/x/")],
+)
+def test_references_store_path(tmp_path: Path, store_path: str, prefix: str) -> None:
+    root = write_array(tmp_path / "a")
+    refs = blob_references(root, tmp_path / "blob.bin", prefix=prefix)
+    refs["refs"]["other/c/0/0"] = ["/not/read.bin", 0, 1]  # outside the store path
+    assert_read_by_zarrs(reference_store(refs, store_path))
+
+
+def test_references_array_in_a_group(tmp_path: Path) -> None:
+    group = zarr.create_group(tmp_path / "g")
+    group.create_array("a", shape=DATA.shape, dtype="f4", chunks=(8, 16))[:] = DATA
+    refs = blob_references(tmp_path / "g", tmp_path / "blob.bin")
+    assert_read_by_zarrs(reference_store(refs), path="a")
+
+
+@pytest.mark.parametrize("form", ["file_url", "relative", "target"])
+def test_references_url_forms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    root = write_array(tmp_path / "a")
+    blob = tmp_path / "blob.bin"
+    kwargs = {}
+    if form == "file_url":
+        url = lambda p: p.as_uri()  # noqa: E731
+    elif form == "relative":
+        monkeypatch.chdir(tmp_path)
+        url = lambda p: p.name  # noqa: E731
+    else:  # a null url means the filesystem's target
+        url = lambda _: None  # noqa: E731
+        kwargs = {"target": str(blob)}
+    refs = blob_references(root, blob, url=url)
+    assert_read_by_zarrs(reference_store(refs, **kwargs))
+
+
+def test_references_whole_files_and_inline_chunks(tmp_path: Path) -> None:
+    root = write_array(tmp_path / "a")
+    refs = {}
+    chunks = 0
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        key = p.relative_to(root).as_posix()
+        if p.name in METADATA:
+            refs[key] = p.read_text()
+            continue
+        chunks += 1
+        if chunks % 2:
+            refs[key] = [str(p)]  # the whole file
+        else:
+            refs[key] = "base64:" + base64.b64encode(p.read_bytes()).decode()
+    refs = {"version": 1, "refs": refs}
+    assert any(isinstance(v, list) for v in refs["refs"].values())
+    assert any(
+        v.startswith("base64:") for v in refs["refs"].values() if isinstance(v, str)
+    )
+    assert_read_by_zarrs(reference_store(refs))
 
 
 def test_references_missing_chunk_is_fill_value(tmp_path: Path) -> None:
@@ -76,14 +166,100 @@ def test_references_missing_chunk_is_fill_value(tmp_path: Path) -> None:
     )
     a[:8] = np.arange(8)
     refs = blob_references(tmp_path / "a", tmp_path / "blob.bin")
-    with zarr.config.set({"codec_pipeline.strict": True}):
+    with zarr.config.set(STRICT):
         arr = zarr.open_array(reference_store(refs), mode="r")
         np.testing.assert_array_equal(arr[:], [*range(8), *[-1] * 8])
 
 
-def test_references_to_remote_files_warn(tmp_path: Path) -> None:
-    a = zarr.create_array(tmp_path / "a", shape=(8,), chunks=(8,), dtype="i4")
-    refs = blob_references(tmp_path / "a", tmp_path / "blob.bin")
-    refs["refs"]["c/0"] = ["memory://blob.bin", 0, 32]
-    with pytest.warns(UserWarning, match=r"ReferenceFileSystem.*references to"):
-        zarr.open_array(reference_store(refs), mode="r")
+def test_references_missing_target_is_an_error(tmp_path: Path) -> None:
+    """A reference to a missing file must not read as the fill value."""
+    root = write_array(tmp_path / "a")
+    refs = blob_references(root, tmp_path / "blob.bin")
+    refs["refs"]["c/0/0"] = [str(tmp_path / "nope.bin"), 6, 40]
+    with zarr.config.set(STRICT):
+        arr = zarr.open_array(reference_store(refs), mode="r")
+        with pytest.raises(Exception, match="nope.bin"):
+            arr[:8]
+
+
+@pytest.mark.parametrize("position", ["first", "last"])
+def test_references_to_remote_files_warn(tmp_path: Path, position: str) -> None:
+    """Opening warns, never raises, wherever the remote reference is.
+
+    fsspec registers only the protocol of the first url it sees, so the other one is not in
+    its filesystems, and fsspec itself cannot read this set.
+    """
+    root = write_array(tmp_path / "a")
+    refs = blob_references(root, tmp_path / "blob.bin")
+    remote = ["memory://blob.bin", 0, 32]
+    local = {k: v for k, v in refs["refs"].items() if k != "c/0/0"}
+    refs["refs"] = (
+        {"c/0/0": remote} | local if position == "first" else local | {"c/0/0": remote}
+    )
+    assert_falls_back(reference_store(refs), r"ReferenceFileSystem.*references to")
+
+
+def test_references_through_filecache_warn(tmp_path: Path) -> None:
+    """filecache is not a local filesystem, though its protocol contains "file"."""
+    root = write_array(tmp_path / "a")
+    blob = tmp_path / "blob.bin"
+    refs = blob_references(root, blob, url=lambda p: "/" + p.name)
+    fsspec.filesystem("memory").pipe("/blob.bin", blob.read_bytes())
+    store = reference_store(
+        refs,
+        remote_protocol="filecache",
+        remote_options={
+            "target_protocol": "memory",
+            "cache_storage": str(tmp_path / "cache"),
+        },
+    )
+    arr = assert_falls_back(store, r"ReferenceFileSystem.*references to")
+    np.testing.assert_array_equal(arr[:], DATA)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param(lambda blob: [str(blob), 0], id="two-element"),
+        pytest.param(lambda blob: [str(blob), 10, -5], id="negative-size"),
+        pytest.param(lambda blob: [str(blob), -1, 5], id="negative-offset"),
+    ],
+)
+def test_malformed_references_warn(tmp_path: Path, bad: Callable[[Path], list]) -> None:
+    root = write_array(tmp_path / "a")
+    blob = tmp_path / "blob.bin"
+    refs = blob_references(root, blob)
+    refs["refs"]["c/7/0"] = bad(blob)
+    assert_falls_back(
+        reference_store(refs), r"ReferenceFileSystem.*cannot resolve|negative size"
+    )
+
+
+def test_writable_reference_store_falls_back(tmp_path: Path) -> None:
+    """Writes land in fsspec's in-memory references, which zarrs would not see."""
+    store = reference_store({"version": 1, "refs": {}}, read_only=False)
+    with pytest.warns(UserWarning, match="does not support ReferenceFileSystem"):
+        arr = zarr.create_array(store, shape=(4,), chunks=(2,), dtype="i4")
+    arr[:] = np.arange(4)
+    np.testing.assert_array_equal(arr[:], np.arange(4))
+
+
+def test_parquet_references_fall_back(tmp_path: Path) -> None:
+    pytest.importorskip("pandas")
+    pytest.importorskip("fastparquet")
+    from fsspec.implementations.reference import LazyReferenceMapper
+
+    # LazyReferenceMapper holds v2 arrays, one parquet directory per array
+    root = write_array(tmp_path / "a", zarr_format=2)
+    refs = blob_references(root, tmp_path / "blob.bin", prefix="a/")["refs"]
+    refs[".zgroup"] = '{"zarr_format": 2}'
+    lazy = LazyReferenceMapper.create(str(tmp_path / "refs.parq"), record_size=4)
+    for k, v in refs.items():
+        lazy[k] = v.encode() if isinstance(v, str) else v
+    lazy.flush()
+    store = reference_store(str(tmp_path / "refs.parq"), "a")
+    # zarr_format=2: fsspec's lazy mapper cannot parse the zarr.json zarr probes for first
+    arr = assert_falls_back(
+        store, r"ReferenceFileSystem.*lazy \(parquet\)", zarr_format=2
+    )
+    np.testing.assert_array_equal(arr[:], DATA)
