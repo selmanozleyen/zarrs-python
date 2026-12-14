@@ -61,7 +61,9 @@ impl<'py> FromPyObject<'_, 'py> for StoreConfig {
                     "HTTPFileSystem" => {
                         StoreKind::Http(HttpStoreConfig::new(&path, &storage_options)?)
                     }
-                    "ReferenceFileSystem" => {
+                    // Writes to a ReferenceFileSystem land in its in-memory references, which
+                    // zarrs would not see; only a read-only store is read through zarrs.
+                    "ReferenceFileSystem" if store.getattr("read_only")?.extract()? => {
                         StoreKind::Reference(ReferenceStoreConfig::new(&fs, &path)?)
                     }
                     _ => {

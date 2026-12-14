@@ -1,7 +1,7 @@
 //! fsspec's `ReferenceFileSystem` (kerchunk references) with in-memory references to local files.
 //!
 //! Each reference is decoded by fsspec itself (`ReferenceFileSystem._cat_common`, which handles
-//! inline, base64, templated and `[url]` / `[url, offset, length]` values). The bytes are then
+//! inline, base64 and `[url]` / `[url, offset, length]` values). The bytes are then
 //! read by zarrs' `ReferenceStorageAdapter` over a `FilesystemStore` rooted at `/`, so `direct_io`
 //! and the read pool apply as they do for `LocalStore`.
 
@@ -34,7 +34,20 @@ fn unsupported(what: &str) -> PyErr {
 
 impl ReferenceStoreConfig {
     /// Read the references of `fs` under `path`, the `FsspecStore`'s root in it.
+    ///
+    /// Any reference this cannot resolve is a `TypeError`, so zarrs-python falls back to
+    /// zarr-python, which reads (or rejects) it as fsspec does.
     pub fn new(fs: &Bound<'_, PyAny>, path: &str) -> PyResult<Self> {
+        Self::read(fs, path).map_err(|err| {
+            if err.is_instance_of::<PyTypeError>(fs.py()) {
+                err
+            } else {
+                unsupported(&format!("references it cannot resolve ({err})"))
+            }
+        })
+    }
+
+    fn read(fs: &Bound<'_, PyAny>, path: &str) -> PyResult<Self> {
         let py = fs.py();
         let refs = fs.getattr("references")?;
         let refs = refs
@@ -46,7 +59,8 @@ impl ReferenceStoreConfig {
             .getattr("LocalFileSystem")?
             .getattr("_strip_protocol")?;
         let fss = fs.getattr("fss")?;
-        let prefix = path.trim_matches('/');
+        // As zarr's `_dereference_path`: only a trailing `/` is dropped from the root
+        let prefix = path.trim_end_matches('/');
 
         let mut references = HashMap::with_capacity(refs.len());
         for name in refs.keys() {
@@ -72,17 +86,30 @@ impl ReferenceStoreConfig {
             let url: String = part.extract()?;
             let (protocol, _): (Bound<'_, PyAny>, Bound<'_, PyAny>) =
                 split_protocol.call1((&url,))?.extract()?;
-            let target_protocol = fss.get_item(&protocol)?.getattr("protocol")?;
-            if !target_protocol.contains("file")? {
-                return Err(unsupported(&format!("references to {target_protocol} files")));
+            let target_fs = fss.call_method1("get", (&protocol,))?;
+            if target_fs.is_none() {
+                return Err(unsupported(&format!("references to {protocol} files")));
+            }
+            let target_protocol = target_fs.getattr("protocol")?;
+            let protocols: Vec<String> = match target_protocol.extract::<String>() {
+                Ok(protocol) => vec![protocol],
+                Err(_) => target_protocol.extract()?,
+            };
+            if !protocols.iter().any(|p| p == "file" || p == "local") {
+                return Err(unsupported(&format!(
+                    "references to {target_protocol} files"
+                )));
             }
             let target: String = strip_local.call1((&url,))?.extract()?;
-            let target = StoreKey::new(target.trim_start_matches('/')).map_py_err::<PyTypeError>()?;
+            let target =
+                StoreKey::new(target.trim_start_matches('/')).map_py_err::<PyTypeError>()?;
             let reference = match (start, end) {
                 (Some(offset), Some(end)) => Reference::Range {
                     target,
                     offset,
-                    length: end - offset,
+                    length: end
+                        .checked_sub(offset)
+                        .ok_or_else(|| unsupported("a reference of negative size"))?,
                 },
                 _ => Reference::Whole(target),
             };
