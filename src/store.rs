@@ -108,11 +108,12 @@ pub type AsyncReadableStorage = Arc<dyn AsyncReadableStorageTraits>;
 
 impl StoreConfig {
     /// The store's async reads, for stores that are async underneath (HTTP and obstore).
+    // A store kind added later keeps thread reads until it says otherwise, so no exhaustive match.
+    #[allow(clippy::match_wildcard_for_single_variants)]
     pub fn async_readable(&self) -> PyResult<Option<AsyncReadableStorage>> {
         Ok(match &self.kind {
             StoreKind::Http(config) => Some(config.async_store()?),
             StoreKind::ObStore(config) => Some(config.async_store()),
-            #[allow(unreachable_patterns)] // stores added later default to thread reads
             _ => None,
         })
     }

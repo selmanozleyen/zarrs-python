@@ -75,6 +75,7 @@ class CodecPipelineImpl:
         decode_workers: builtins.int | None = None,
         strict: builtins.bool = False,
         read_ahead_bytes: builtins.int | None = None,
+        read_in_flight: builtins.int | None = None,
     ) -> None: ...
     def store_chunks_with_indices(
         self,
@@ -91,6 +92,17 @@ def pool_sizes() -> tuple[builtins.int | None, builtins.int | None]:
 def raw_path_stats() -> tuple[builtins.int, builtins.int]:
     r"""
     `(runs, chunks)`: runs read raw, counted before a gap merges them, and whole inner chunks read.
+    """
+
+def read_buffers_out() -> builtins.int:
+    r"""
+    Read buffers taken and not yet given back: zero between calls.
+    """
+
+def read_in_flight() -> tuple[builtins.int, builtins.int] | None:
+    r"""
+    `(width, free)` requests in flight to async stores (HTTP, obstore), `None` before the first
+    such read. Free equals width between calls.
     """
 
 def read_stats() -> tuple[builtins.int, builtins.int, builtins.int]:

@@ -443,8 +443,14 @@ fn reads_are_slower(readers: usize, decoders: usize) -> bool {
 fn timed<T>(total: &AtomicU64, f: impl FnOnce() -> T) -> T {
     let start = std::time::Instant::now();
     let out = f();
-    total.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    add_since(total, start);
     out
+}
+
+/// Add the time since `start` to `total`, in nanoseconds.
+fn add_since(total: &AtomicU64, start: std::time::Instant) {
+    let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    total.fetch_add(ns, Ordering::Relaxed);
 }
 
 /// Every output box of the call is inside one output, no two overlap, and together they hold
@@ -1003,7 +1009,7 @@ async fn fetch_async(
             .await
             .map_err(|e| e.to_string());
         // A permit's time counts as a reader's: readers here are permits.
-        READ_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        add_since(&READ_NS, start);
         Ok::<_, String>(found?.then(|| Bytes::from_owner(buf)))
     }))
     .await?;
@@ -1351,6 +1357,24 @@ mod tests {
             ahead.acquire(25).bytes,
             10,
             "an oversized chunk holds the whole budget"
+        );
+    }
+
+    /// The async reader's non-blocking take: the same room rule as `acquire`, answered now.
+    #[test]
+    fn try_acquire_takes_only_what_fits_now() {
+        let ahead = ReadAhead::new(10);
+        let first = ahead.try_acquire(6).expect("an empty budget has room");
+        assert!(
+            ahead.try_acquire(6).is_none(),
+            "6 more do not fit beside 6 of 10"
+        );
+        let second = ahead.try_acquire(4).expect("4 more fit exactly");
+        drop((first, second));
+        assert_eq!(
+            ahead.try_acquire(25).map(|h| h.bytes),
+            Some(10),
+            "with nothing held an oversized job still starts, holding the whole budget"
         );
     }
 
