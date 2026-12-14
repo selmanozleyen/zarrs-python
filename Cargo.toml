@@ -16,9 +16,10 @@ stats = []
 [dependencies]
 pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
 # zarrs main d0f976ca + get_partial_into + cached O_DIRECT handles (fork branch
-# pr/cached-direct-io), until zarrs releases them. Its zarrs_storage is 0.5, which no published zarrs_opendal or
+# pr/cached-direct-io), until zarrs releases them, plus ReferenceStorageAdapter (fork branch
+# refstore/reference-storage). Its zarrs_storage is 0.5, which no published zarrs_opendal or
 # zarrs_object_store supports yet, so their adapters are in src/store/.
-zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "2af8486d84ff782cd48f2973bc1cd31d69eacb72", features = ["async", "zlib", "pcodec", "bz2"] }
+zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "211352946e6fecdefd1b8ad68414d4d7aa15b557", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
 crossbeam-utils = "0.8"
