@@ -270,3 +270,101 @@ def test_parquet_references_fall_back(tmp_path: Path) -> None:
         store, r"ReferenceFileSystem.*lazy \(parquet\)", zarr_format=2
     )
     np.testing.assert_array_equal(arr[:], DATA)
+
+
+def count_reads(fs) -> list[str]:
+    """Record the chunk references fsspec decodes: zarr reads metadata through it too."""
+    calls, cat = [], fs._cat_common
+
+    def counted(path, *args, **kwargs):
+        if path.rsplit("/", 1)[-1] not in METADATA:
+            calls.append(path)
+        return cat(path, *args, **kwargs)
+
+    fs._cat_common = counted
+    return calls
+
+
+def test_references_are_read_once_per_filesystem(tmp_path: Path) -> None:
+    group = zarr.create_group(tmp_path / "g")
+    for name in ("a", "b"):
+        group.create_array(name, shape=DATA.shape, dtype="f4", chunks=(8, 16))[:] = DATA
+    refs = blob_references(tmp_path / "g", tmp_path / "blob.bin")
+    store = reference_store(refs)
+    calls = count_reads(store.fs)
+    assert_read_by_zarrs(store, path="a")
+    assert calls
+    calls.clear()
+    assert_read_by_zarrs(store, path="b")
+    assert_read_by_zarrs(FsspecStore(store.fs, read_only=True), path="a")
+    assert not calls
+
+
+def test_changed_references_are_read_again(tmp_path: Path) -> None:
+    a = zarr.create_array(
+        tmp_path / "a", shape=(16,), chunks=(8,), dtype="i4", fill_value=-1
+    )
+    a[:] = np.arange(16)
+    refs = blob_references(tmp_path / "a", tmp_path / "blob.bin")
+    c1 = refs["refs"].pop("c/1")
+    store = reference_store(refs)
+    with zarr.config.set(STRICT):
+        arr = zarr.open_array(store, mode="r")
+        np.testing.assert_array_equal(arr[:], [*range(8), *[-1] * 8])
+        store.fs.references["c/1"] = c1
+        arr = zarr.open_array(store, mode="r")
+        np.testing.assert_array_equal(arr[:], np.arange(16))
+
+
+def test_declined_references_are_not_read_again(tmp_path: Path) -> None:
+    root = write_array(tmp_path / "a")
+    refs = blob_references(root, tmp_path / "blob.bin")
+    refs["refs"]["c/0/0"] = ["memory://blob.bin", 0, 32]
+    store = reference_store(refs)
+    calls = count_reads(store.fs)
+    assert_falls_back(store, r"ReferenceFileSystem.*references to")
+    assert calls
+    calls.clear()
+    assert_falls_back(store, r"ReferenceFileSystem.*references to")
+    assert not calls
+
+
+def test_unpickled_arrays_share_references(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unpickled filesystem holds a copy of the references, equal to the original."""
+    import pickle
+
+    from fsspec.implementations.reference import ReferenceFileSystem
+
+    root = write_array(tmp_path / "a")
+    store = reference_store(blob_references(root, tmp_path / "blob.bin"))
+    with zarr.config.set(STRICT):
+        arr = zarr.open_array(store, mode="r")
+        calls, cat = [], ReferenceFileSystem._cat_common
+
+        def counted(self, path, *args, **kwargs):
+            if path.rsplit("/", 1)[-1] not in METADATA:
+                calls.append(path)
+            return cat(self, path, *args, **kwargs)
+
+        monkeypatch.setattr(ReferenceFileSystem, "_cat_common", counted)
+        copy = pickle.loads(pickle.dumps(arr))
+        assert copy.store.fs is not store.fs
+        np.testing.assert_array_equal(copy[:], DATA)
+    assert not calls
+
+
+def test_rewritten_reference_file_is_read_again(tmp_path: Path) -> None:
+    """A path `fo` keeps its fsspec token when the file changes; the references do not."""
+    import json
+
+    root = write_array(tmp_path / "a")
+    path = tmp_path / "refs.json"
+    path.write_text(json.dumps(blob_references(root, tmp_path / "blob.bin")))
+    with zarr.config.set(STRICT):
+        zarr.open_array(reference_store(str(path)), mode="r")[:]
+        zarr.open_array(root, mode="r+")[:] = -DATA
+        path.write_text(json.dumps(blob_references(root, tmp_path / "blob2.bin")))
+        arr = zarr.open_array(reference_store(str(path)), mode="r")
+        np.testing.assert_array_equal(arr[:], -DATA)
