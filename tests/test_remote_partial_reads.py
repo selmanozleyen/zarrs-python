@@ -66,6 +66,7 @@ class RangeHandler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_HEAD(self) -> None:
+        self.server.heads.append(self.path)
         self.send_head()
 
 
@@ -89,9 +90,9 @@ def served(tmp_path: Path):
     server = ThreadingHTTPServer(
         ("127.0.0.1", 0), partial(RangeHandler, directory=str(tmp_path))
     )
-    server.ranges = []
+    server.ranges, server.heads = [], []
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_port}/a.zarr", expected, server.ranges
+    yield f"http://127.0.0.1:{server.server_port}/a.zarr", expected, server
     server.shutdown()
 
 
@@ -138,8 +139,30 @@ def _open(kind: str, url: str) -> zarr.Array:
 
 @pytest.mark.parametrize("kind", ["http", "obstore"])
 def test_partial_reads(served, kind: str) -> None:
-    url, expected, ranges = served
-    _check(_open(kind, url), expected, ranges)
+    url, expected, server = served
+    _check(_open(kind, url), expected, server.ranges)
+
+
+@pytest.mark.parametrize("kind", ["http", "obstore"])
+def test_a_bounded_range_needs_no_head(served, kind: str) -> None:
+    """A chunk's range comes from its shard index, so its GET needs no HEAD for the size first.
+
+    Once the indexes are remembered every request of a read is a ranged GET. obstore reads a
+    shard index, a suffix of the shard, in one GET too; opendal has no suffix range, so the
+    HTTP store still asks the size before an index.
+    """
+    url, expected, server = served
+    arr = _open(kind, url)
+    server.heads.clear()
+    np.testing.assert_array_equal(arr.oindex[ROWS, COLS], expected[ROWS][:, COLS])
+    if kind == "obstore":
+        assert server.heads == [], f"HEAD before a GET: {server.heads}"
+
+    server.heads.clear()
+    server.ranges.clear()
+    np.testing.assert_array_equal(arr.oindex[ROWS, COLS], expected[ROWS][:, COLS])
+    assert server.ranges, "no ranged GET reached the server"
+    assert server.heads == [], f"HEAD before a ranged GET: {server.heads}"
 
 
 @pytest.mark.parametrize("kind", ["http", "obstore"])
@@ -151,7 +174,7 @@ def test_a_range_error_partway_through_a_read(
     The failure must reach the caller, the requests still out must give back their permits
     and buffers, and the array must go on reading the shards that are intact.
     """
-    url, expected, _ = served
+    url, expected, _server = served
     arr = _open(kind, url)
     np.testing.assert_array_equal(arr.oindex[ROWS, COLS], expected[ROWS][:, COLS])
 

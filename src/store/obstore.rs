@@ -7,13 +7,13 @@
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use object_store::{ObjectStore, path::Path};
+use object_store::{GetOptions, GetRange, ObjectStore, path::Path};
 use pyo3::PyErr;
 use zarrs::storage::{
     AsyncMaybeBytesIterator, AsyncReadableStorageTraits, AsyncWritableStorageTraits, CowBytes,
     MaybeBytes, OffsetBytesIterator, StorageError, StoreKey, StorePrefix,
     async_store_set_partial_many,
-    byte_range::{ByteRangeIterator, InvalidByteRangeError},
+    byte_range::{ByteRange, ByteRangeIterator, InvalidByteRangeError},
     storage_adapter::async_to_sync::AsyncToSyncStorageAdapter,
 };
 
@@ -51,6 +51,55 @@ impl TryInto<ReadableWritableStorage> for &ObStoreConfig {
 
 struct AsyncObjectStore(Arc<dyn ObjectStore>);
 
+impl AsyncObjectStore {
+    /// One open or suffix range in a single GET: a whole value from 0, the rest from an
+    /// offset, or the last `n` bytes, as a shard index at the end is read.
+    async fn get_one_unbounded<'a>(
+        &self,
+        path: &Path,
+        range: ByteRange,
+    ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
+        let (get_range, want) = match range {
+            // A whole value: no Range header, so an empty value reads as empty, not as a 416.
+            ByteRange::FromStart(0, None) => (None, None),
+            ByteRange::FromStart(start, None) => (Some(GetRange::Offset(start)), None),
+            ByteRange::Suffix(len) if len > 0 => (Some(GetRange::Suffix(len)), Some(len)),
+            // Bounded, or an empty suffix, which a store refuses: resolve against the size.
+            _ => {
+                let Some(size) = self.size_key_path(path).await? else {
+                    return Ok(None);
+                };
+                let range = range
+                    .checked_range(size)
+                    .ok_or_else(|| StorageError::from(InvalidByteRangeError::new(range, size)))?;
+                let Some(bytes) = not_found_is_none(self.0.get_range(path, range).await)? else {
+                    return Ok(None);
+                };
+                return Ok(Some(stream::iter([Ok(bytes)]).boxed()));
+            }
+        };
+        let options = GetOptions {
+            range: get_range,
+            ..GetOptions::default()
+        };
+        let Some(got) = not_found_is_none(self.0.get_opts(path, options).await)? else {
+            return Ok(None);
+        };
+        let size = got.meta.size;
+        let bytes = got.bytes().await.map_err(other)?;
+        // A suffix longer than the value comes back as the whole value: refuse it, as the
+        // size check did.
+        if want.is_some_and(|want| want != bytes.len() as u64) {
+            return Err(InvalidByteRangeError::new(range, size).into());
+        }
+        Ok(Some(stream::iter([Ok(bytes)]).boxed()))
+    }
+
+    async fn size_key_path(&self, path: &Path) -> Result<Option<u64>, StorageError> {
+        Ok(not_found_is_none(self.0.head(path).await)?.map(|meta| meta.size))
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)] // used as `map_err(other)`
 fn other(err: object_store::Error) -> StorageError {
     StorageError::Other(err.to_string())
@@ -78,19 +127,35 @@ impl AsyncReadableStorageTraits for AsyncObjectStore {
         key: &StoreKey,
         byte_ranges: ByteRangeIterator<'a>,
     ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
-        let Some(size) = self.size_key(key).await? else {
-            return Ok(None);
+        let path = Path::from(key.as_str());
+        let byte_ranges: Vec<ByteRange> = byte_ranges.collect();
+        // The value's size is asked for (a HEAD) only when a range needs it: a bounded range
+        // says where it is, and a lone open or suffix range is the GET's own to resolve.
+        let ranges = match &byte_ranges[..] {
+            [] => None,
+            [range] if !range.is_bounded() => {
+                return self.get_one_unbounded(&path, *range).await;
+            }
+            ranges => super::bounded_ranges(ranges),
         };
-        let ranges = byte_ranges
-            .map(|range| {
-                range
-                    .checked_range(size)
-                    .ok_or_else(|| InvalidByteRangeError::new(range, size).into())
-            })
-            .collect::<Result<Vec<_>, StorageError>>()?;
-        let Some(parts) =
-            not_found_is_none(self.0.get_ranges(&Path::from(key.as_str()), &ranges).await)?
-        else {
+        let ranges = if let Some(ranges) = ranges {
+            ranges
+        } else {
+            let Some(size) = self.size_key(key).await? else {
+                return Ok(None);
+            };
+            byte_ranges
+                .into_iter()
+                .map(|range| {
+                    range
+                        .checked_range(size)
+                        .ok_or_else(|| InvalidByteRangeError::new(range, size).into())
+                })
+                .collect::<Result<Vec<_>, StorageError>>()?
+        };
+        // A missing value is a 404 on the GET itself; a range past its end is an error from
+        // the store, or bytes short of the range, which the check below refuses.
+        let Some(parts) = not_found_is_none(self.0.get_ranges(&path, &ranges).await)? else {
             return Ok(None);
         };
         let parts = std::iter::zip(ranges, parts).map(|(range, bytes)| {
@@ -108,7 +173,7 @@ impl AsyncReadableStorageTraits for AsyncObjectStore {
     }
 
     async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
-        Ok(not_found_is_none(self.0.head(&Path::from(key.as_str())).await)?.map(|meta| meta.size))
+        self.size_key_path(&Path::from(key.as_str())).await
     }
 
     fn supports_get_partial(&self) -> bool {

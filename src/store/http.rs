@@ -12,7 +12,7 @@ use zarrs::storage::{
     AsyncMaybeBytesIterator, AsyncReadableStorageTraits, AsyncWritableStorageTraits, CowBytes,
     MaybeBytes, OffsetBytesIterator, StorageError, StoreKey, StorePrefix,
     async_store_set_partial_many,
-    byte_range::{ByteRangeIterator, InvalidByteRangeError},
+    byte_range::{ByteRange, ByteRangeIterator, InvalidByteRangeError},
     storage_adapter::async_to_sync::AsyncToSyncStorageAdapter,
 };
 
@@ -97,21 +97,45 @@ impl AsyncReadableStorageTraits for AsyncOpendalStore {
         key: &StoreKey,
         byte_ranges: ByteRangeIterator<'a>,
     ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
-        let (size, reader) = futures::join!(self.size_key(key), self.0.reader(key.as_str()));
-        let (Some(size), Some(reader)) = (size?, not_found_is_none(reader)?) else {
+        let byte_ranges: Vec<ByteRange> = byte_ranges.collect();
+        // Bounded ranges need no size, so no HEAD: a missing value is a 404 on the GET. opendal
+        // has no suffix range, so a suffix or open range still asks for the size first.
+        let (ranges, reader) = if let Some(ranges) = super::bounded_ranges(&byte_ranges) {
+            let Some(reader) = not_found_is_none(self.0.reader(key.as_str()).await)? else {
+                return Ok(None);
+            };
+            (ranges, reader)
+        } else {
+            let (size, reader) = futures::join!(self.size_key(key), self.0.reader(key.as_str()));
+            let (Some(size), Some(reader)) = (size?, not_found_is_none(reader)?) else {
+                return Ok(None);
+            };
+            let ranges = byte_ranges
+                .into_iter()
+                .map(|range| {
+                    range
+                        .checked_range(size)
+                        .ok_or_else(|| InvalidByteRangeError::new(range, size).into())
+                })
+                .collect::<Result<Vec<_>, StorageError>>()?;
+            (ranges, reader)
+        };
+        let Some(parts) = not_found_is_none(reader.fetch(ranges.clone()).await)? else {
             return Ok(None);
         };
-        let ranges = byte_ranges
-            .map(|range| {
-                range
-                    .checked_range(size)
-                    .ok_or_else(|| InvalidByteRangeError::new(range, size).into())
-            })
-            .collect::<Result<Vec<_>, StorageError>>()?;
-        let parts = reader.fetch(ranges).await.map_err(other)?;
-        Ok(Some(
-            stream::iter(parts.into_iter().map(|buf| Ok(buf.to_bytes()))).boxed(),
-        ))
+        // A range past the end of the value comes back short or as an error: refuse short.
+        let parts = std::iter::zip(ranges, parts).map(|(range, buf)| {
+            let expected = range.end - range.start;
+            if expected == buf.len() as u64 {
+                Ok(buf.to_bytes())
+            } else {
+                Err(StorageError::Other(format!(
+                    "expected {expected} bytes, got {}",
+                    buf.len()
+                )))
+            }
+        });
+        Ok(Some(stream::iter(parts).boxed()))
     }
 
     async fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
