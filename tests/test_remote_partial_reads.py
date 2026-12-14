@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zarr
+from zarr.codecs import BytesCodec, ShardingCodec
 from zarr.storage import FsspecStore, ObjectStore
 
 from zarrs._internal import (
@@ -141,6 +142,54 @@ def _open(kind: str, url: str) -> zarr.Array:
 def test_partial_reads(served, kind: str) -> None:
     url, expected, server = served
     _check(_open(kind, url), expected, server.ranges)
+
+
+@pytest.mark.parametrize("kind", ["http", "obstore"])
+def test_an_index_read_error_reaches_the_caller(
+    served, tmp_path: Path, kind: str
+) -> None:
+    """Shard indexes are read as requests too: a shard too short for its index fails the
+    read, names the shard, and gives every permit back."""
+    url, expected, _server = served
+    (tmp_path / "a.zarr" / "c" / "0" / "0").write_bytes(b"short")
+    arr = _open(kind, url)
+    with pytest.raises(Exception, match=r"c/0/0"):
+        arr.oindex[ROWS, COLS]
+    _assert_settled()
+    np.testing.assert_array_equal(arr[8:, :], expected[8:, :])
+    _assert_settled()
+
+
+@pytest.mark.parametrize("kind", ["http", "obstore"])
+def test_nested_shards(tmp_path: Path, kind: str) -> None:
+    """The outer index comes from a request read ahead; inner indexes still read through the
+    store, by range, from the same shard."""
+    values = np.arange(64 * 48, dtype="f4").reshape(64, 48)
+    z = zarr.create_array(
+        tmp_path / "n.zarr",
+        shape=values.shape,
+        chunks=(32, 48),
+        dtype="f4",
+        compressors=None,
+        serializer=ShardingCodec(
+            chunk_shape=(16, 48),
+            codecs=[ShardingCodec(chunk_shape=(4, 48), codecs=[BytesCodec()])],
+        ),
+    )
+    z[:] = values
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), partial(RangeHandler, directory=str(tmp_path))
+    )
+    server.ranges, server.heads = [], []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        arr = _open(kind, f"http://127.0.0.1:{server.server_port}/n.zarr")
+        rows = np.array([1, 17, 18, 40, 63])
+        np.testing.assert_array_equal(arr.oindex[rows, 3:40], values[rows, 3:40])
+        np.testing.assert_array_equal(arr[:], values)
+        _assert_settled()
+    finally:
+        server.shutdown()
 
 
 @pytest.mark.parametrize("kind", ["http", "obstore"])

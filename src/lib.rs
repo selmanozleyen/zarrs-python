@@ -33,6 +33,7 @@ mod concurrency;
 mod fork;
 mod pool;
 mod read_decode;
+mod read_index;
 mod runtime;
 mod shard_index;
 mod store;

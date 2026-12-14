@@ -170,12 +170,15 @@ impl CodecPipelineImpl {
         };
 
         prove_boxes(items, decode_shape, output.len(), element_size)?;
-        let located = self.locate_chunks(items, &ctx, read_pool)?;
         // An async store's readers are requests in flight, not read threads.
         let futures = self
             .async_store
             .as_ref()
             .map(|store| (store, in_flight(config.read_in_flight)));
+        let index_reads = futures
+            .as_ref()
+            .map(|(store, (_, permits))| (*store, &**permits));
+        let located = self.locate_chunks(items, &ctx, read_pool, index_reads)?;
         let readers = futures
             .as_ref()
             .map_or(read_pool.width(), |(_, (width, _))| *width);
@@ -348,10 +351,11 @@ impl CodecPipelineImpl {
         items: &'a [ReadItem],
         ctx: &JobContext<'_>,
         read_pool: &QueuePool,
+        index_reads: Option<(&AsyncReadableStorage, &Semaphore)>,
     ) -> PyResult<Vec<(&'a ReadItem, Option<Extent>)>> {
         let mut decoders = IndexCache::new();
         if ctx.shard.depth() > 0 {
-            self.prefetch_indexes(items, ctx, read_pool, &mut decoders)?;
+            self.prefetch_indexes(items, ctx, read_pool, index_reads, &mut decoders)?;
         }
         items
             .iter()
@@ -360,12 +364,14 @@ impl CodecPipelineImpl {
     }
 
     /// Build every outermost shard index the call needs and the array has not cached, in
-    /// parallel, into `decoders`.
+    /// parallel, into `decoders`: on the read pool, or for an async store as requests under
+    /// its permits.
     fn prefetch_indexes(
         &self,
         items: &[ReadItem],
         ctx: &JobContext<'_>,
         read_pool: &QueuePool,
+        index_reads: Option<(&AsyncReadableStorage, &Semaphore)>,
         decoders: &mut IndexCache,
     ) -> PyResult<()> {
         let mut missing: Vec<&ReadItem> = Vec::new();
@@ -385,6 +391,11 @@ impl CodecPipelineImpl {
                     missing.push(item);
                 }
             }
+        }
+        if let Some((store, permits)) = index_reads
+            && !missing.is_empty()
+        {
+            return self.read_indexes_async(&missing, ctx, store, permits, decoders);
         }
         if missing.len() < 2 {
             return Ok(());
@@ -414,6 +425,78 @@ impl CodecPipelineImpl {
         });
         for (key, decoder) in built.into_inner().expect("index slot poisoned") {
             let decoder = decoder?;
+            self.index_decoder(decoders, key, &[], || Ok(decoder))?;
+        }
+        Ok(())
+    }
+
+    /// `prefetch_indexes` for an async store: every shard's index read as a request under the
+    /// permits, on this thread, then each decoder built over its bytes in memory.
+    fn read_indexes_async(
+        &self,
+        missing: &[&ReadItem],
+        ctx: &JobContext<'_>,
+        store: &AsyncReadableStorage,
+        permits: &Semaphore,
+        decoders: &mut IndexCache,
+    ) -> PyResult<()> {
+        let level_decoder = |item: &ReadItem, input: Arc<dyn SyncBytesPartialDecoderTraits>| {
+            ctx.shard.level_decoder(
+                0,
+                input,
+                item.layout.shard_shape.clone(),
+                &self.codec_options,
+                &ctx.resources,
+            )
+        };
+        // Where the index sits depends only on the shard shape; asking costs no read.
+        let mut ranges: Vec<(zarrs::array::ChunkShape, ByteRange)> = Vec::new();
+        let mut range_of = |item: &ReadItem| -> PyResult<ByteRange> {
+            let shape = &item.layout.shard_shape;
+            if let Some((_, range)) = ranges.iter().find(|(s, _)| s == shape) {
+                return Ok(*range);
+            }
+            let asked = Arc::new(crate::read_index::IndexRange::default());
+            level_decoder(item, asked.clone())?;
+            let range = asked.take().ok_or_else(|| {
+                PyRuntimeError::new_err(format!(
+                    "{}: the shard index decoder read no index",
+                    item.layout.key
+                ))
+            })?;
+            ranges.push((shape.clone(), range));
+            Ok(range)
+        };
+        let wanted: Vec<ByteRange> = missing
+            .iter()
+            .map(|item| range_of(item))
+            .collect::<PyResult<_>>()?;
+
+        let read = missing
+            .iter()
+            .zip(&wanted)
+            .map(|(item, &range)| async move {
+                let _permit = permits.acquire().await.map_err(|e| e.to_string())?;
+                let start = std::time::Instant::now();
+                let got = store
+                    .get_partial(&item.layout.key, range)
+                    .await
+                    .map_err(|e| e.to_string());
+                add_since(&READ_ASYNC_NS, start);
+                got
+            });
+        let read = crate::runtime::handle().block_on(futures::future::join_all(read));
+
+        for ((item, range), got) in missing.iter().zip(wanted).zip(read) {
+            let key = &item.layout.key;
+            let bytes =
+                got.map_err(|e| PyRuntimeError::new_err(format!("read {key} index failed: {e}")))?;
+            let input = Arc::new(crate::read_index::ReadIndex::new(
+                range,
+                bytes,
+                key_partial_decoder(&self.readable_store, key),
+            ));
+            let decoder = level_decoder(item, input)?;
             self.index_decoder(decoders, key, &[], || Ok(decoder))?;
         }
         Ok(())
