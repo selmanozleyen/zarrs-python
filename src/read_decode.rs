@@ -5,6 +5,8 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::{PyResult, Python};
 use unsafe_cell_slice::UnsafeCellSlice;
@@ -20,6 +22,8 @@ use crate::CodecPipelineImpl;
 use crate::chunk_item::ReadItem;
 use crate::pool::{Batch, QueuePool, batch, cores, default_widths, keep_first};
 use crate::shard_index::{ShardDecoder, ShardInfo};
+use crate::store::AsyncReadableStorage;
+use tokio::sync::Semaphore;
 use zarrs::array::codec::api::ByteIntervalPartialDecoder;
 
 use crate::utils::{PyCodecErrExt as _, PyErrExt as _, key_partial_decoder};
@@ -55,6 +59,8 @@ struct ReadAhead {
     limit: usize,
     held: Mutex<usize>,
     freed: std::sync::Condvar,
+    /// `freed` for the async reader, which waits on landed reads and freed bytes at once.
+    freed_async: tokio::sync::Notify,
 }
 
 impl ReadAhead {
@@ -63,6 +69,7 @@ impl ReadAhead {
             limit: limit.max(1),
             held: Mutex::new(0),
             freed: std::sync::Condvar::new(),
+            freed_async: tokio::sync::Notify::new(),
         }
     }
 
@@ -80,6 +87,20 @@ impl ReadAhead {
             bytes: want,
         }
     }
+
+    /// `acquire` if there is room now, else `None`.
+    fn try_acquire(&self, want: usize) -> Option<Held<'_>> {
+        let want = want.min(self.limit);
+        let mut held = self.held.lock().expect("read-ahead poisoned");
+        if *held > 0 && *held + want > self.limit {
+            return None;
+        }
+        *held += want;
+        Some(Held {
+            ahead: self,
+            bytes: want,
+        })
+    }
 }
 
 /// Read-ahead bytes held by one read and its decodes; given back on drop.
@@ -96,6 +117,8 @@ impl Drop for Held<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) -= self.bytes;
         self.ahead.freed.notify_all();
+        // Stored if nobody waits yet, so a release between `try_acquire` and the wait is kept.
+        self.ahead.freed_async.notify_one();
     }
 }
 
@@ -111,15 +134,15 @@ pub(crate) type IndexCache = HashMap<StoreKey, HashMap<Vec<u64>, Arc<ShardDecode
 type Extent = (u64, Option<u64>);
 
 impl CodecPipelineImpl {
-    /// Read and decode `items`: one read per shard (or a few MiB of it when there are fewer
-    /// shards than readers), one decode per inner chunk.
+    /// Read and decode `items`: one read per shard, on the read threads or, for an async store,
+    /// as requests under the in-flight permits; one decode per inner chunk.
     pub(crate) fn retrieve_chunk_units(
         &self,
         shard: &ShardInfo,
         items: &[ReadItem],
         output: UnsafeCellSlice<'_, u8>,
         (read_pool, decode_pool): &(Arc<QueuePool>, Arc<QueuePool>),
-        read_ahead_bytes: usize,
+        config: ReadConfig,
     ) -> PyResult<()> {
         let element_size = self.element_size()?;
         let Some(first) = items.first() else {
@@ -139,22 +162,36 @@ impl CodecPipelineImpl {
                 bytemuck::must_cast_slice(decode_shape).to_vec(),
             ),
             output,
-            read_ahead: ReadAhead::new(read_ahead_bytes),
+            read_ahead: ReadAhead::new(config.read_ahead_bytes),
         };
 
         prove_boxes(items, decode_shape, output.len(), element_size)?;
-        let located = self.locate_chunks(items, &ctx, read_pool)?;
+        // An async store's readers are requests in flight, not read threads.
+        let futures = self
+            .async_store
+            .as_ref()
+            .map(|store| (store, in_flight(config.read_in_flight)));
+        let index_reads = futures
+            .as_ref()
+            .map(|(store, (_, permits))| (*store, &**permits));
+        let located = self.locate_chunks(items, &ctx, read_pool, index_reads)?;
         let jobs = jobs(&located, &ctx)?;
 
         // One-unit jobs read and decode on a free decoder, saving the handoff. All or none: an
         // inline job waiting on read-ahead held by a queued decode could hold that decode's worker.
-        let inline =
-            jobs.iter().all(|job| job.units.len() == 1) && jobs.len() <= decode_pool.free();
+        let inline = futures.is_none()
+            && jobs.iter().all(|job| job.units.len() == 1)
+            && jobs.len() <= decode_pool.free();
 
         let failure: Mutex<Option<String>> = Mutex::new(None);
-        // Every job is queued at once and the pool widths are the only bound. A reader hands each
-        // chunk it read to the decode pool, and `batch` returns once both have run.
+        // Every job is queued at once, bounded by the pool widths (or, for an async store, by the
+        // request permits) and the read-ahead budget. A reader hands each chunk it read to the
+        // decode pool, and `batch` returns once both have run.
         batch(|b| {
+            if let Some((store, (_, permits))) = &futures {
+                read_async(jobs, store, permits, decode_pool, &b, &failure, &ctx);
+                return;
+            }
             for job in jobs {
                 let (failure, ctx, task_b) = (&failure, &ctx, b.clone());
                 let pool = if inline { &**decode_pool } else { &**read_pool };
@@ -298,10 +335,11 @@ impl CodecPipelineImpl {
         items: &'a [ReadItem],
         ctx: &JobContext<'_>,
         read_pool: &QueuePool,
+        index_reads: Option<(&AsyncReadableStorage, &Semaphore)>,
     ) -> PyResult<Vec<(&'a ReadItem, Option<Extent>)>> {
         let mut decoders = IndexCache::new();
         if ctx.shard.depth() > 0 {
-            self.prefetch_indexes(items, ctx, read_pool, &mut decoders)?;
+            self.prefetch_indexes(items, ctx, read_pool, index_reads, &mut decoders)?;
         }
         items
             .iter()
@@ -310,12 +348,14 @@ impl CodecPipelineImpl {
     }
 
     /// Build every outermost shard index the call needs and the array has not cached, in
-    /// parallel, into `decoders`.
+    /// parallel, into `decoders`: on the read pool, or for an async store as requests under
+    /// its permits.
     fn prefetch_indexes(
         &self,
         items: &[ReadItem],
         ctx: &JobContext<'_>,
         read_pool: &QueuePool,
+        index_reads: Option<(&AsyncReadableStorage, &Semaphore)>,
         decoders: &mut IndexCache,
     ) -> PyResult<()> {
         let mut missing: Vec<&ReadItem> = Vec::new();
@@ -335,6 +375,11 @@ impl CodecPipelineImpl {
                     missing.push(item);
                 }
             }
+        }
+        if let Some((store, permits)) = index_reads
+            && !missing.is_empty()
+        {
+            return self.read_indexes_async(&missing, ctx, store, permits, decoders);
         }
         if missing.len() < 2 {
             return Ok(());
@@ -364,6 +409,75 @@ impl CodecPipelineImpl {
         });
         for (key, decoder) in built.into_inner().expect("index slot poisoned") {
             let decoder = decoder?;
+            self.index_decoder(decoders, key, &[], || Ok(decoder))?;
+        }
+        Ok(())
+    }
+
+    /// `prefetch_indexes` for an async store: every shard's index read as a request under the
+    /// permits, on this thread, then each decoder built over its bytes in memory.
+    fn read_indexes_async(
+        &self,
+        missing: &[&ReadItem],
+        ctx: &JobContext<'_>,
+        store: &AsyncReadableStorage,
+        permits: &Semaphore,
+        decoders: &mut IndexCache,
+    ) -> PyResult<()> {
+        let level_decoder = |item: &ReadItem, input: Arc<dyn SyncBytesPartialDecoderTraits>| {
+            ctx.shard.level_decoder(
+                0,
+                input,
+                item.layout.shard_shape.clone(),
+                &self.codec_options,
+                &ctx.resources,
+            )
+        };
+        // Where the index sits depends only on the shard shape; asking costs no read.
+        let mut ranges: Vec<(zarrs::array::ChunkShape, ByteRange)> = Vec::new();
+        let mut range_of = |item: &ReadItem| -> PyResult<ByteRange> {
+            let shape = &item.layout.shard_shape;
+            if let Some((_, range)) = ranges.iter().find(|(s, _)| s == shape) {
+                return Ok(*range);
+            }
+            let asked = Arc::new(crate::read_index::IndexRange::default());
+            level_decoder(item, asked.clone())?;
+            let range = asked.take().ok_or_else(|| {
+                PyRuntimeError::new_err(format!(
+                    "{}: the shard index decoder read no index",
+                    item.layout.key
+                ))
+            })?;
+            ranges.push((shape.clone(), range));
+            Ok(range)
+        };
+        let wanted: Vec<ByteRange> = missing
+            .iter()
+            .map(|item| range_of(item))
+            .collect::<PyResult<_>>()?;
+
+        let read = missing
+            .iter()
+            .zip(&wanted)
+            .map(|(item, &range)| async move {
+                let _permit = permits.acquire().await.map_err(|e| e.to_string())?;
+                store
+                    .get_partial(&item.layout.key, range)
+                    .await
+                    .map_err(|e| e.to_string())
+            });
+        let read = crate::runtime::handle().block_on(futures::future::join_all(read));
+
+        for ((item, range), got) in missing.iter().zip(wanted).zip(read) {
+            let key = &item.layout.key;
+            let bytes =
+                got.map_err(|e| PyRuntimeError::new_err(format!("read {key} index failed: {e}")))?;
+            let input = Arc::new(crate::read_index::ReadIndex::new(
+                range,
+                bytes,
+                key_partial_decoder(&self.readable_store, key),
+            ));
+            let decoder = level_decoder(item, input)?;
             self.index_decoder(decoders, key, &[], || Ok(decoder))?;
         }
         Ok(())
@@ -575,6 +689,24 @@ fn pool(
     Ok(cell.get_or_init(|| built).clone())
 }
 
+static IN_FLIGHT: OnceLock<(usize, Arc<Semaphore>)> = OnceLock::new();
+
+/// `(width, permits)` for async-store reads, sized by the first such call and never resized,
+/// as the pools are.
+fn in_flight(width: usize) -> (usize, Arc<Semaphore>) {
+    IN_FLIGHT
+        .get_or_init(|| (width, Arc::new(Semaphore::new(width))))
+        .clone()
+}
+
+/// `(width, free permits)` of async-store reads, `None` before the first one.
+#[cfg(feature = "stats")]
+pub(crate) fn in_flight_now() -> Option<(usize, usize)> {
+    IN_FLIGHT
+        .get()
+        .map(|(width, permits)| (*width, permits.available_permits()))
+}
+
 #[cfg(any(test, feature = "stats"))]
 pub(crate) fn pool_sizes() -> (Option<usize>, Option<usize>) {
     (
@@ -588,17 +720,35 @@ pub(crate) fn check_workers_arrived(
     py: Python<'_>,
     config: ReadConfig,
     (io, dec): &(Arc<QueuePool>, Arc<QueuePool>),
+    async_store: bool,
 ) -> PyResult<()> {
-    for (limit, asked, knob) in [
-        (io.width(), config.read_workers, "read_workers"),
-        (dec.width(), config.decode_workers, "decode_workers"),
-    ] {
+    // Sizes the request permits on the first async-store call, as `pools` sized the pools.
+    let in_flight = async_store.then(|| {
+        (
+            in_flight(config.read_in_flight).0,
+            config.read_in_flight,
+            "read_in_flight",
+            "request permits",
+        )
+    });
+    for (limit, asked, knob, unit) in [
+        (io.width(), config.read_workers, "read_workers", "workers"),
+        (
+            dec.width(),
+            config.decode_workers,
+            "decode_workers",
+            "workers",
+        ),
+    ]
+    .into_iter()
+    .chain(in_flight)
+    {
         if asked == limit {
             continue;
         }
         let message = format!(
-            "codec_pipeline.{knob} = {asked} but this process built {limit} workers, \
-             so {limit} will be used. The pools are sized by the first call and cannot change."
+            "codec_pipeline.{knob} = {asked} but this process built {limit} {unit}, \
+             so {limit} will be used. They are sized by the first call and cannot change."
         );
         if config.strict {
             return Err(PyValueError::new_err(message));
@@ -613,8 +763,16 @@ pub(crate) struct ReadConfig {
     pub(crate) read_workers: usize,
     pub(crate) decode_workers: usize,
     pub(crate) read_ahead_bytes: usize,
+    /// Requests in flight at once to an async store (HTTP, obstore), over the process.
+    pub(crate) read_in_flight: usize,
     pub(crate) strict: bool,
 }
+
+/// The default requests in flight to an async store, over the process.
+// Measured on MinIO behind toxiproxy, 1024 sparse rows a read, 4 cores: at 50 ms 256
+// was as fast as 1024 and 4x faster than 64; at 5 ms 64 was best and 256 within 20%. Set
+// `codec_pipeline.read_in_flight` for a store far from that; it is sized once per process.
+pub(crate) const READ_IN_FLIGHT: usize = 256;
 
 impl ReadConfig {
     /// Zero or absent means the default for this machine.
@@ -622,6 +780,7 @@ impl ReadConfig {
         read_workers: Option<usize>,
         decode_workers: Option<usize>,
         read_ahead_bytes: Option<usize>,
+        read_in_flight: Option<usize>,
         strict: bool,
     ) -> Self {
         let (read, decode) = default_widths(cores());
@@ -631,6 +790,11 @@ impl ReadConfig {
             read_ahead_bytes: read_ahead_bytes
                 .filter(|n| *n > 0)
                 .unwrap_or(READ_AHEAD_BYTES),
+            // The semaphore's own ceiling: larger panics, and leaves the width unset for good.
+            read_in_flight: read_in_flight
+                .filter(|n| *n > 0)
+                .unwrap_or(READ_IN_FLIGHT)
+                .min(Semaphore::MAX_PERMITS),
             strict,
         }
     }
@@ -651,8 +815,93 @@ fn read_one<'env>(
     inline: bool,
 ) {
     let held = ctx.read_ahead.acquire(expected_bytes(&job, ctx));
-    let parts = match fetch(&job, ctx) {
-        Ok(Some(parts)) => parts,
+    let fetched = fetch(&job, ctx);
+    let Some(parts) = landed(&job, fetched, failure, ctx) else {
+        return;
+    };
+    if inline {
+        // Already on a decode worker, and `inline` means one unit: decode it here.
+        let result =
+            SCRATCH.with(|cell| decode_one(&job.units[0], &parts[0], ctx, &mut cell.borrow_mut()));
+        drop(held);
+        if let Err(e) = result {
+            keep_first(failure, format!("{}: {e}", job.key));
+        }
+        return;
+    }
+    decode_all(job, parts, held, dec, b, failure, ctx);
+}
+
+/// Every job's reads as futures polled on this thread, at most the semaphore's permits in
+/// flight over the process. Each job that lands goes to the decode pool as on the thread path,
+/// and decodes straight into the output: the output outlives this call, so no read or decode
+/// needs a `'static` copy.
+fn read_async<'env>(
+    jobs: Vec<Job<'env>>,
+    store: &'env AsyncReadableStorage,
+    permits: &'env Semaphore,
+    dec: &'env QueuePool,
+    b: &Batch,
+    failure: &'env Mutex<Option<String>>,
+    ctx: &'env JobContext<'_>,
+) {
+    let runtime = crate::runtime::handle();
+    let mut jobs = jobs.into_iter().peekable();
+    let mut in_flight = FuturesUnordered::new();
+    loop {
+        // Start jobs while read-ahead has room; with none in flight, wait for decodes to free
+        // some. The permits, not this loop, bound the requests.
+        let mut waiting_for_room = false;
+        while let Some(job) = jobs.peek() {
+            let want = expected_bytes(job, ctx);
+            let held = if in_flight.is_empty() {
+                ctx.read_ahead.acquire(want)
+            } else if let Some(held) = ctx.read_ahead.try_acquire(want) {
+                held
+            } else {
+                waiting_for_room = true;
+                break;
+            };
+            let job = jobs.next().expect("peeked");
+            in_flight.push(async move {
+                let fetched = fetch_async(&job, store, permits).await;
+                (job, held, fetched)
+            });
+        }
+        // Wait for a read to land or, while a job waits for room, for decodes to free some:
+        // one slow request must not hold back every start behind it.
+        let next = runtime.block_on(async {
+            if !waiting_for_room {
+                return Some(in_flight.next().await);
+            }
+            let freed = std::pin::pin!(ctx.read_ahead.freed_async.notified());
+            match futures::future::select(in_flight.next(), freed).await {
+                futures::future::Either::Left((landed, _)) => Some(landed),
+                futures::future::Either::Right(((), _)) => None,
+            }
+        });
+        let Some((job, held, fetched)) = (match next {
+            None => continue,
+            Some(landed) => landed,
+        }) else {
+            break;
+        };
+        if let Some(parts) = landed(&job, fetched, failure, ctx) {
+            decode_all(job, parts, held, dec, b, failure, ctx);
+        }
+    }
+}
+
+/// A job's parts once read, or `None` after filling an absent unsharded chunk or keeping the
+/// error.
+fn landed(
+    job: &Job<'_>,
+    fetched: Result<Option<Vec<Vec<Bytes>>>, String>,
+    failure: &Mutex<Option<String>>,
+    ctx: &JobContext<'_>,
+) -> Option<Vec<Vec<Bytes>>> {
+    match fetched {
+        Ok(Some(parts)) => Some(parts),
         Ok(None) => {
             // An unsharded chunk may be missing; a chunk its shard index names may not.
             let filled = if ctx.shard.depth() == 0 {
@@ -663,29 +912,29 @@ fn read_one<'env>(
             } else {
                 Err("vanished between index and read".to_string())
             };
-            drop(held);
             if let Err(e) = filled {
                 keep_first(failure, format!("{}: {e}", job.key));
             }
-            return;
+            None
         }
         Err(e) => {
-            drop(held);
             keep_first(failure, format!("read {} failed: {e}", job.key));
-            return;
+            None
         }
-    };
-    let key = job.key;
-    if inline {
-        // Already on a decode worker, and `inline` means one unit: decode it here.
-        let result =
-            SCRATCH.with(|cell| decode_one(&job.units[0], &parts[0], ctx, &mut cell.borrow_mut()));
-        drop(held);
-        if let Err(e) = result {
-            keep_first(failure, format!("{key}: {e}"));
-        }
-        return;
     }
+}
+
+/// One decode per unit of a job that was read, on the decode pool.
+fn decode_all<'env>(
+    job: Job<'env>,
+    parts: Vec<Vec<Bytes>>,
+    held: Held<'env>,
+    dec: &'env QueuePool,
+    b: &Batch,
+    failure: &'env Mutex<Option<String>>,
+    ctx: &'env JobContext<'_>,
+) {
+    let key = job.key;
     // The last decode of the job to finish, or to panic, gives its read-ahead back.
     let held = Arc::new(held);
     for (unit, parts) in job.units.into_iter().zip(parts) {
@@ -704,10 +953,52 @@ fn read_one<'env>(
     }
 }
 
-/// Every unit's ranges, adjacent ones merged; per
-/// unit, its ranges' bytes, sliced without a copy. `None` if the value is absent.
+/// Every unit's ranges, adjacent ones merged; per unit, its ranges' bytes, sliced without a
+/// copy. `None` if the value is absent.
 fn fetch(job: &Job<'_>, ctx: &JobContext<'_>) -> Result<Option<Vec<Vec<Bytes>>>, String> {
-    // A whole-value range is alone in its job.
+    let merged = merged_ranges(job);
+    let mut blocks = Vec::with_capacity(merged.len());
+    for &(at, len) in &merged {
+        let store = &ctx.pipeline.readable_store;
+        let block = if at == 0 && len.is_none() {
+            store.get(job.key)
+        } else {
+            store.get_partial(job.key, ByteRange::FromStart(at, len))
+        }
+        .map_err(|e| e.to_string())?;
+        let Some(block) = block else {
+            return Ok(None);
+        };
+        blocks.push(block);
+    }
+    slice_parts(job, &merged, &blocks).map(Some)
+}
+
+/// `fetch` on an async store: the merged ranges are read concurrently, each holding a permit
+/// while its request is out. A failed range drops the others.
+async fn fetch_async(
+    job: &Job<'_>,
+    store: &AsyncReadableStorage,
+    permits: &Semaphore,
+) -> Result<Option<Vec<Vec<Bytes>>>, String> {
+    let merged = merged_ranges(job);
+    let blocks = futures::future::try_join_all(merged.iter().map(|&(at, len)| async move {
+        let _permit = permits.acquire().await.map_err(|e| e.to_string())?;
+        store
+            .get_partial(job.key, ByteRange::FromStart(at, len))
+            .await
+            .map_err(|e| e.to_string())
+    }))
+    .await?;
+    let Some(blocks) = blocks.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    slice_parts(job, &merged, &blocks).map(Some)
+}
+
+/// A job's ranges in file order, touching ones folded together. A whole-value range is alone
+/// in its job.
+fn merged_ranges(job: &Job<'_>) -> Vec<Extent> {
     let mut merged: Vec<Extent> = job
         .units
         .iter()
@@ -725,20 +1016,15 @@ fn fetch(job: &Job<'_>, ctx: &JobContext<'_>) -> Result<Option<Vec<Vec<Bytes>>>,
             _ => false,
         }
     });
-    let mut blocks = Vec::with_capacity(merged.len());
-    for &(at, len) in &merged {
-        let store = &ctx.pipeline.readable_store;
-        let block = if at == 0 && len.is_none() {
-            store.get(job.key)
-        } else {
-            store.get_partial(job.key, ByteRange::FromStart(at, len))
-        }
-        .map_err(|e| e.to_string())?;
-        let Some(block) = block else {
-            return Ok(None);
-        };
-        blocks.push(block);
-    }
+    merged
+}
+
+/// Per unit, its ranges' bytes, sliced out of the merged blocks without a copy.
+fn slice_parts(
+    job: &Job<'_>,
+    merged: &[Extent],
+    blocks: &[Bytes],
+) -> Result<Vec<Vec<Bytes>>, String> {
     // Each unit's ranges come back in its own order, which is not file order.
     let mut parts: Vec<Vec<Bytes>> = job
         .units
@@ -763,7 +1049,7 @@ fn fetch(job: &Job<'_>, ctx: &JobContext<'_>) -> Result<Option<Vec<Vec<Bytes>>>,
             parts[u].push(block.slice(from..to));
         }
     }
-    Ok(Some(parts))
+    Ok(parts)
 }
 
 /// What a read will hold until decoded: its byte ranges, or the decoded size when the range is
@@ -942,6 +1228,46 @@ mod tests {
         );
     }
 
+    /// Freed bytes wake the async reader even when the release comes before it waits.
+    #[test]
+    fn a_release_wakes_the_async_reader_waiting_or_not() {
+        let ahead = ReadAhead::new(10);
+        drop(ahead.acquire(10));
+        // A stored wake makes the wait ready on its first poll.
+        let woke = futures::FutureExt::now_or_never(ahead.freed_async.notified());
+        assert!(woke.is_some(), "a release before the wait was lost");
+    }
+
+    /// A width past the semaphore's ceiling is clamped, not a panic that leaves it unset.
+    #[test]
+    fn read_in_flight_is_clamped_to_what_a_semaphore_holds() {
+        let config = ReadConfig::from_call(None, None, None, Some(usize::MAX), false);
+        assert_eq!(config.read_in_flight, Semaphore::MAX_PERMITS);
+        let config = ReadConfig::from_call(None, None, None, Some(0), false);
+        assert_eq!(
+            config.read_in_flight, READ_IN_FLIGHT,
+            "zero means the default"
+        );
+    }
+
+    /// The async reader's non-blocking take: the same room rule as `acquire`, answered now.
+    #[test]
+    fn try_acquire_takes_only_what_fits_now() {
+        let ahead = ReadAhead::new(10);
+        let first = ahead.try_acquire(6).expect("an empty budget has room");
+        assert!(
+            ahead.try_acquire(6).is_none(),
+            "6 more do not fit beside 6 of 10"
+        );
+        let second = ahead.try_acquire(4).expect("4 more fit exactly");
+        drop((first, second));
+        assert_eq!(
+            ahead.try_acquire(25).map(|h| h.bytes),
+            Some(10),
+            "with nothing held an oversized job still starts, holding the whole budget"
+        );
+    }
+
     /// A decode that panics still gives its job's read-ahead back, so the readers waiting on
     /// it run and the panic reaches the caller instead of a hang.
     #[test]
@@ -972,7 +1298,7 @@ mod tests {
     fn the_io_pool_is_wider_than_the_cpu_pool_and_both_report_what_they_built() {
         Python::initialize();
         Python::attach(|py| {
-            let config = ReadConfig::from_call(None, None, None, true);
+            let config = ReadConfig::from_call(None, None, None, None, true);
             let (io, cpu) = pools(py, config).expect("the pools must be buildable");
             assert_eq!(
                 (io.width(), cpu.width()),
@@ -987,7 +1313,7 @@ mod tests {
             assert!(io.width() > cpu.width());
 
             // A later call naming a different width is answered by the pool that exists.
-            let narrower = ReadConfig::from_call(Some(1), Some(1), None, false);
+            let narrower = ReadConfig::from_call(Some(1), Some(1), None, None, false);
             let (io2, cpu2) = pools(py, narrower).expect("already built");
             assert_eq!(io2.width(), io.width());
             assert_eq!(cpu2.width(), cpu.width());
