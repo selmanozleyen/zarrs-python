@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from importlib.util import find_spec
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -11,15 +11,25 @@ import zarr
 from zarr import config
 from zarr.storage import FsspecStore, LocalStore, MemoryStore, ZipStore
 
+import zarrs._internal
 from zarrs._internal import CodecPipelineImpl
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from pathlib import Path
-    from typing import Any, Literal
+    from typing import Literal
 
     from zarr.abc.store import Store
     from zarr.core.common import MemoryOrder
+
+
+def stats(name: str) -> Any:
+    """`zarrs._internal.<name>`, a counter read-back that the `stats` build feature compiles in,
+    or skip the test: a build without the feature keeps no counters."""
+    read_back = getattr(zarrs._internal, name, None)
+    if read_back is None:
+        pytest.skip(f"zarrs was built without the `stats` feature, so it has no {name}")
+    return read_back
 
 
 @dataclass

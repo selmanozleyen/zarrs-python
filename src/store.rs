@@ -6,7 +6,9 @@ use pyo3::{
     types::{PyAnyMethods, PyStringMethods, PyTypeMethods},
 };
 use pyo3_object_store::PyExternalObjectStore;
-use zarrs::storage::SyncReadableWritableStorage as ReadableWritableStorage;
+use zarrs::storage::{
+    AsyncReadableStorageTraits, SyncReadableWritableStorage as ReadableWritableStorage,
+};
 
 mod filesystem;
 mod http;
@@ -98,6 +100,43 @@ impl StoreConfig {
             StoreKind::Http(_config) => (),
             StoreKind::ObStore(_config) => (),
         }
+    }
+}
+
+/// Every range as `start..end`, if there is at least one and each is bounded and non-empty;
+/// `None` otherwise, so the caller resolves them against the value's size (a HEAD). Empty
+/// ranges take that path because object stores refuse a zero-length range request.
+pub(crate) fn bounded_ranges(
+    ranges: &[zarrs::storage::byte_range::ByteRange],
+) -> Option<Vec<std::ops::Range<u64>>> {
+    use zarrs::storage::byte_range::ByteRange;
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges
+        .iter()
+        .map(|range| match *range {
+            ByteRange::FromStart(start, Some(len)) if len > 0 => {
+                start.checked_add(len).map(|end| start..end)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A store whose reads are futures: the read stage keeps many in flight on a few threads.
+pub type AsyncReadableStorage = Arc<dyn AsyncReadableStorageTraits>;
+
+impl StoreConfig {
+    /// The store's async reads, for stores that are async underneath (HTTP and obstore).
+    // A store kind added later keeps thread reads until it says otherwise, so no exhaustive match.
+    #[allow(clippy::match_wildcard_for_single_variants)]
+    pub fn async_readable(&self) -> PyResult<Option<AsyncReadableStorage>> {
+        Ok(match &self.kind {
+            StoreKind::Http(config) => Some(config.async_store()?),
+            StoreKind::ObStore(config) => Some(config.async_store()),
+            _ => None,
+        })
     }
 }
 

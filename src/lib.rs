@@ -35,6 +35,7 @@ mod concurrency;
 mod fork;
 mod pool;
 mod read_decode;
+mod read_index;
 mod runtime;
 mod shard_index;
 mod store;
@@ -43,7 +44,7 @@ mod tests;
 mod utils;
 
 use crate::concurrency::ChunkConcurrentLimit;
-use crate::store::StoreConfig;
+use crate::store::{AsyncReadableStorage, StoreConfig};
 use crate::utils::{PyCodecErrExt, PyErrExt as _};
 
 // TODO: Use a OnceLock for store with get_or_try_init when stabilised?
@@ -53,6 +54,8 @@ pub(crate) struct CodecPipelineImpl {
     /// Read handle, deliberately the READ-ONLY type: `set`/`erase` are not in its interface,
     /// so the only way to reach a write is `writable()`.
     pub(crate) readable_store: ReadableStorage,
+    /// The same store's reads as futures, for stores that are async underneath.
+    pub(crate) async_store: Option<AsyncReadableStorage>,
     /// The writable handle -- `None` when zarr-python opened the store read-only. Same object
     /// as `readable_store`; the read-only case simply never keeps a writable view of it.
     pub(crate) writable_store: Option<ReadableWritableStorage>,
@@ -327,6 +330,7 @@ impl CodecPipelineImpl {
             (&store_config).try_into().map_py_err::<PyTypeError>()?;
         let writable_store = (!store_config.read_only).then(|| store.clone());
         let readable_store: ReadableStorage = store.readable();
+        let async_store = store_config.async_readable()?;
 
         let data_type =
             DataType::from_metadata(&metadata_v3.data_type).map_py_err::<PyTypeError>()?;
@@ -355,6 +359,7 @@ impl CodecPipelineImpl {
 
         Ok(Self {
             readable_store,
+            async_store,
             codec_chain,
             codec_options,
             chunk_concurrency_asked,
@@ -369,7 +374,7 @@ impl CodecPipelineImpl {
         })
     }
 
-    #[pyo3(signature = (chunk_items, value, read_workers=None, decode_workers=None, strict=false, read_ahead_bytes=None))]
+    #[pyo3(signature = (chunk_items, value, read_workers=None, decode_workers=None, strict=false, read_ahead_bytes=None, read_in_flight=None))]
     #[allow(clippy::too_many_arguments)]
     fn retrieve_chunk_items_and_apply_index(
         &self,
@@ -380,17 +385,19 @@ impl CodecPipelineImpl {
         decode_workers: Option<usize>,
         strict: bool,
         read_ahead_bytes: Option<usize>,
+        read_in_flight: Option<usize>,
     ) -> PyResult<()> {
         let items = chunk_items.as_slice();
         let config = read_decode::ReadConfig::from_call(
             read_workers,
             decode_workers,
             read_ahead_bytes,
+            read_in_flight,
             strict,
         );
         // Under the GIL, so two threads never both build a pool and leak the loser's threads.
         let pools = read_decode::pools(py, config)?;
-        read_decode::check_workers_arrived(py, config, &pools)?;
+        read_decode::check_workers_arrived(py, config, &pools, self.async_store.is_some())?;
         self.warn_read_ignores_chunk_concurrency(py)?;
         let shard = &self.shard;
         // Length-one axes do not move a byte: the read path adds them for dropped scalar axes.
@@ -407,9 +414,7 @@ impl CodecPipelineImpl {
             )));
         }
         let output = Self::nparray_to_unsafe_cell_slice(value, self.element_size()?)?;
-        py.detach(|| {
-            self.retrieve_chunk_units(shard, items, output, &pools, config.read_ahead_bytes)
-        })
+        py.detach(|| self.retrieve_chunk_units(shard, items, output, &pools, config))
     }
 
     fn store_chunks_with_indices(
@@ -526,6 +531,15 @@ fn pool_sizes() -> (Option<usize>, Option<usize>) {
     read_decode::pool_sizes()
 }
 
+/// `(width, free)` requests in flight to async stores (HTTP, obstore), `None` before the first
+/// such read. Free equals width between calls.
+#[cfg(feature = "stats")]
+#[gen_stub_pyfunction]
+#[pyfunction]
+fn read_in_flight() -> Option<(usize, usize)> {
+    read_decode::in_flight_now()
+}
+
 #[cfg(feature = "stats")]
 #[gen_stub_pyfunction]
 #[pyfunction]
@@ -551,6 +565,9 @@ pub mod _internal {
     #[cfg(feature = "stats")]
     #[pymodule_export]
     use super::pool_sizes;
+    #[cfg(feature = "stats")]
+    #[pymodule_export]
+    use super::read_in_flight;
     #[cfg(feature = "stats")]
     #[pymodule_export]
     use super::read_stats;
