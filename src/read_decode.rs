@@ -14,6 +14,7 @@ use zarrs::array::chunk_grid::api::iterators::ContiguousLinearisedIndices;
 use zarrs::array::{
     ArrayBytes, ArrayBytesFixedDisjointView, ArrayBytesTarget, ArraySubset,
     ArrayToBytesCodecDecodeIntoExt, CowBytes, Resources, SyncBytesPartialDecoderTraits,
+    ravel_indices,
 };
 use zarrs::storage::byte_range::ByteRange;
 use zarrs::storage::{Bytes, StoreKey};
@@ -134,8 +135,9 @@ pub(crate) type IndexCache = HashMap<StoreKey, HashMap<Vec<u64>, Arc<ShardDecode
 type Extent = (u64, Option<u64>);
 
 impl CodecPipelineImpl {
-    /// Read and decode `items`: one read per shard, on the read threads or, for an async store,
-    /// as requests under the in-flight permits; one decode per inner chunk.
+    /// Read and decode `items`: one read per shard (or a few MiB of it when there are fewer
+    /// shards than readers: read threads, or request permits for an async store), one decode
+    /// per inner chunk.
     pub(crate) fn retrieve_chunk_units(
         &self,
         shard: &ShardInfo,
@@ -175,7 +177,12 @@ impl CodecPipelineImpl {
             .as_ref()
             .map(|(store, (_, permits))| (*store, &**permits));
         let located = self.locate_chunks(items, &ctx, read_pool, index_reads)?;
-        let jobs = jobs(&located, &ctx)?;
+        let readers = futures
+            .as_ref()
+            .map_or(read_pool.width(), |(_, (width, _))| *width);
+        // Jobs come in output order; interleave them so the decoders running at once write
+        // far-apart parts of the output.
+        let jobs = spread(jobs(&located, &ctx, readers)?, decode_pool.width());
 
         // One-unit jobs read and decode on a free decoder, saving the handoff. All or none: an
         // inline job waiting on read-ahead held by a queued decode could hold that decode's worker.
@@ -484,6 +491,13 @@ impl CodecPipelineImpl {
     }
 }
 
+/// A read split from a shard never takes more of it than this.
+// Fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
+const JOB_BYTES: u64 = 4 << 20;
+/// Reads per reader a call aims for, so a small call still keeps every reader busy and its
+/// first decodes start early.
+const READS_PER_READER: u64 = 4;
+
 /// Read calls, the bytes they asked for, and the store reads they made.
 #[cfg(feature = "stats")]
 pub(crate) static READ_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -570,10 +584,37 @@ struct Job<'a> {
     units: Vec<Unit<'a>>,
 }
 
-/// Group the present decode units by store key and fill the output for absent chunks.
+/// `items` in the order `ways` workers would start them if each took one contiguous run, as
+/// rayon splits a range: the first of each run, then the second of each, and so on. Workers
+/// running at once then touch far-apart items, here far-apart parts of the output, rather
+/// than neighbours that share pages.
+fn spread<T>(items: Vec<T>, ways: usize) -> Vec<T> {
+    let n = items.len();
+    let ways = ways.clamp(1, n.max(1));
+    if ways == 1 {
+        return items;
+    }
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    let run = n.div_ceil(ways);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..run {
+        for w in 0..ways {
+            if let Some(slot) = slots.get_mut(w * run + i) {
+                out.extend(slot.take());
+            }
+        }
+    }
+    out
+}
+
+/// The decode units, then grouped into reads by store key: one read per shard when the call
+/// has at least as many shards as readers, else about `READS_PER_READER` reads per reader for
+/// the whole call, each at most `JOB_BYTES` and at least one unit. An absent chunk is filled
+/// here and needs no read.
 fn jobs<'a>(
     located: &[(&'a ReadItem, Option<Extent>)],
     ctx: &JobContext<'_>,
+    readers: usize,
 ) -> PyResult<Vec<Job<'a>>> {
     let mut units: Vec<(&'a StoreKey, Unit<'a>)> = Vec::with_capacity(located.len());
     let mut by_chunk: HashMap<(&StoreKey, u64), usize> = HashMap::new();
@@ -599,26 +640,51 @@ fn jobs<'a>(
 
     // A shard's units in file order, so adjacent chunks merge into one range.
     units.sort_by_key(|(key, unit)| (*key, unit.ranges.first().map(|r| r.0)));
-    count!(READ_CALLS, 1);
-    count!(
-        READ_BYTES,
-        units
+    let unit_bytes = |unit: &Unit<'_>| -> u64 {
+        unit.ranges
             .iter()
-            .flat_map(|(_, unit)| &unit.ranges)
-            .map(|(_, len)| len.unwrap_or(0))
-            .sum::<u64>()
-    );
+            .map(|(_, len)| len.unwrap_or(JOB_BYTES))
+            .sum()
+    };
+    let total: u64 = units.iter().map(|(_, unit)| unit_bytes(unit)).sum();
+    // Split a shard only so that no reader idles. With a shard per reader every reader already
+    // has a read, and each piece costs a read and a buffer that the decoders free on another
+    // thread: measured 7% of a whole-array read of 64 shards on 4 cores.
+    let shards = units.chunk_by(|a, b| a.0 == b.0).count();
+    let cut = if shards >= readers.max(1) {
+        u64::MAX
+    } else {
+        (total / (READS_PER_READER * readers.max(1) as u64)).clamp(1, JOB_BYTES)
+    };
     let mut jobs: Vec<Job<'a>> = Vec::new();
+    let mut bytes = 0u64;
     for (key, unit) in units {
+        let unit_bytes = unit_bytes(&unit);
         match jobs.last_mut() {
-            Some(job) if job.key == key => job.units.push(unit),
-            _ => jobs.push(Job {
-                key,
-                units: vec![unit],
-            }),
+            Some(job) if job.key == key && bytes + unit_bytes <= cut => {
+                bytes += unit_bytes;
+                job.units.push(unit);
+            }
+            _ => {
+                bytes = unit_bytes;
+                jobs.push(Job {
+                    key,
+                    units: vec![unit],
+                });
+            }
         }
     }
+    count!(READ_CALLS, 1);
+    count!(READ_BYTES, total);
     count!(READS, jobs.len() as u64);
+    // In output order, so that `spread` can then hand the workers far-apart parts of it.
+    jobs.sort_by_key(|job| {
+        job.units
+            .iter()
+            .flat_map(|u| &u.items)
+            .map(|i| output_offset(i))
+            .min()
+    });
     Ok(jobs)
 }
 
@@ -648,6 +714,15 @@ fn fill_boxes(item: &ReadItem, ctx: &JobContext<'_>) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Where an item's output starts, as a flat element offset. Orders jobs only.
+fn output_offset(item: &ReadItem) -> u64 {
+    let shape = bytemuck::must_cast_slice::<_, u64>(&item.layout.output_shape);
+    item.boxes
+        .first()
+        .and_then(|(_, out_box)| ravel_indices(out_box.start(), shape))
+        .unwrap_or(u64::MAX)
 }
 
 /// Shard indexes the call had already, the array had cached, and that were built.
@@ -1152,6 +1227,22 @@ fn decode_into(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spread_starts_each_worker_on_its_own_run() {
+        let order = super::spread((0..10).collect(), 4);
+        assert_eq!(
+            order,
+            vec![0, 3, 6, 9, 1, 4, 7, 2, 5, 8],
+            "runs of 3: 0..3, 3..6, 6..9, 9"
+        );
+        assert_eq!(
+            super::spread((0..3).collect::<Vec<u32>>(), 8),
+            vec![0, 1, 2],
+            "more ways than items"
+        );
+        assert_eq!(super::spread(Vec::<u32>::new(), 4), Vec::<u32>::new());
+    }
+
     use super::*;
 
     /// Boxes that overlap, or leave part of the output unwritten, are refused before any view
