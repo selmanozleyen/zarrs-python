@@ -1,7 +1,6 @@
 //! Reading and decoding the innermost chunks of one call, concurrently.
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-#[cfg(feature = "stats")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -192,9 +191,16 @@ impl CodecPipelineImpl {
         let readers = futures
             .as_ref()
             .map_or(read_pool.width(), |(_, (width, _))| *width);
+        // Small pieces keep every reader busy. Skip them only when every decoder is busy (calls
+        // running at once) and decodes, not reads, are the slower side.
+        let split_small = decode_pool.free() > 0
+            || reads_are_slower(readers, decode_pool.width(), futures.is_some());
         // Jobs come in output order; interleave them so the decoders running at once write
         // far-apart parts of the output.
-        let jobs = spread(jobs(&located, &ctx, readers)?, decode_pool.width());
+        let jobs = spread(
+            jobs(&located, &ctx, readers, split_small)?,
+            decode_pool.width(),
+        );
 
         // One-unit jobs read and decode on a free decoder, saving the handoff. All or none: an
         // inline job waiting on read-ahead held by a queued decode could hold that decode's worker.
@@ -480,10 +486,13 @@ impl CodecPipelineImpl {
             .zip(&wanted)
             .map(|(item, &range)| async move {
                 let _permit = permits.acquire().await.map_err(|e| e.to_string())?;
-                store
+                let start = std::time::Instant::now();
+                let got = store
                     .get_partial(&item.layout.key, range)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string());
+                add_since(&READ_ASYNC_NS, start);
+                got
             });
         let read = crate::runtime::handle().block_on(futures::future::join_all(read));
 
@@ -512,7 +521,8 @@ pub(crate) static CHUNK_UNITS: AtomicU64 = AtomicU64::new(0);
 // Fixed at 4 MiB, a Lustre RPC's size; measured off Lustre only.
 const JOB_BYTES: u64 = 4 << 20;
 /// Reads per reader a call aims for, so a small call still keeps every reader busy and its
-/// first decodes start early.
+/// first decodes start early. Calls running at once are seen only through idle decoders, and
+/// only matter while decodes, not reads, are the slower side.
 const READS_PER_READER: u64 = 4;
 
 /// Read calls, the bytes they asked for, and the store reads they made.
@@ -522,6 +532,41 @@ pub(crate) static READ_CALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static READ_BYTES: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "stats")]
 pub(crate) static READS: AtomicU64 = AtomicU64::new(0);
+/// Time spent in `fetch` and in `decode_one`, summed over threads.
+static READ_NS: AtomicU64 = AtomicU64::new(0);
+static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+/// Time async-store requests held their permits, summed over permits. Kept apart from
+/// `READ_NS`: a permit's time overlaps others on one thread, and its readers are permits.
+static READ_ASYNC_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the readers, per reader, have spent longer than the decoders: reads, not decodes,
+/// hold the call up, so a call keeps its small pieces even while every decoder is busy.
+/// `readers` are read threads, or permits for an async store, whose time is summed apart.
+// The times are summed since the first read: a process that moves to a different store of the
+// same kind keeps the old verdict until the new times outweigh it. Decay the sums if that matters.
+fn reads_are_slower(readers: usize, decoders: usize, async_store: bool) -> bool {
+    let read_ns = if async_store {
+        &READ_ASYNC_NS
+    } else {
+        &READ_NS
+    };
+    u128::from(read_ns.load(Ordering::Relaxed)) * decoders as u128
+        > u128::from(DECODE_NS.load(Ordering::Relaxed)) * readers as u128
+}
+
+/// `f`, with its time added to `total`.
+fn timed<T>(total: &AtomicU64, f: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let out = f();
+    add_since(total, start);
+    out
+}
+
+/// Add the time since `start` to `total`, in nanoseconds.
+fn add_since(total: &AtomicU64, start: std::time::Instant) {
+    let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    total.fetch_add(ns, Ordering::Relaxed);
+}
 
 /// Every output box of the call is inside one output, no two overlap, and together they hold
 /// exactly the output's elements: every byte is written exactly once. The views the jobs build
@@ -632,6 +677,7 @@ fn jobs<'a>(
     located: &[(&'a ReadItem, Option<Extent>)],
     ctx: &JobContext<'_>,
     readers: usize,
+    split_small: bool,
 ) -> PyResult<Vec<Job<'a>>> {
     let shape = ctx.whole_chunk.shape();
     let size = ctx.element_size as u64;
@@ -691,8 +737,12 @@ fn jobs<'a>(
     // has a read, and each piece costs a read and a buffer that the decoders free on another
     // thread: measured 7% of a whole-array read of 64 shards on 4 cores.
     let shards = units.chunk_by(|a, b| a.0 == b.0).count();
+    // Without `split_small`, small pieces only add reads and handoffs; pieces of `JOB_BYTES`
+    // still bound a read of a big shard.
     let cut = if shards >= readers.max(1) {
         u64::MAX
+    } else if !split_small {
+        JOB_BYTES
     } else {
         (total / (READS_PER_READER * readers.max(1) as u64)).clamp(1, JOB_BYTES)
     };
@@ -930,14 +980,15 @@ fn read_one<'env>(
     inline: bool,
 ) {
     let held = ctx.read_ahead.acquire(expected_bytes(&job, ctx));
-    let fetched = fetch(&job, ctx);
+    let fetched = timed(&READ_NS, || fetch(&job, ctx));
     let Some(parts) = landed(&job, fetched, failure, ctx) else {
         return;
     };
     if inline {
         // Already on a decode worker, and `inline` means one unit: decode it here.
-        let result =
-            SCRATCH.with(|cell| decode_one(&job.units[0], &parts[0], ctx, &mut cell.borrow_mut()));
+        let result = timed(&DECODE_NS, || {
+            SCRATCH.with(|cell| decode_one(&job.units[0], &parts[0], ctx, &mut cell.borrow_mut()))
+        });
         drop(held);
         if let Err(e) = result {
             keep_first(failure, format!("{}: {e}", job.key));
@@ -1058,8 +1109,9 @@ fn decode_all<'env>(
         // SAFETY: the unit and `failure` borrow from the caller of `batch`, which outlives it.
         unsafe {
             b.spawn(dec, move || {
-                let result =
-                    SCRATCH.with(|cell| decode_one(&unit, &parts, ctx, &mut cell.borrow_mut()));
+                let result = timed(&DECODE_NS, || {
+                    SCRATCH.with(|cell| decode_one(&unit, &parts, ctx, &mut cell.borrow_mut()))
+                });
                 drop(held);
                 if let Err(e) = result {
                     keep_first(failure, format!("{key}: {e}"));
@@ -1100,11 +1152,14 @@ async fn fetch_async(
     let merged = merged_ranges(job);
     let blocks = futures::future::try_join_all(merged.iter().map(|&(at, len)| async move {
         let _permit = permits.acquire().await.map_err(|e| e.to_string())?;
+        let start = std::time::Instant::now();
         let mut buf = new_buffer(len)?;
         let found = store
             .get_partial_into(job.key, ByteRange::FromStart(at, len), &mut buf.0)
             .await
             .map_err(|e| e.to_string());
+        // A permit's time counts as a reader's: readers here are permits.
+        add_since(&READ_ASYNC_NS, start);
         Ok::<_, String>(found?.then(|| Bytes::from_owner(buf)))
     }))
     .await?;
