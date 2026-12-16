@@ -552,6 +552,14 @@ fn read_in_flight() -> Option<(usize, usize)> {
     read_decode::in_flight_now()
 }
 
+/// Read buffers taken and not yet given back: zero between calls.
+#[cfg(feature = "stats")]
+#[gen_stub_pyfunction]
+#[pyfunction]
+fn read_buffers_out() -> u64 {
+    read_decode::READ_BUFFERS_OUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(feature = "stats")]
 #[gen_stub_pyfunction]
 #[pyfunction]
@@ -580,6 +588,9 @@ pub mod _internal {
     #[cfg(feature = "stats")]
     #[pymodule_export]
     use super::raw_path_stats;
+    #[cfg(feature = "stats")]
+    #[pymodule_export]
+    use super::read_buffers_out;
     #[cfg(feature = "stats")]
     #[pymodule_export]
     use super::read_in_flight;

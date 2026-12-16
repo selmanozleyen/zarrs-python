@@ -115,6 +115,8 @@ def _assert_settled() -> None:
     assert in_flight is not None, "the read did not take the async-store path"
     width, free = in_flight
     assert free == width, f"{width - free} of {width} request permits still held"
+    out = zarrs._internal.read_buffers_out()
+    assert out == 0, f"{out} read buffers not given back"
 
 
 def _open(kind: str, url: str) -> zarr.Array:
