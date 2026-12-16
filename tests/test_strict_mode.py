@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 import zarr
+from zarr.codecs import ShardingCodec, TransposeCodec, ZstdCodec
 from zarr.storage import StorePath
 
 from zarrs.pipeline import (
@@ -127,3 +128,24 @@ class TestStrictMode:
         # Contiguous array indexing should work
         indices = np.array([1, 2, 3])
         assert np.array_equal(arr[indices, 0], data[indices, 0])
+
+
+@pytest.mark.filterwarnings("ignore:Combining a `sharding_indexed` codec")
+@pytest.mark.parametrize(
+    "codecs",
+    [
+        [TransposeCodec(order=(1, 0)), ShardingCodec(chunk_shape=(4, 4))],
+        [ShardingCodec(chunk_shape=(4, 4)), ZstdCodec()],
+    ],
+    ids=["transpose-sharding", "sharding-zstd"],
+)
+def test_a_codec_beside_sharding_is_read_in_rust(tmp_path, codecs):
+    """The whole shard is the unit then; strict mode must not refuse it."""
+    data = np.arange(32 * 32, dtype="f8").reshape(32, 32)
+    arr = zarr.create(
+        store=tmp_path, shape=data.shape, chunks=(16, 16), dtype="f8", codecs=codecs
+    )
+    arr[:] = data
+    with zarr.config.set({"codec_pipeline.strict": True}):
+        strict = zarr.open_array(tmp_path, mode="r")
+        assert np.array_equal(strict[3:29, 5:27], data[3:29, 5:27])
