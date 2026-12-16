@@ -95,9 +95,6 @@ def served(tmp_path: Path):
 # Rows out of order within a shard and across shards; columns run into the missing shard.
 ROWS = np.array([9, 1, 6, 14, 3])
 COLS = slice(2, 13)
-# A span of rows across both shard rows: a basic slice, which zarrs serves (an integer-array
-# selection falls back to zarr-python until the next PR).
-SPAN = slice(1, 15)
 
 
 def _check(arr: zarr.Array, expected: np.ndarray, ranges: list) -> None:
@@ -154,7 +151,7 @@ def test_an_index_read_error_reaches_the_caller(
     (tmp_path / "a.zarr" / "c" / "0" / "0").write_bytes(b"short")
     arr = _open(kind, url)
     with pytest.raises(Exception, match=r"c/0/0"):
-        arr[SPAN, COLS]
+        arr.oindex[ROWS, COLS]
     _assert_settled()
     np.testing.assert_array_equal(arr[8:, :], expected[8:, :])
     _assert_settled()
@@ -212,13 +209,13 @@ def test_a_bounded_range_needs_no_head(served, kind: str) -> None:
     url, expected, server = served
     arr = _open(kind, url)
     server.heads.clear()
-    np.testing.assert_array_equal(arr[SPAN, COLS], expected[SPAN, COLS])
+    np.testing.assert_array_equal(arr.oindex[ROWS, COLS], expected[ROWS][:, COLS])
     if kind == "obstore":
         assert server.heads == [], f"HEAD before a GET: {server.heads}"
 
     server.heads.clear()
     server.ranges.clear()
-    np.testing.assert_array_equal(arr[SPAN, COLS], expected[SPAN, COLS])
+    np.testing.assert_array_equal(arr.oindex[ROWS, COLS], expected[ROWS][:, COLS])
     assert server.ranges, "no ranged GET reached the server"
     assert server.heads == [], f"HEAD before a ranged GET: {server.heads}"
 
@@ -237,7 +234,7 @@ def test_a_range_error_partway_through_a_read(
     cache_stats = getattr(zarrs._internal, "shard_index_cache_stats", None)
     url, expected, _server = served
     arr = _open(kind, url)
-    np.testing.assert_array_equal(arr[SPAN, COLS], expected[SPAN, COLS])
+    np.testing.assert_array_equal(arr.oindex[ROWS, COLS], expected[ROWS][:, COLS])
 
     shard = tmp_path / "a.zarr" / "c" / "0" / "0"
     data = shard.read_bytes()
@@ -246,7 +243,7 @@ def test_a_range_error_partway_through_a_read(
     if reset_cache is not None:
         reset_cache()
     with pytest.raises(Exception, match=r"c/0/0"):
-        arr[SPAN, COLS]
+        arr.oindex[ROWS, COLS]
     assert cache_stats is None or cache_stats()[1] > 0, (
         "the index was read again, so no data range was asked past the cut"
     )

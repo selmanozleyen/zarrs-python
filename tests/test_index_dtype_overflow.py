@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
+import zarr
 
 from zarrs.utils import (
     DiscontiguousArrayError,
@@ -9,8 +12,26 @@ from zarrs.utils import (
     make_slice_selection,
 )
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+# No fallback, so an unserved selection raises.
+STRICT = {
+    "codec_pipeline.path": "zarrs.ZarrsCodecPipeline",
+    "codec_pipeline.strict": True,
+}
 # uint8 arrives as int64; uint64 alone arrives as float64. uint16/uint32 are uint8's path.
 UNSIGNED = ["uint8", "uint64"]
+
+
+@pytest.fixture
+def sharded(tmp_path: Path) -> tuple[Path, np.ndarray]:
+    path = tmp_path / "a.zarr"
+    values = np.arange(32 * 40, dtype="float32").reshape(32, 40)
+    zarr.create_array(
+        path, shape=values.shape, dtype="float32", chunks=(4, 5), shards=(16, 20)
+    )[:] = values
+    return path, values
 
 
 def _normalised(index: np.ndarray) -> tuple:
@@ -32,6 +53,30 @@ def test_consecutive_unsigned_still_collapses(dtype: str) -> None:
     """The normalisation must not reject what was always valid."""
     (result,) = make_slice_selection(_normalised(np.array([7, 8, 9], dtype=dtype)))
     assert result == slice(7, 10, 1)
+
+
+@pytest.mark.parametrize("dtype", UNSIGNED)
+def test_unsigned_rows_read_the_same_as_signed(dtype: str, sharded) -> None:
+    """A selection's dtype is not part of its meaning."""
+    path, values = sharded
+    # Spanning shards, so this is scattered rather than one run.
+    rows = [3, 4, 5, 11, 12, 27]
+    with zarr.config.set(STRICT):
+        array = zarr.open_array(path, mode="r")
+        unsigned = array[np.array(rows, dtype=dtype), :]
+        signed = array[np.array(rows, dtype="int64"), :]
+    np.testing.assert_array_equal(unsigned, values[rows, :])
+    np.testing.assert_array_equal(unsigned, signed)
+
+
+def test_a_boolean_mask_reads_the_rows_it_marks(sharded) -> None:
+    """A mask's positions are the selection."""
+    path, values = sharded
+    mask = np.zeros(len(values), dtype=bool)
+    mask[4:8] = True
+    with zarr.config.set(STRICT):
+        masked = zarr.open_array(path, mode="r")[mask, :]
+    np.testing.assert_array_equal(masked, values[4:8, :])
 
 
 def test_an_unreadable_index_dtype_is_declined() -> None:
@@ -95,3 +140,13 @@ def test_the_largest_int64_position_as_uint64_is_kept() -> None:
     (index,) = _normalised(np.array([2**63 - 1], dtype="uint64"))
     assert index.dtype == np.int64
     assert index[0] == 2**63 - 1
+
+
+@pytest.mark.parametrize("dtype", UNSIGNED)
+def test_unsigned_descending_rows_are_served(dtype: str, sharded) -> None:
+    """Rows 27 and 3 land in different shards; read in storage order, then put back."""
+    path, values = sharded
+    rows = np.array([27, 3], dtype=dtype)
+    with zarr.config.set(STRICT):
+        got = zarr.open_array(path, mode="r")[rows, :]
+    np.testing.assert_array_equal(got, values[rows.astype(np.intp), :])
