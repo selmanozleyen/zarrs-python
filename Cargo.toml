@@ -10,7 +10,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
-zarrs = { version = "0.23.15", features = ["async", "zlib", "pcodec", "bz2"] }
+# zarrs 0.24-dev uses zarrs_storage 0.5. The HTTP and obstore adapters live in src/store.
+# Pinned to the top of the fork stack (upstream ec3d5edb plus the fork's storage additions).
+zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "0196e83e89e9815136602f1aae17cce5e685a425", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
 # fix for https://stackoverflow.com/questions/76593417/package-openssl-was-not-found-in-the-pkg-config-search-path
@@ -19,13 +21,14 @@ numpy = "0.27.0"
 unsafe_cell_slice = "0.2.0"
 serde_json = "1.0.128"
 pyo3-stub-gen = "0.17.1"
-opendal = { version = "0.55.0", features = ["services-http"] }
 tokio = { version = "1.41.1", features = ["rt-multi-thread"] }
-zarrs_opendal = "0.10.0"
 itertools = "0.14.0"
 bytemuck = { version = "1.24.0", features = ["must_cast"] }
-pyo3-object_store = "0.7.0" # object_store 0.12
-zarrs_object_store = "0.5.0" # object_store 0.12
+opendal = { version = "0.55.0", features = ["services-http"] }
+pyo3-object_store = "0.7.0"
+object_store = "0.12.4" # pyo3-object_store 0.7's
+futures = "0.3"
+maybe_send_sync = { version = "0.1.2", features = ["async_trait"] }
 
 [profile.release]
 lto = true
