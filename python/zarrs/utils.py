@@ -53,6 +53,8 @@ def _as_int64_batch_info(batch_info: BatchInfo) -> BatchInfo:
 
     def cast(sel: SelectorTuple) -> SelectorTuple:
         if isinstance(sel, np.ndarray):
+            if sel.dtype == np.int64:
+                return sel
             if sel.dtype.kind == "b":
                 return np.flatnonzero(sel).astype(np.int64, copy=False)
             if sel.dtype.kind not in "iuf":
