@@ -62,6 +62,9 @@ pub(crate) struct CodecPipelineImpl {
     pub(crate) data_type: DataType,
     /// Whether any of the chunk-concurrency options was set, which reads ignore.
     pub(crate) chunk_concurrency_asked: bool,
+    /// Each shard's prepared decoder (its decoded index), kept across reads of a read-only
+    /// store only: a write moves the bytes an index addresses.
+    pub(crate) prepared: Option<read_decode::PreparedCache>,
 }
 
 impl CodecPipelineImpl {
@@ -344,6 +347,7 @@ impl CodecPipelineImpl {
             num_threads,
             fill_value,
             data_type,
+            prepared: writable_store.is_none().then(Default::default),
             writable_store,
         })
     }

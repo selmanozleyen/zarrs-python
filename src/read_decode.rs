@@ -6,7 +6,9 @@
 //! decode per subchunk for all of the boxes it holds.
 //!
 //! What is left here is what zarrs cannot know: where in the output each shard's boxes go.
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 #[cfg(feature = "stats")]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +18,7 @@ use pyo3::PyResult;
 use pyo3::exceptions::PyRuntimeError;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use unsafe_cell_slice::UnsafeCellSlice;
-use zarrs::array::codec::driver::{ChunkRead, retrieve_chunks_into};
+use zarrs::array::codec::driver::{ChunkRead, PreparedSlot, retrieve_chunks_into};
 use zarrs::array::{
     ArrayBytesFixedDisjointView, ArrayBytesTarget, ArraySubset, Indexer, Resources, ravel_indices,
 };
@@ -86,6 +88,10 @@ impl ReadConfig {
     }
 }
 
+/// The prepared decoder slot (the index) of each shard read so far. It grows by a shard's index
+/// for each shard read and is never evicted, as the old read path's index cache was.
+pub(crate) type PreparedCache = Mutex<HashMap<StoreKey, Arc<PreparedSlot>>>;
+
 /// A box of a shard and the box of the output its elements land in, of the same shape.
 type BoxPair = (ArraySubset, ArraySubset);
 
@@ -126,8 +132,19 @@ impl CodecPipelineImpl {
             .map(|item| place(&item.boxes, output_shape, element_size))
             .collect::<PyResult<Vec<_>>>()?;
 
+        let slots: Vec<Option<Arc<PreparedSlot>>> = match &self.prepared {
+            Some(cache) => {
+                let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                items
+                    .iter()
+                    .map(|item| Some(Arc::clone(cache.entry(item.key.clone()).or_default())))
+                    .collect()
+            }
+            None => vec![None; items.len()],
+        };
+
         let mut reads = Vec::with_capacity(items.len());
-        for (item, placement) in items.iter().zip(&mut placements) {
+        for ((item, placement), slot) in items.iter().zip(&mut placements).zip(&slots) {
             // SAFETY (each view): `prove_boxes` holds, so every output box is in the output and
             // disjoint from every other, and a scratch buffer has this one view.
             let (indexer, view): (&dyn Indexer, _) = match placement {
@@ -166,6 +183,7 @@ impl CodecPipelineImpl {
                 shape: item.shard_shape.clone(),
                 indexer,
                 target: ArrayBytesTarget::from(view.map_err(view_err)?),
+                prepared: slot.as_deref(),
             });
         }
 
@@ -174,14 +192,24 @@ impl CodecPipelineImpl {
             SANSIO_CALLS.fetch_add(1, Ordering::Relaxed);
             SANSIO_CHUNKS.fetch_add(reads.len() as u64, Ordering::Relaxed);
         }
-        retrieve_chunks_into(
+        let result = retrieve_chunks_into(
             &self.codec_chain,
             &self.readable_store,
             reads,
             &self.codec_options,
             &config.resources(self.readable_store.read_hints()),
         )
-        .map_py_err::<PyRuntimeError>()?;
+        .map_py_err::<PyRuntimeError>();
+        // Forget the slots this read left empty: whole reads, missing shards, failures.
+        if let Some(cache) = &self.prepared {
+            let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            for item in items {
+                if cache.get(&item.key).is_some_and(|slot| !slot.is_filled()) {
+                    cache.remove(&item.key);
+                }
+            }
+        }
+        result?;
 
         // Copy each scratch buffer, box by box, to its output boxes.
         placements

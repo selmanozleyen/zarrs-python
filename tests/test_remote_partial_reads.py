@@ -104,7 +104,7 @@ def _check(arr: zarr.Array, expected: np.ndarray, ranges: list) -> None:
 
 
 def _open(kind: str, url: str) -> zarr.Array:
-    """Read-only, as zarr-python opens an array it only reads."""
+    """Read-only, so the shard indexes read once are remembered by the array."""
     if kind == "http":
         arr = zarr.open_array(url, mode="r")
         assert isinstance(arr.store, FsspecStore)
@@ -187,8 +187,9 @@ def test_a_one_byte_read_ahead_still_reads_everything(served, kind: str) -> None
         pytest.param(
             "http",
             marks=pytest.mark.xfail(
-                reason="zarrs' driver reads every shard index again on each call (no "
-                "cross-call index cache), and opendal asks the size before a suffix range",
+                reason="these shards are small enough for the HTTP store's prefetch to read "
+                "them whole, and zarrs keeps a shard's index only while it does not hold the "
+                "shard's data, so the index is read again (with a HEAD for its suffix)",
                 strict=True,
             ),
         ),

@@ -58,6 +58,7 @@ The `ZarrsCodecPipeline` specific options are:
   - `read_ahead_bytes`: `fetched_bytes_limit`, the fetched but not yet decoded bytes.
   - `read_gap_bytes`: the gap of `read_coalescing`, below which nearby byte ranges of one store value are read as one request. Defaults to 64 KiB rather than the store's hint (4 KiB for a local filesystem): a cold strided read is about 3x faster for it.
   - `io_pool_threshold_us`: `sync_io_pool_threshold`, the first request latency above which reads move to the I/O pool.
+  - An array opened read-only keeps each shard's index after its first read, so later reads of the shard read only its data. The indexes are kept as long as the array (16 bytes per inner chunk of each shard read), and a shard rewritten by another writer after it was read is read through its old index.
 - `codec_pipeline.direct_io`: enable `O_DIRECT` read/write, needs support from the operating system (currently only Linux) and file system.
   - Defaults to `False`.
 - `codec_pipeline.strict`: raise exceptions for unsupported operations instead of falling back to the default codec pipeline of `zarr-python`.
