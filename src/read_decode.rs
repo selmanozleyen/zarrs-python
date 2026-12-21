@@ -8,8 +8,6 @@
 //! What is left here is what zarrs cannot know: where in the output each shard's boxes go.
 use std::collections::HashMap;
 use std::ops::Range;
-#[cfg(feature = "stats")]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -28,15 +26,6 @@ use zarrs::storage::{ReadCoalescing, ReadHints, StoreKey};
 use crate::CodecPipelineImpl;
 use crate::chunk_item::ReadItem;
 use crate::utils::PyErrExt as _;
-
-/// Read calls, chunks (shards) handed to zarrs, and shards whose boxes went through a scratch
-/// buffer because they do not land in the output in order.
-#[cfg(feature = "stats")]
-pub(crate) static SANSIO_CALLS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "stats")]
-pub(crate) static SANSIO_CHUNKS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "stats")]
-pub(crate) static SANSIO_SCATTERED: AtomicU64 = AtomicU64::new(0);
 
 /// The fewest readers by default: a networked or parallel file system (Lustre, object stores)
 /// serves many requests at once, each with real latency, so readers beyond the core count pay
@@ -191,11 +180,6 @@ impl CodecPipelineImpl {
             });
         }
 
-        #[cfg(feature = "stats")]
-        {
-            SANSIO_CALLS.fetch_add(1, Ordering::Relaxed);
-            SANSIO_CHUNKS.fetch_add(reads.len() as u64, Ordering::Relaxed);
-        }
         let result = retrieve_chunks_into(
             &self.codec_chain,
             &self.readable_store,
@@ -227,8 +211,6 @@ impl CodecPipelineImpl {
                 else {
                     return Ok(());
                 };
-                #[cfg(feature = "stats")]
-                SANSIO_SCATTERED.fetch_add(1, Ordering::Relaxed);
                 let mut at = 0;
                 for out_box in out_boxes {
                     let n =

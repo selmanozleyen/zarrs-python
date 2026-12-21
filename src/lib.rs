@@ -11,8 +11,6 @@ use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_stub_gen::define_stub_info_gatherer;
-#[cfg(feature = "stats")]
-use pyo3_stub_gen::derive::gen_stub_pyfunction;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rayon_iter_concurrent_limit::iter_concurrent_limit;
@@ -484,20 +482,6 @@ impl CodecPipelineImpl {
     }
 }
 
-/// `(calls, chunks, scattered)`: read calls, the chunks (shards) they handed to zarrs' driver,
-/// and the shards whose boxes went through a scratch buffer.
-#[cfg(feature = "stats")]
-#[gen_stub_pyfunction]
-#[pyfunction]
-fn sansio_read_stats() -> (u64, u64, u64) {
-    use std::sync::atomic::Ordering;
-    (
-        read_decode::SANSIO_CALLS.load(Ordering::Relaxed),
-        read_decode::SANSIO_CHUNKS.load(Ordering::Relaxed),
-        read_decode::SANSIO_SCATTERED.load(Ordering::Relaxed),
-    )
-}
-
 /// A Python module implemented in Rust.
 #[pymodule]
 pub mod _internal {
@@ -510,9 +494,6 @@ pub mod _internal {
     use super::chunk_item::ChunkItem;
     #[pymodule_export]
     use super::chunk_item::ChunkItems;
-    #[cfg(feature = "stats")]
-    #[pymodule_export]
-    use super::sansio_read_stats;
 }
 
 define_stub_info_gatherer!(stub_info);

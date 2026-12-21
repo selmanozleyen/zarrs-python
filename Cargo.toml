@@ -8,10 +8,6 @@ publish = false
 name = "zarrs_python"
 crate-type = ["cdylib", "rlib"]
 
-[features]
-# Counters and read-back functions that tests and benchmarks use (`zarrs._internal.read_stats`,
-# `pool_sizes`, ...). Off by default, so a released build keeps no counters.
-stats = []
 
 [dependencies]
 pyo3 = { version = "0.27.1", features = ["abi3-py311"] }

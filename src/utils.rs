@@ -48,4 +48,3 @@ pub(crate) fn warn(py: pyo3::Python<'_>, message: &str) -> PyResult<()> {
     py.import("warnings")?.call_method1("warn", (message,))?;
     Ok(())
 }
-
