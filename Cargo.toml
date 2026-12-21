@@ -14,7 +14,7 @@ pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
 # zarrs with its multi-chunk read path (zarrs::array::codec::driver::retrieve_chunks_into), until it is
 # released. Its zarrs_storage is 0.5, which no published zarrs_opendal or zarrs_object_store supports
 # yet, so their adapters are in src/store/.
-zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "736dcf3c9fb8b0090c34a3a209499a7a7c7f2558", features = ["async", "zlib", "pcodec", "bz2"] }
+zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "68994a5d8e0d94ab2d3ff33d35be2e4b934650a1", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
 # fix for https://stackoverflow.com/questions/76593417/package-openssl-was-not-found-in-the-pkg-config-search-path
