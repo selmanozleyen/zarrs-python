@@ -32,7 +32,7 @@ def array(tmp_path: Path) -> tuple[Path, np.ndarray]:
     return path, values
 
 
-def test_the_gate_signal_still_means_what_it_did(
+def test_read_only_is_what_gates_kept_shard_indexes(
     array: tuple[Path, np.ndarray],
 ) -> None:
     """`store.read_only` decides whether shard indexes are kept, so a zarr change would matter."""

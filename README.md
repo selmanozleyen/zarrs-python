@@ -52,21 +52,21 @@ The `ZarrsCodecPipeline` specific options are:
   - Defaults to `0` (disabled). Applies to filesystem stores. With `direct_io` enabled, the cached handles are opened with `O_DIRECT`.
   - Cached handles are invalidated on writes through this pipeline, but not on modification from anywhere else — and `zarr-python` itself is such a writer, since `resize`, `delete_dir` and metadata writes go through its own store. A cached handle can then still read a chunk file that has been deleted. Only enable this while nothing is modifying the array.
   - The cache is per `Array` object, not per process, so compare `file_handle_cache_size` times the number of open arrays against `ulimit -n`. See [here](https://docs.rs/zarrs_filesystem/latest/zarrs_filesystem/struct.FilesystemStoreOptions.html#method.file_handle_cache_size) for more info.
-- `codec_pipeline.read_buffer_pool_size`: the bytes of read buffers the filesystem store keeps for reuse. Reads of 64 KiB or more reuse a kept buffer of their size, so reads decoded on other threads neither allocate and fault in new buffers nor free them under the allocator's locks.
-  - Defaults to 64 MiB per `Array` object, of which a store keeps at most the buffers its reads held at once; `0` disables it. Applies to filesystem stores without `direct_io`.
-- `codec_pipeline.read_workers`, `decode_workers`, `read_ahead_bytes`, `read_gap_bytes` and `io_pool_threshold_us`: a read is one call to zarrs' `zarrs::array::codec::driver::retrieve_chunks_into`, and these set fields of its [`Resources`](https://docs.rs/zarrs/latest/zarrs/array/struct.Resources.html); unset keeps zarrs' default (except `read_workers`).
-  - `read_workers`: `io_target`, the storage requests in flight once reads of a slow store move to the zarrs I/O pool. Defaults to the number of cores, at least 64, as networked and parallel file systems and object stores serve many requests at once; zarrs caps it at 128.
-  - `decode_workers`: `compute_target`, how many chunk decodes run at once on the Rayon pool.
-  - `read_ahead_bytes`: `fetched_bytes_limit`, the fetched but not yet decoded bytes.
-  - `read_gap_bytes`: the gap of `read_coalescing`, below which nearby byte ranges of one store value are read as one request. Defaults to the store's hint (4 KiB for a local filesystem, 64 KiB for HTTP and object stores), which zarrs widens to at least 64 KiB once a read finds the store slow.
-  - `io_pool_threshold_us`: `sync_io_pool_threshold`, the first request latency above which reads move to the I/O pool.
-  - An array opened read-only keeps each shard's index after its first read, so later reads of the shard read only its data. The indexes are kept as long as the array (16 bytes per inner chunk of each shard read), and a shard rewritten by another writer after it was read is read through its old index.
+- `codec_pipeline.read_buffer_pool_size`: the bytes of read buffers the filesystem store keeps for reuse by later reads of the same size (reads of 64 KiB or more), which spares concurrent reads allocating and freeing large buffers.
+  - Defaults to 64 MiB per `Array` object, filled only by buffers in use at once; `0` disables it. Applies to filesystem stores without `direct_io`.
+- `codec_pipeline.read_workers`, `decode_workers` and `read_ahead_bytes`: a read is one call into `zarrs`, which reads and decodes the chunks (shards) of a selection. Each is read per read call, and `0` or `None` means its default.
+  - `read_workers`: the storage requests in flight once a read finds the store slow (its first request takes longer than `io_pool_threshold_us`). Defaults to the number of cores, at least 64; `zarrs` caps it at 128.
+  - `decode_workers`: how many chunks are decoded at once on the Rayon pool. Defaults to the number of Rayon threads.
+  - `read_ahead_bytes`: the most bytes fetched for chunks in flight and not yet decoded. Defaults to 256 MiB.
+- `codec_pipeline.read_gap_bytes` and `io_pool_threshold_us`: advanced; both are read per read call.
+  - `read_gap_bytes`: byte ranges of one stored value this close are read as one request. Defaults to the store's hint (4 KiB for a local filesystem, 64 KiB for HTTP and object stores), widened to at least 64 KiB once a read finds the store slow.
+  - `io_pool_threshold_us`: the first request latency, in microseconds, above which a read moves its requests to `zarrs`' reader pool. Defaults to 100; `0` always uses the reader pool.
 - `codec_pipeline.direct_io`: enable `O_DIRECT` read/write, needs support from the operating system (currently only Linux) and file system.
   - Defaults to `False`.
 - `codec_pipeline.strict`: raise exceptions for unsupported operations instead of falling back to the default codec pipeline of `zarr-python`.
   - Defaults to `False`.
 
-A read of a sharded array caches each shard's index for that read, or for the life of the array if it was opened with `mode="r"`. As with `file_handle_cache_size`, this assumes nothing else modifies the array.
+A read of a sharded array keeps each shard's index for the life of the array if it was opened with `mode="r"`, so later reads of the shard read only its data (the indexes take 16 bytes per inner chunk of each shard read). As with `file_handle_cache_size`, this assumes nothing else modifies the array.
 
 For example:
 ```python
@@ -91,14 +91,14 @@ zarr.config.set({
 })
 ```
 
-If the `ZarrsCodecPipeline` is pickled, and then un-pickled, and during that time one of `chunk_concurrent_minimum`, `chunk_concurrent_maximum`, or `num_threads` has changed, the newly un-pickled version will pick up the new value.  However, once a `ZarrsCodecPipeline` object has been instantiated, these values are then fixed.  This may change in the future as guidance from the `zarr` community becomes clear.
+If the `ZarrsCodecPipeline` is pickled, and then un-pickled, and during that time one of `chunk_concurrent_minimum`, `chunk_concurrent_maximum`, or `num_threads` has changed, the newly un-pickled version will pick up the new value.  However, once a `ZarrsCodecPipeline` object has been instantiated, these values are then fixed. The read options (`read_workers` and those after it above) are read on every read.  This may change in the future as guidance from the `zarr` community becomes clear.
 
 ## Concurrency
 
 Concurrency can be classified into two types:
 - chunk (outer) concurrency: the number of chunks retrieved/stored concurrently.
   - This is chosen automatically based on various factors, such as the chunk size and codecs.
-  - It is constrained between `codec_pipeline.chunk_concurrent_minimum` and `codec_pipeline.chunk_concurrent_maximum` for operations involving multiple chunks.
+  - For writes, it is constrained between `codec_pipeline.chunk_concurrent_minimum` and `codec_pipeline.chunk_concurrent_maximum`; reads are scheduled by `zarrs` (see `read_workers` and `decode_workers`).
 - codec (inner) concurrency: the number of threads encoding/decoding a chunk.
   - This is chosen automatically in combination with the chunk concurrency.
 
