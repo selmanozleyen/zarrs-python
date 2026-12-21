@@ -58,7 +58,7 @@ The `ZarrsCodecPipeline` specific options are:
   - `read_workers`: `io_target`, the storage requests in flight once reads of a slow store move to the zarrs I/O pool. Defaults to the number of cores, at least 64, since networked and parallel file systems (Lustre, object stores) serve many requests at once.
   - `decode_workers`: `compute_target`, how many chunk decodes run at once on the Rayon pool.
   - `read_ahead_bytes`: `fetched_bytes_limit`, the fetched but not yet decoded bytes.
-  - `read_gap_bytes`: the gap of `read_coalescing`, below which nearby byte ranges of one store value are read as one request. Defaults to 64 KiB rather than the store's hint (4 KiB for a local filesystem): a cold strided read is about 3x faster for it.
+  - `read_gap_bytes`: the gap of `read_coalescing`, below which nearby byte ranges of one store value are read as one request. Defaults to the store's hint (4 KiB for a local filesystem, 64 KiB for HTTP and object stores), which zarrs widens to at least 64 KiB once a read finds the store slow: a cold strided read is then about 3.5x faster, while a warm one keeps the narrower gap and reads less.
   - `io_pool_threshold_us`: `sync_io_pool_threshold`, the first request latency above which reads move to the I/O pool.
   - An array opened read-only keeps each shard's index after its first read, so later reads of the shard read only its data. The indexes are kept as long as the array (16 bytes per inner chunk of each shard read), and a shard rewritten by another writer after it was read is read through its old index.
 - `codec_pipeline.direct_io`: enable `O_DIRECT` read/write, needs support from the operating system (currently only Linux) and file system.

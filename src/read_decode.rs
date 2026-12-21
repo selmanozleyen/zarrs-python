@@ -38,18 +38,12 @@ pub(crate) static SANSIO_CHUNKS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "stats")]
 pub(crate) static SANSIO_SCATTERED: AtomicU64 = AtomicU64::new(0);
 
-/// The default gap below which byte ranges of one value are read as one request.
-///
-/// Wider than the 4 KiB zarrs hints for a local filesystem: on a cold read a request per row
-/// of a strided selection costs more than the bytes between them.
-const READ_GAP_BYTES: u64 = 64 << 10;
-
 /// The fewest readers by default: a networked or parallel file system (Lustre, object stores)
 /// serves many requests at once, each with real latency, so readers beyond the core count pay
 /// off. The stack's read pool used the same rule.
 const READ_WORKERS_FLOOR: usize = 64;
 
-/// The longest coalesced request for a store without a coalescing hint.
+/// The longest coalesced request with `read_gap_bytes` set, for a store without a coalescing hint.
 const MAX_COALESCED_BYTES: u64 = 16 << 20;
 
 /// The read knobs, each one of zarrs' `Resources`; unset keeps zarrs' default, except as noted.
@@ -63,7 +57,7 @@ pub(crate) struct ReadConfig {
     /// `fetched_bytes_limit`: fetched but not yet decoded bytes.
     pub fetched_bytes_limit: Option<usize>,
     /// `read_coalescing`'s gap: byte ranges of a value this close are read as one request
-    /// (default [`READ_GAP_BYTES`]).
+    /// (default: the store's hint, widened by zarrs for a slow store).
     pub gap_bytes: Option<u64>,
     /// `sync_io_pool_threshold`: a first request slower than this moves reads to the I/O pool.
     pub io_pool_threshold_us: Option<u64>,
@@ -85,11 +79,12 @@ impl ReadConfig {
             resources = resources.with_fetched_bytes_limit(Some(limit.max(1)));
         }
         // Only the gap differs from the store's hint
-        let gap = self.gap_bytes.unwrap_or(READ_GAP_BYTES);
-        let max_bytes = hints
-            .coalescing
-            .map_or(MAX_COALESCED_BYTES, |c| c.max_coalesced_bytes);
-        resources = resources.with_read_coalescing(Some(ReadCoalescing::new(gap, max_bytes)));
+        if let Some(gap) = self.gap_bytes {
+            let max_bytes = hints
+                .coalescing
+                .map_or(MAX_COALESCED_BYTES, |c| c.max_coalesced_bytes);
+            resources = resources.with_read_coalescing(Some(ReadCoalescing::new(gap, max_bytes)));
+        }
         if let Some(us) = self.io_pool_threshold_us {
             resources = resources.with_sync_io_pool_threshold(Some(Duration::from_micros(us)));
         }
