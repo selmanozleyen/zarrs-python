@@ -29,6 +29,10 @@ impl FilesystemStoreConfig {
     pub fn file_handle_cache_size(&mut self, size: usize) {
         self.opts.file_handle_cache_size(size);
     }
+
+    pub fn read_buffer_pool_size(&mut self, size: usize) {
+        self.opts.read_buffer_pool_size(size);
+    }
 }
 
 impl TryInto<ReadableWritableStorage> for &FilesystemStoreConfig {

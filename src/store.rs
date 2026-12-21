@@ -101,6 +101,14 @@ impl StoreConfig {
             StoreKind::ObStore(_config) => (),
         }
     }
+
+    pub fn read_buffer_pool_size(&mut self, size: usize) {
+        match &mut self.kind {
+            StoreKind::Filesystem(config) => config.read_buffer_pool_size(size),
+            StoreKind::Http(_config) => (),
+            StoreKind::ObStore(_config) => (),
+        }
+    }
 }
 
 /// Every range as `start..end`, if there is at least one and each is bounded and non-empty;

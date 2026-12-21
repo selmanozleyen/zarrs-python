@@ -44,6 +44,10 @@ use crate::concurrency::ChunkConcurrentLimit;
 use crate::store::StoreConfig;
 use crate::utils::{PyCodecErrExt, PyErrExt as _};
 
+/// The default bytes of read buffers a filesystem store keeps for reuse: reads decoded on other
+/// threads then neither allocate new buffers nor free them under the allocator's locks.
+const READ_BUFFER_POOL_SIZE: usize = 64 << 20;
+
 // TODO: Use a OnceLock for store with get_or_try_init when stabilised?
 #[gen_stub_pyclass]
 #[pyclass]
@@ -276,6 +280,7 @@ impl CodecPipelineImpl {
         num_threads=None,
         direct_io=false,
         file_handle_cache_size=0,
+        read_buffer_pool_size=None,
     ))]
     #[new]
     fn new(
@@ -287,10 +292,12 @@ impl CodecPipelineImpl {
         num_threads: Option<usize>,
         direct_io: bool,
         file_handle_cache_size: usize,
+        read_buffer_pool_size: Option<usize>,
     ) -> PyResult<Self> {
         fork::check()?;
         store_config.direct_io(direct_io);
         store_config.file_handle_cache_size(file_handle_cache_size);
+        store_config.read_buffer_pool_size(read_buffer_pool_size.unwrap_or(READ_BUFFER_POOL_SIZE));
         let metadata = serde_json::from_str(array_metadata).map_py_err::<PyTypeError>()?;
         let metadata_v3 = match &metadata {
             ArrayMetadata::V2(v2) => {

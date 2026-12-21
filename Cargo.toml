@@ -18,7 +18,7 @@ pyo3 = { version = "0.27.1", features = ["abi3-py311"] }
 # zarrs fork branch proto/sansio-box-list: Lachlan's unmerged sans-I/O series (sansio/h10-chunk-io-concurrency)
 # plus box-list planning in sharding and the public driver::retrieve_chunks_into. Its zarrs_storage is
 # 0.5, which no published zarrs_opendal or zarrs_object_store supports yet, so their adapters are in src/store/.
-zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "b6a80b5643b318586a3c6a71c90e24acb87c1f26", features = ["async", "zlib", "pcodec", "bz2"] }
+zarrs = { git = "https://github.com/selmanozleyen/zarrs", rev = "17ddab5841e87f9d8a35e8b3aad1559a4e69b920", features = ["async", "zlib", "pcodec", "bz2"] }
 rayon_iter_concurrent_limit = "0.2.0"
 rayon = "1.10.0"
 crossbeam-utils = "0.8"
