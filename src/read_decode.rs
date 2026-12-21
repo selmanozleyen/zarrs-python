@@ -8,10 +8,10 @@
 //! What is left here is what zarrs cannot know: where in the output each shard's boxes go.
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 #[cfg(feature = "stats")]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use itertools::izip;
 use pyo3::PyResult;
@@ -226,7 +226,8 @@ impl CodecPipelineImpl {
                 SANSIO_SCATTERED.fetch_add(1, Ordering::Relaxed);
                 let mut at = 0;
                 for out_box in out_boxes {
-                    let n = usize::try_from(out_box.num_elements()).map_err(view_err)? * element_size;
+                    let n =
+                        usize::try_from(out_box.num_elements()).map_err(view_err)? * element_size;
                     // SAFETY: as above; the read that wrote the output has ended.
                     let mut view = unsafe {
                         ArrayBytesFixedDisjointView::new(
@@ -237,7 +238,8 @@ impl CodecPipelineImpl {
                         )
                     }
                     .map_err(view_err)?;
-                    view.copy_from_slice(&scratch[at..at + n]).map_err(view_err)?;
+                    view.copy_from_slice(&scratch[at..at + n])
+                        .map_err(view_err)?;
                     at += n;
                 }
                 Ok(())
@@ -255,7 +257,10 @@ fn contiguous_run(out_box: &ArraySubset, shape: &[u64]) -> Option<(u64, u64)> {
     {
         return None;
     }
-    Some((ravel_indices(out_box.start(), shape)?, out_box.num_elements()))
+    Some((
+        ravel_indices(out_box.start(), shape)?,
+        out_box.num_elements(),
+    ))
 }
 
 /// Decide where a shard's boxes go: straight into the output when one box, or boxes that land
@@ -312,7 +317,10 @@ fn prove_boxes(
             if start.len() != output_shape.len()
                 || izip!(start, shape, output_shape).any(|(s, n, e)| s + n > *e)
             {
-                return Err(bad(format!("{}: an output box is past the output", item.key)));
+                return Err(bad(format!(
+                    "{}: an output box is past the output",
+                    item.key
+                )));
             }
             total += out_box.num_elements();
             boxes.push((&item.key, start, shape));

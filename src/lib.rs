@@ -296,8 +296,7 @@ impl CodecPipelineImpl {
         };
         let codec_chain =
             CodecChain::from_metadata(&metadata_v3.codecs).map_py_err::<PyTypeError>()?;
-        let codec_options =
-            CodecOptions::default().with_validate_checksums(validate_checksums);
+        let codec_options = CodecOptions::default().with_validate_checksums(validate_checksums);
 
         let chunk_concurrency_asked = chunk_concurrent_minimum.is_some()
             || chunk_concurrent_maximum.is_some()
