@@ -10,7 +10,7 @@ use opendal::{ErrorKind, Operator};
 use pyo3::{Bound, PyAny, PyErr, PyResult, exceptions::PyValueError};
 use zarrs::storage::{
     AsyncMaybeBytesIterator, AsyncReadableStorageTraits, AsyncWritableStorageTraits, CowBytes,
-    MaybeBytes, OffsetBytesIterator, StorageError, StoreKey, StorePrefix,
+    MaybeBytes, OffsetBytesIterator, ReadHints, StorageError, StoreKey, StorePrefix,
     async_store_set_partial_many,
     byte_range::{ByteRange, ByteRangeIterator, InvalidByteRangeError},
     storage_adapter::async_to_sync::AsyncToSyncStorageAdapter,
@@ -140,6 +140,10 @@ impl AsyncReadableStorageTraits for AsyncOpendalStore {
 
     fn supports_get_partial(&self) -> bool {
         true
+    }
+
+    fn read_hints(&self) -> ReadHints {
+        super::remote_read_hints()
     }
 }
 

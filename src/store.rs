@@ -7,7 +7,7 @@ use pyo3::{
 };
 use pyo3_object_store::PyExternalObjectStore;
 use zarrs::storage::{
-    SyncReadableWritableStorage as ReadableWritableStorage,
+    ReadCoalescing, ReadHints, SyncReadableWritableStorage as ReadableWritableStorage,
 };
 
 mod filesystem;
@@ -109,6 +109,14 @@ impl StoreConfig {
             StoreKind::ObStore(_config) => (),
         }
     }
+}
+
+/// The read hints of an HTTP or object store: byte ranges of one value up to 64 KiB apart are read
+/// in one request of at most 16 MiB, as zarrs suggests for object stores.
+pub(crate) fn remote_read_hints() -> ReadHints {
+    ReadHints::default()
+        .with_supports_get_partial(true)
+        .with_coalescing(Some(ReadCoalescing::new(64 << 10, 16 << 20)))
 }
 
 /// Every range as `start..end`, if there is at least one and each is bounded and non-empty;
