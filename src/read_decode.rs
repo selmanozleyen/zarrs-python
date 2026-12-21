@@ -19,6 +19,7 @@ use pyo3::exceptions::PyRuntimeError;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::array::codec::driver::{ChunkRead, PreparedSlot, retrieve_chunks_into};
+use zarrs::array::codec::plan::PlanIndexer;
 use zarrs::array::{
     ArrayBytesFixedDisjointView, ArrayBytesTarget, ArraySubset, Indexer, Resources, ravel_indices,
 };
@@ -181,7 +182,7 @@ impl CodecPipelineImpl {
             reads.push(ChunkRead {
                 key: item.key.clone(),
                 shape: item.shard_shape.clone(),
-                indexer,
+                indexer: PlanIndexer::Borrowed(indexer),
                 target: ArrayBytesTarget::from(view.map_err(view_err)?),
                 prepared: slot.as_deref(),
             });
