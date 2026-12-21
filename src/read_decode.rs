@@ -196,10 +196,11 @@ impl CodecPipelineImpl {
         let result = retrieve_chunks_into(
             &self.codec_chain,
             &self.readable_store,
-            Some(&self.latency),
             reads,
             &self.codec_options,
-            &config.resources(self.readable_store.read_hints()),
+            &config
+                .resources(self.readable_store.read_hints())
+                .with_store_latency(Some(self.latency.clone())),
         )
         .map_py_err::<PyRuntimeError>();
         // Forget the slots this read left empty: whole reads, missing shards, failures.
