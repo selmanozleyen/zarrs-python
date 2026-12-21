@@ -56,7 +56,7 @@ The `ZarrsCodecPipeline` specific options are:
   - `read_workers`: `io_target`, the storage requests in flight once reads of a slow store move to the zarrs I/O pool.
   - `decode_workers`: `compute_target`, how many chunk decodes run at once on the Rayon pool.
   - `read_ahead_bytes`: `fetched_bytes_limit`, the fetched but not yet decoded bytes.
-  - `read_gap_bytes`: the gap of `read_coalescing`, below which nearby byte ranges of one store value are read as one request.
+  - `read_gap_bytes`: the gap of `read_coalescing`, below which nearby byte ranges of one store value are read as one request. Defaults to 64 KiB rather than the store's hint (4 KiB for a local filesystem): a cold strided read is about 3x faster for it.
   - `io_pool_threshold_us`: `sync_io_pool_threshold`, the first request latency above which reads move to the I/O pool.
 - `codec_pipeline.direct_io`: enable `O_DIRECT` read/write, needs support from the operating system (currently only Linux) and file system.
   - Defaults to `False`.
