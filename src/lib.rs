@@ -2,9 +2,8 @@
 #![allow(clippy::module_name_repetitions)]
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use chunk_item::ChunkItem;
 use numpy::npyffi::PyArrayObject;
@@ -23,7 +22,7 @@ use zarrs::array::{
     ArrayBytes, ArrayMetadata, ArrayToBytesCodecTraits, CodecChain, CodecChainBound, CodecOptions,
     CodecSpecificOptions, CowBytes, DataType, FillValue, Resources, update_array_bytes,
 };
-use zarrs::config::{ValidateChecksums, global_config};
+use zarrs::config::global_config;
 use zarrs::convert::array_metadata_v2_to_v3;
 use zarrs::plugin::ZarrVersion;
 use zarrs::storage::{
@@ -33,18 +32,15 @@ use zarrs::storage::{
 mod chunk_item;
 mod concurrency;
 mod fork;
-mod pool;
 mod read_decode;
-mod read_index;
 mod runtime;
-mod shard_index;
 mod store;
 #[cfg(test)]
 mod tests;
 mod utils;
 
 use crate::concurrency::ChunkConcurrentLimit;
-use crate::store::{AsyncReadableStorage, StoreConfig};
+use crate::store::StoreConfig;
 use crate::utils::{PyCodecErrExt, PyErrExt as _};
 
 // TODO: Use a OnceLock for store with get_or_try_init when stabilised?
@@ -54,8 +50,6 @@ pub(crate) struct CodecPipelineImpl {
     /// Read handle, deliberately the READ-ONLY type: `set`/`erase` are not in its interface,
     /// so the only way to reach a write is `writable()`.
     pub(crate) readable_store: ReadableStorage,
-    /// The same store's reads as futures, for stores that are async underneath.
-    pub(crate) async_store: Option<AsyncReadableStorage>,
     /// The writable handle -- `None` when zarr-python opened the store read-only. Same object
     /// as `readable_store`; the read-only case simply never keeps a writable view of it.
     pub(crate) writable_store: Option<ReadableWritableStorage>,
@@ -66,9 +60,6 @@ pub(crate) struct CodecPipelineImpl {
     pub(crate) num_threads: usize,
     pub(crate) fill_value: FillValue,
     pub(crate) data_type: DataType,
-    /// `None` if the read path does not serve this codec chain.
-    pub(crate) shard: Arc<shard_index::ShardInfo>,
-    pub(crate) shard_indexes: Mutex<read_decode::IndexCache>,
     /// Whether any of the chunk-concurrency options was set, which reads ignore.
     pub(crate) chunk_concurrency_asked: bool,
 }
@@ -268,14 +259,6 @@ impl CodecPipelineImpl {
 #[gen_stub_pymethods]
 #[pymethods]
 impl CodecPipelineImpl {
-    /// The inner chunk shape, empty if unsharded.
-    fn inner_chunk_shape(&self) -> Vec<u64> {
-        self.shard
-            .subchunk_shape()
-            .map(|s| s.iter().map(|d| d.get()).collect())
-            .unwrap_or_default()
-    }
-
     #[pyo3(signature = (
         array_metadata,
         store_config,
@@ -311,11 +294,7 @@ impl CodecPipelineImpl {
         let codec_chain =
             CodecChain::from_metadata(&metadata_v3.codecs).map_py_err::<PyTypeError>()?;
         let codec_options =
-            CodecOptions::default().with_validate_checksums(if validate_checksums {
-                ValidateChecksums::Always
-            } else {
-                ValidateChecksums::Never
-            });
+            CodecOptions::default().with_validate_checksums(validate_checksums);
 
         let chunk_concurrency_asked = chunk_concurrent_minimum.is_some()
             || chunk_concurrent_maximum.is_some()
@@ -330,7 +309,6 @@ impl CodecPipelineImpl {
             (&store_config).try_into().map_py_err::<PyTypeError>()?;
         let writable_store = (!store_config.read_only).then(|| store.clone());
         let readable_store: ReadableStorage = store.readable();
-        let async_store = store_config.async_readable()?;
 
         let data_type =
             DataType::from_metadata(&metadata_v3.data_type).map_py_err::<PyTypeError>()?;
@@ -355,11 +333,9 @@ impl CodecPipelineImpl {
                 &CodecSpecificOptions::default(),
             )
             .map_py_err::<PyTypeError>()?;
-        let shard = Arc::new(shard_index::ShardInfo::from_codec_chain(&codec_chain));
 
         Ok(Self {
             readable_store,
-            async_store,
             codec_chain,
             codec_options,
             chunk_concurrency_asked,
@@ -368,13 +344,11 @@ impl CodecPipelineImpl {
             num_threads,
             fill_value,
             data_type,
-            shard,
-            shard_indexes: Mutex::new(HashMap::new()),
             writable_store,
         })
     }
 
-    #[pyo3(signature = (chunk_items, value, read_workers=None, decode_workers=None, strict=false, read_ahead_bytes=None, read_in_flight=None))]
+    #[pyo3(signature = (chunk_items, value, read_workers=None, decode_workers=None, read_ahead_bytes=None, read_gap_bytes=None, io_pool_threshold_us=None))]
     #[allow(clippy::too_many_arguments)]
     fn retrieve_chunk_items_and_apply_index(
         &self,
@@ -383,38 +357,36 @@ impl CodecPipelineImpl {
         value: &Bound<'_, PyUntypedArray>,
         read_workers: Option<usize>,
         decode_workers: Option<usize>,
-        strict: bool,
         read_ahead_bytes: Option<usize>,
-        read_in_flight: Option<usize>,
+        read_gap_bytes: Option<u64>,
+        io_pool_threshold_us: Option<u64>,
     ) -> PyResult<()> {
+        // zarrs' Rayon and I/O pool threads do not survive a fork either.
+        fork::check()?;
         let items = chunk_items.as_slice();
-        let config = read_decode::ReadConfig::from_call(
-            read_workers,
-            decode_workers,
-            read_ahead_bytes,
-            read_in_flight,
-            strict,
-        );
-        // Under the GIL, so two threads never both build a pool and leak the loser's threads.
-        let pools = read_decode::pools(py, config)?;
-        read_decode::check_workers_arrived(py, config, &pools, self.async_store.is_some())?;
+        let config = read_decode::ReadConfig {
+            io_target: read_workers,
+            compute_target: decode_workers,
+            fetched_bytes_limit: read_ahead_bytes,
+            gap_bytes: read_gap_bytes,
+            io_pool_threshold_us,
+        };
         self.warn_read_ignores_chunk_concurrency(py)?;
-        let shard = &self.shard;
         // Length-one axes do not move a byte: the read path adds them for dropped scalar axes.
         let squeezed =
             |dims: &mut dyn Iterator<Item = u64>| dims.filter(|d| *d != 1).collect::<Vec<_>>();
-        if let Some(item) = items.first()
+        let output_shape = chunk_items.output_shape().unwrap_or_default();
+        if !items.is_empty()
             && squeezed(&mut value.shape().iter().map(|&d| d as u64))
-                != squeezed(&mut item.layout.output_shape.iter().map(|d| d.get()))
+                != squeezed(&mut output_shape.iter().copied())
         {
             return Err(PyValueError::new_err(format!(
-                "the output has shape {:?}, the selection {:?}",
+                "the output has shape {:?}, the selection {output_shape:?}",
                 value.shape(),
-                item.layout.output_shape
             )));
         }
         let output = Self::nparray_to_unsafe_cell_slice(value, self.element_size()?)?;
-        py.detach(|| self.retrieve_chunk_units(shard, items, output, &pools, config))
+        py.detach(|| self.retrieve_chunk_units(items, output_shape, output, config))
     }
 
     fn store_chunks_with_indices(
@@ -497,77 +469,18 @@ impl CodecPipelineImpl {
     }
 }
 
-/// `(call_hits, array_hits, builds)` for the shard index cache.
+/// `(calls, chunks, scattered)`: read calls, the chunks (shards) they handed to zarrs' driver,
+/// and the shards whose boxes went through a scratch buffer.
 #[cfg(feature = "stats")]
 #[gen_stub_pyfunction]
 #[pyfunction]
-fn shard_index_cache_stats() -> (u64, u64, u64) {
+fn sansio_read_stats() -> (u64, u64, u64) {
     use std::sync::atomic::Ordering;
     (
-        read_decode::INDEX_CALL_HITS.load(Ordering::Relaxed),
-        read_decode::INDEX_ARRAY_HITS.load(Ordering::Relaxed),
-        read_decode::INDEX_BUILDS.load(Ordering::Relaxed),
+        read_decode::SANSIO_CALLS.load(Ordering::Relaxed),
+        read_decode::SANSIO_CHUNKS.load(Ordering::Relaxed),
+        read_decode::SANSIO_SCATTERED.load(Ordering::Relaxed),
     )
-}
-
-/// `(runs, chunks)`: runs read raw, counted before a gap merges them, and whole inner chunks read.
-#[cfg(feature = "stats")]
-#[gen_stub_pyfunction]
-#[pyfunction]
-fn raw_path_stats() -> (u64, u64) {
-    use std::sync::atomic::Ordering;
-    (
-        read_decode::RAW_RUNS.load(Ordering::Relaxed),
-        read_decode::CHUNK_UNITS.load(Ordering::Relaxed),
-    )
-}
-
-/// `(calls, bytes, reads)`: read calls, bytes they asked for, and the store reads they made.
-#[cfg(feature = "stats")]
-#[gen_stub_pyfunction]
-#[pyfunction]
-fn read_stats() -> (u64, u64, u64) {
-    use std::sync::atomic::Ordering;
-    (
-        read_decode::READ_CALLS.load(Ordering::Relaxed),
-        read_decode::READ_BYTES.load(Ordering::Relaxed),
-        read_decode::READS.load(Ordering::Relaxed),
-    )
-}
-
-/// The widths the read and decode pools were built with, `None` before the first read.
-#[cfg(feature = "stats")]
-#[gen_stub_pyfunction]
-#[pyfunction]
-fn pool_sizes() -> (Option<usize>, Option<usize>) {
-    read_decode::pool_sizes()
-}
-
-/// `(width, free)` requests in flight to async stores (HTTP, obstore), `None` before the first
-/// such read. Free equals width between calls.
-#[cfg(feature = "stats")]
-#[gen_stub_pyfunction]
-#[pyfunction]
-fn read_in_flight() -> Option<(usize, usize)> {
-    read_decode::in_flight_now()
-}
-
-/// Read buffers taken and not yet given back: zero between calls.
-#[cfg(feature = "stats")]
-#[gen_stub_pyfunction]
-#[pyfunction]
-fn read_buffers_out() -> u64 {
-    read_decode::READ_BUFFERS_OUT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(feature = "stats")]
-#[gen_stub_pyfunction]
-#[pyfunction]
-fn reset_shard_index_cache_stats() {
-    use std::sync::atomic::Ordering;
-    read_decode::INDEX_CALL_HITS.store(0, Ordering::Relaxed);
-    read_decode::INDEX_ARRAY_HITS.store(0, Ordering::Relaxed);
-    read_decode::INDEX_BUILDS.store(0, Ordering::Relaxed);
 }
 
 /// A Python module implemented in Rust.
@@ -584,25 +497,7 @@ pub mod _internal {
     use super::chunk_item::ChunkItems;
     #[cfg(feature = "stats")]
     #[pymodule_export]
-    use super::pool_sizes;
-    #[cfg(feature = "stats")]
-    #[pymodule_export]
-    use super::raw_path_stats;
-    #[cfg(feature = "stats")]
-    #[pymodule_export]
-    use super::read_buffers_out;
-    #[cfg(feature = "stats")]
-    #[pymodule_export]
-    use super::read_in_flight;
-    #[cfg(feature = "stats")]
-    #[pymodule_export]
-    use super::read_stats;
-    #[cfg(feature = "stats")]
-    #[pymodule_export]
-    use super::reset_shard_index_cache_stats;
-    #[cfg(feature = "stats")]
-    #[pymodule_export]
-    use super::shard_index_cache_stats;
+    use super::sansio_read_stats;
 }
 
 define_stub_info_gatherer!(stub_info);

@@ -36,7 +36,7 @@ A `NotImplementedError` will be raised if a store is not supported.
 `ZarrsCodecPipeline` options are exposed through `zarr.config`.
 
 Standard `zarr.config` options control some functionality (see the defaults in the [config.py](https://github.com/zarr-developers/zarr-python/blob/main/src/zarr/core/config.py) of `zarr-python`):
-- `threading.max_workers`: the maximum number of threads used internally by the `ZarrsCodecPipeline` on the Rust side for writes. Reads use `codec_pipeline.read_workers` and `decode_workers`.
+- `threading.max_workers`: the maximum number of threads used internally by the `ZarrsCodecPipeline` on the Rust side for writes. Reads are scheduled by zarrs; see `codec_pipeline.read_workers` below.
   - Defaults to the number of threads in the global `rayon` thread pool if set to `None`, which is [typically the number of logical CPUs](https://docs.rs/rayon/latest/rayon/struct.ThreadPoolBuilder.html#method.num_threads).
 - `array.write_empty_chunks`: whether or not to store empty chunks.
   - Defaults to false if `None`. Note that checking for emptiness has some overhead, see [here](https://docs.rs/zarrs/latest/zarrs/config/struct.Config.html#store-empty-chunks) for more info.
@@ -52,11 +52,12 @@ The `ZarrsCodecPipeline` specific options are:
   - Defaults to `0` (disabled). Applies to filesystem stores. With `direct_io` enabled, the cached handles are opened with `O_DIRECT`.
   - Cached handles are invalidated on writes through this pipeline, but not on modification from anywhere else — and `zarr-python` itself is such a writer, since `resize`, `delete_dir` and metadata writes go through its own store. A cached handle can then still read a chunk file that has been deleted. Only enable this while nothing is modifying the array.
   - The cache is per `Array` object, not per process, so compare `file_handle_cache_size` times the number of open arrays against `ulimit -n`. See [here](https://docs.rs/zarrs_filesystem/latest/zarrs_filesystem/struct.FilesystemStoreOptions.html#method.file_handle_cache_size) for more info.
-- `codec_pipeline.read_workers` / `codec_pipeline.decode_workers`: the sizes of the thread pools a read fetches and decodes on.
-  - `read_workers` defaults to the number of CPUs, but at least 64; storage that rewards more reads in flight (a parallel file system with many targets) may want more. `decode_workers` defaults to the number of CPUs up to 16, and half of them beyond that.
-- `codec_pipeline.read_ahead_bytes`: how many read but not yet decoded bytes a read may hold, default 256 MiB. Readers wait for room, so a wide read pool keeps many small chunks in flight without holding as many large ones.
-- `codec_pipeline.read_in_flight`: for HTTP and obstore stores, how many byte-range requests may be in flight at once over the process, default 256. Their reads are futures on the calling thread rather than read threads, so this, not `read_workers`, sets how many requests are out. Like the pools, it is sized by the first such read and cannot change.
-  - Both pools are built by the first read of the process and never resized. A later read asking for other widths warns, or raises if `strict` is set.
+- `codec_pipeline.read_workers`, `decode_workers`, `read_ahead_bytes`, `read_gap_bytes` and `io_pool_threshold_us`: a read is one call to zarrs' `zarrs::array::codec::driver::retrieve_chunks_into`, and these set fields of its [`Resources`](https://docs.rs/zarrs/latest/zarrs/array/struct.Resources.html); unset keeps zarrs' default.
+  - `read_workers`: `io_target`, the storage requests in flight once reads of a slow store move to the zarrs I/O pool.
+  - `decode_workers`: `compute_target`, how many chunk decodes run at once on the Rayon pool.
+  - `read_ahead_bytes`: `fetched_bytes_limit`, the fetched but not yet decoded bytes.
+  - `read_gap_bytes`: the gap of `read_coalescing`, below which nearby byte ranges of one store value are read as one request.
+  - `io_pool_threshold_us`: `sync_io_pool_threshold`, the first request latency above which reads move to the I/O pool.
 - `codec_pipeline.direct_io`: enable `O_DIRECT` read/write, needs support from the operating system (currently only Linux) and file system.
   - Defaults to `False`.
 - `codec_pipeline.strict`: raise exceptions for unsupported operations instead of falling back to the default codec pipeline of `zarr-python`.
@@ -78,7 +79,8 @@ zarr.config.set({
         "read_workers": None,
         "decode_workers": None,
         "read_ahead_bytes": None,
-        "read_in_flight": None,
+        "read_gap_bytes": None,
+        "io_pool_threshold_us": None,
         "direct_io": False,
         "strict": False,
     },

@@ -1,10 +1,7 @@
 use std::fmt::Display;
-use std::sync::Arc;
 
 use pyo3::{PyErr, PyResult, PyTypeInfo};
 use zarrs::array::CodecError;
-use zarrs::array::SyncBytesPartialDecoderTraits;
-use zarrs::storage::{StoreKey, SyncReadableStorage as ReadableStorage};
 
 use crate::ChunkItem;
 
@@ -52,10 +49,3 @@ pub(crate) fn warn(py: pyo3::Python<'_>, message: &str) -> PyResult<()> {
     Ok(())
 }
 
-/// A partial decoder that reads one store key.
-pub(crate) fn key_partial_decoder(
-    store: &ReadableStorage,
-    key: &StoreKey,
-) -> Arc<dyn SyncBytesPartialDecoderTraits> {
-    Arc::new((store.clone(), key.clone()))
-}

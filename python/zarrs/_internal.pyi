@@ -33,7 +33,6 @@ class ChunkItems:
         self,
         key: builtins.str,
         shard_shape: typing.Sequence[builtins.int],
-        inner: typing.Sequence[builtins.int],
         out_shape: typing.Sequence[builtins.int],
         runs: typing.Sequence[
             tuple[
@@ -51,10 +50,6 @@ class ChunkItems:
 
 @typing.final
 class CodecPipelineImpl:
-    def inner_chunk_shape(self) -> builtins.list[builtins.int]:
-        r"""
-        The inner chunk shape, empty if unsharded.
-        """
     def __new__(
         cls,
         array_metadata: builtins.str,
@@ -73,9 +68,9 @@ class CodecPipelineImpl:
         value: numpy.typing.NDArray[typing.Any],
         read_workers: builtins.int | None = None,
         decode_workers: builtins.int | None = None,
-        strict: builtins.bool = False,
         read_ahead_bytes: builtins.int | None = None,
-        read_in_flight: builtins.int | None = None,
+        read_gap_bytes: builtins.int | None = None,
+        io_pool_threshold_us: builtins.int | None = None,
     ) -> None: ...
     def store_chunks_with_indices(
         self,

@@ -53,10 +53,6 @@ impl HttpStoreConfig {
             .map_py_err::<PyValueError>()?
             .finish())
     }
-
-    pub fn async_store(&self) -> PyResult<super::AsyncReadableStorage> {
-        Ok(Arc::new(AsyncOpendalStore(self.operator()?)))
-    }
 }
 
 impl TryInto<ReadableWritableStorage> for &HttpStoreConfig {

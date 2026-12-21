@@ -268,9 +268,7 @@ def _axis_runs(sel: Any, out: Any, extent: int, out_extent: int) -> tuple | None
     return idx[heads], ends - heads, pos[heads]
 
 
-def _box_args(
-    entry, shape: tuple[int, ...], drop_axes: tuple[int, ...], inner_shape
-) -> tuple | None:
+def _box_args(entry, shape: tuple[int, ...], drop_axes: tuple[int, ...]) -> tuple | None:
     """`ChunkItems.push_box` arguments for one orthogonal entry, or None if it is not served.
 
     Any mix of step-1 or strided slices, scalars and index arrays in any order: each axis is a
@@ -290,8 +288,7 @@ def _box_args(
         # A coordinate read whose other index arrays are constant is one array and scalars;
         # with two varying arrays it is points, and the ranks below no longer match.
         chunk_sel, out_sel, shape = _restore_dropped_axes(chunk_sel, out_sel, shape)
-    inner = tuple(int(s) for s in inner_shape) or chunk_shape
-    if not len(chunk_shape) == len(out_sel) == len(shape) == len(inner):
+    if not len(chunk_shape) == len(out_sel) == len(shape):
         return None
     runs = []
     for c, o, n, m in zip(chunk_sel, out_sel, chunk_shape, shape, strict=True):
@@ -301,22 +298,19 @@ def _box_args(
         runs.append(axis)
     # The description is 16 bytes per run, so a read of one-element runs (a strided
     # last axis) holds up to 4x a float32 output in coordinates while it runs.
-    return byte_getter.path, chunk_shape, inner, tuple(shape), runs
+    return byte_getter.path, chunk_shape, tuple(shape), runs
 
 
 def chunk_info_for_read(
     batch_info: BatchInfo,
     drop_axes: tuple[int, ...],
     shape: tuple[int, ...],
-    inner_chunk_shape: tuple[int, ...] | None,
 ) -> ChunkItems:
     """A `ChunkItems` handle for a read batch; raises if any entry is not served."""
     unsupported = "this selection is not served by the chunk-unit path"
-    if inner_chunk_shape is None:
-        raise DiscontiguousArrayError(unsupported)
     handle = ChunkItems()
     for entry in _as_int64_batch_info(batch_info):
-        args = _box_args(entry, shape, drop_axes, inner_chunk_shape)
+        args = _box_args(entry, shape, drop_axes)
         if args is None:
             raise DiscontiguousArrayError(unsupported)
         handle.push_box(*args)

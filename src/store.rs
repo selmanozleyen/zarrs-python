@@ -7,7 +7,7 @@ use pyo3::{
 };
 use pyo3_object_store::PyExternalObjectStore;
 use zarrs::storage::{
-    AsyncReadableStorageTraits, SyncReadableWritableStorage as ReadableWritableStorage,
+    SyncReadableWritableStorage as ReadableWritableStorage,
 };
 
 mod filesystem;
@@ -122,22 +122,6 @@ pub(crate) fn bounded_ranges(
             _ => None,
         })
         .collect()
-}
-
-/// A store whose reads are futures: the read stage keeps many in flight on a few threads.
-pub type AsyncReadableStorage = Arc<dyn AsyncReadableStorageTraits>;
-
-impl StoreConfig {
-    /// The store's async reads, for stores that are async underneath (HTTP and obstore).
-    // A store kind added later keeps thread reads until it says otherwise, so no exhaustive match.
-    #[allow(clippy::match_wildcard_for_single_variants)]
-    pub fn async_readable(&self) -> PyResult<Option<AsyncReadableStorage>> {
-        Ok(match &self.kind {
-            StoreKind::Http(config) => Some(config.async_store()?),
-            StoreKind::ObStore(config) => Some(config.async_store()),
-            _ => None,
-        })
-    }
 }
 
 impl pyo3_stub_gen::PyStubType for StoreConfig {

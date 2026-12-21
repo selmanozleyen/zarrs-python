@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
-from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypedDict
 from warnings import warn
 
@@ -66,9 +65,9 @@ def _read_config() -> dict[str, Any]:
     return {
         "read_workers": config.get("codec_pipeline.read_workers", None),
         "decode_workers": config.get("codec_pipeline.decode_workers", None),
-        "strict": config.get("codec_pipeline.strict", False),
         "read_ahead_bytes": config.get("codec_pipeline.read_ahead_bytes", None),
-        "read_in_flight": config.get("codec_pipeline.read_in_flight", None),
+        "read_gap_bytes": config.get("codec_pipeline.read_gap_bytes", None),
+        "io_pool_threshold_us": config.get("codec_pipeline.io_pool_threshold_us", None),
     }
 
 
@@ -167,13 +166,6 @@ class ZarrsCodecPipeline(CodecPipeline):
             python_impl=get_codec_pipeline_fallback(array_metadata, strict=strict),
         )
 
-    @cached_property
-    def _inner_chunk_shape(self) -> tuple[int, ...] | None:
-        """The inner chunk shape, `()` if unsharded, `None` without a Rust pipeline."""
-        if self.impl is None:
-            return None
-        return tuple(self.impl.inner_chunk_shape())
-
     @property
     def supports_partial_decode(self) -> bool:
         return False
@@ -220,9 +212,7 @@ class ZarrsCodecPipeline(CodecPipeline):
                 raise UnsupportedMetadataError()
             _raise_error_on_non_host_buffer(out)
             self._raise_error_on_unsupported_batch_dtype(batch_info)
-            items = chunk_info_for_read(
-                batch_info, drop_axes, out.shape, self._inner_chunk_shape
-            )
+            items = chunk_info_for_read(batch_info, drop_axes, out.shape)
         except FALLBACK_TO_ZARR_PYTHON:
             if self.python_impl is None:
                 raise
