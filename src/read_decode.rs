@@ -44,13 +44,19 @@ pub(crate) static SANSIO_SCATTERED: AtomicU64 = AtomicU64::new(0);
 /// of a strided selection costs more than the bytes between them.
 const READ_GAP_BYTES: u64 = 64 << 10;
 
+/// The fewest readers by default: a networked or parallel file system (Lustre, object stores)
+/// serves many requests at once, each with real latency, so readers beyond the core count pay
+/// off. The stack's read pool used the same rule.
+const READ_WORKERS_FLOOR: usize = 64;
+
 /// The longest coalesced request for a store without a coalescing hint.
 const MAX_COALESCED_BYTES: u64 = 16 << 20;
 
-/// The read knobs, each one of zarrs' `Resources`; unset keeps zarrs' default.
+/// The read knobs, each one of zarrs' `Resources`; unset keeps zarrs' default, except as noted.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadConfig {
-    /// `io_target`: requests in flight once a slow store's reads move to zarrs' I/O pool.
+    /// `io_target`: requests in flight once a slow store's reads move to zarrs' I/O pool
+    /// (default the number of cores, at least [`READ_WORKERS_FLOOR`]).
     pub io_target: Option<usize>,
     /// `compute_target`: Rayon threads for decodes.
     pub compute_target: Option<usize>,
@@ -66,10 +72,12 @@ pub(crate) struct ReadConfig {
 impl ReadConfig {
     /// The `Resources` of a read of a store with `hints`.
     fn resources(self, hints: ReadHints) -> Resources {
-        let mut resources = Resources::default();
-        if let Some(io_target) = self.io_target {
-            resources = resources.with_io_target(io_target.max(1));
-        }
+        let io_target = self.io_target.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .max(READ_WORKERS_FLOOR)
+        });
+        let mut resources = Resources::default().with_io_target(io_target.max(1));
         if let Some(compute_target) = self.compute_target {
             resources = resources.with_compute_target(compute_target.max(1));
         }
