@@ -8,7 +8,7 @@
 //! What is left here is what zarrs cannot know: where in the output each shard's boxes go.
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use itertools::izip;
@@ -25,15 +25,12 @@ use zarrs::storage::{ReadCoalescing, ReadHints, StoreKey};
 
 use crate::CodecPipelineImpl;
 use crate::chunk_item::ReadItem;
+use crate::store::MAX_COALESCED_BYTES;
 use crate::utils::PyErrExt as _;
 
-/// The fewest readers by default: a networked or parallel file system (Lustre, object stores)
-/// serves many requests at once, each with real latency, so readers beyond the core count pay
-/// off. The stack's read pool used the same rule.
+/// The fewest readers by default: a networked or parallel file system or an object store serves
+/// many requests at once, each with real latency. zarrs caps its readers at 128.
 const READ_WORKERS_FLOOR: usize = 64;
-
-/// The longest coalesced request with `read_gap_bytes` set, for a store without a coalescing hint.
-const MAX_COALESCED_BYTES: u64 = 16 << 20;
 
 /// The read knobs, each one of zarrs' `Resources`; unset keeps zarrs' default, except as noted.
 #[derive(Clone, Copy, Debug)]
@@ -54,20 +51,25 @@ pub(crate) struct ReadConfig {
 
 impl ReadConfig {
     /// The `Resources` of a read of a store with `hints`.
+    ///
+    /// A knob of `0` is unset.
     fn resources(self, hints: ReadHints) -> Resources {
-        let io_target = self.io_target.unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .max(READ_WORKERS_FLOOR)
+        static CORES: OnceLock<usize> = OnceLock::new();
+        let set = |knob: Option<usize>| knob.filter(|&n| n > 0);
+        let io_target = set(self.io_target).unwrap_or_else(|| {
+            let cores = *CORES.get_or_init(|| {
+                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+            });
+            cores.max(READ_WORKERS_FLOOR)
         });
-        let mut resources = Resources::default().with_io_target(io_target.max(1));
-        if let Some(compute_target) = self.compute_target {
-            resources = resources.with_compute_target(compute_target.max(1));
+        let mut resources = Resources::default().with_io_target(io_target);
+        if let Some(compute_target) = set(self.compute_target) {
+            resources = resources.with_compute_target(compute_target);
         }
-        if let Some(limit) = self.fetched_bytes_limit {
-            resources = resources.with_fetched_bytes_limit(Some(limit.max(1)));
+        if let Some(limit) = set(self.fetched_bytes_limit) {
+            resources = resources.with_fetched_bytes_limit(Some(limit));
         }
-        // Only the gap differs from the store's hint
+        // Only the gap differs from the store's hint.
         if let Some(gap) = self.gap_bytes {
             let max_bytes = hints
                 .coalescing
@@ -81,9 +83,53 @@ impl ReadConfig {
     }
 }
 
-/// The prepared decoder slot (the index) of each shard read so far. It grows by a shard's index
-/// for each shard read and is never evicted, as the old read path's index cache was.
+/// The prepared decoder slot (the index) of each shard read so far, never evicted.
 pub(crate) type PreparedCache = Mutex<HashMap<StoreKey, Arc<PreparedSlot>>>;
+
+/// The indexer of a shard's `placement` and the view of `output`, of `output_shape`, or of its
+/// scratch buffer, that it is decoded into.
+///
+/// # Safety
+/// `prove_boxes` holds for the boxes of `placement` and `output`: every output box is in the
+/// output and disjoint from every other. A scratch buffer has this one view.
+unsafe fn placement_view<'p, 'o>(
+    placement: &'p mut Placement<'_>,
+    output: UnsafeCellSlice<'o, u8>,
+    output_shape: &[u64],
+    element_size: usize,
+) -> PyResult<(&'p dyn Indexer, ArrayBytesFixedDisjointView<'p>)>
+where
+    'o: 'p,
+{
+    let (indexer, view): (&dyn Indexer, _) = match placement {
+        // SAFETY (each view): as the caller ensures
+        Placement::Box(in_box, out_box) => (*in_box, unsafe {
+            ArrayBytesFixedDisjointView::new(output, element_size, output_shape, (*out_box).clone())
+        }),
+        Placement::Run(in_boxes, run) => (&*in_boxes, unsafe {
+            ArrayBytesFixedDisjointView::new(
+                output,
+                element_size,
+                &[output_shape.iter().product()],
+                ArraySubset::new_with_ranges(std::slice::from_ref(run)),
+            )
+        }),
+        Placement::Scatter {
+            in_boxes, scratch, ..
+        } => {
+            let len = (scratch.len() / element_size) as u64;
+            (&*in_boxes, unsafe {
+                ArrayBytesFixedDisjointView::new(
+                    UnsafeCellSlice::new(scratch),
+                    element_size,
+                    &[len],
+                    ArraySubset::new_with_shape(vec![len]),
+                )
+            })
+        }
+    };
+    Ok((indexer, view.map_err(view_err)?))
+}
 
 /// A box of a shard and the box of the output its elements land in, of the same shape.
 type BoxPair = (ArraySubset, ArraySubset);
@@ -119,7 +165,6 @@ impl CodecPipelineImpl {
     ) -> PyResult<()> {
         let element_size = self.element_size()?;
         prove_boxes(items, output_shape, output.len(), element_size)?;
-        let output_elements: u64 = output_shape.iter().product();
         let mut placements = items
             .iter()
             .map(|item| place(&item.boxes, output_shape, element_size))
@@ -138,44 +183,14 @@ impl CodecPipelineImpl {
 
         let mut reads = Vec::with_capacity(items.len());
         for ((item, placement), slot) in items.iter().zip(&mut placements).zip(&slots) {
-            // SAFETY (each view): `prove_boxes` holds, so every output box is in the output and
-            // disjoint from every other, and a scratch buffer has this one view.
-            let (indexer, view): (&dyn Indexer, _) = match placement {
-                Placement::Box(in_box, out_box) => (*in_box, unsafe {
-                    ArrayBytesFixedDisjointView::new(
-                        output,
-                        element_size,
-                        output_shape,
-                        (*out_box).clone(),
-                    )
-                }),
-                Placement::Run(in_boxes, run) => (&*in_boxes, unsafe {
-                    ArrayBytesFixedDisjointView::new(
-                        output,
-                        element_size,
-                        &[output_elements],
-                        ArraySubset::new_with_ranges(std::slice::from_ref(run)),
-                    )
-                }),
-                Placement::Scatter {
-                    in_boxes, scratch, ..
-                } => {
-                    let len = (scratch.len() / element_size) as u64;
-                    (&*in_boxes, unsafe {
-                        ArrayBytesFixedDisjointView::new(
-                            UnsafeCellSlice::new(scratch),
-                            element_size,
-                            &[len],
-                            ArraySubset::new_with_shape(vec![len]),
-                        )
-                    })
-                }
-            };
+            // SAFETY: `prove_boxes` holds for `items` and `output`.
+            let (indexer, view) =
+                unsafe { placement_view(placement, output, output_shape, element_size) }?;
             reads.push(ChunkRead {
                 key: item.key.clone(),
                 shape: item.shard_shape.clone(),
                 indexer: PlanIndexer::Borrowed(indexer),
-                target: ArrayBytesTarget::from(view.map_err(view_err)?),
+                target: ArrayBytesTarget::from(view),
                 prepared: slot.as_deref(),
             });
         }

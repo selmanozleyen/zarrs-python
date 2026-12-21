@@ -111,12 +111,15 @@ impl StoreConfig {
     }
 }
 
+/// The longest coalesced request of a store without a coalescing hint of its own.
+pub(crate) const MAX_COALESCED_BYTES: u64 = 16 << 20;
+
 /// The read hints of an HTTP or object store: byte ranges of one value up to 64 KiB apart are read
-/// in one request of at most 16 MiB, as zarrs suggests for object stores.
+/// in one request of at most [`MAX_COALESCED_BYTES`], as zarrs suggests for object stores.
 pub(crate) fn remote_read_hints() -> ReadHints {
     ReadHints::default()
         .with_supports_get_partial(true)
-        .with_coalescing(Some(ReadCoalescing::new(64 << 10, 16 << 20)))
+        .with_coalescing(Some(ReadCoalescing::new(64 << 10, MAX_COALESCED_BYTES)))
 }
 
 /// Every range as `start..end`, if there is at least one and each is bounded and non-empty;

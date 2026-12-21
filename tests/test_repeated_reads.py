@@ -32,6 +32,16 @@ def array(tmp_path: Path) -> tuple[Path, np.ndarray]:
     return path, values
 
 
+def test_the_gate_signal_still_means_what_it_did(
+    array: tuple[Path, np.ndarray],
+) -> None:
+    """`store.read_only` decides whether shard indexes are kept, so a zarr change would matter."""
+    path, _ = array
+    assert zarr.open_array(path, mode="r").store.read_only is True
+    assert zarr.open_array(path, mode="r+").store.read_only is False
+    assert zarr.open_array(path, mode="a").store.read_only is False
+
+
 def test_repeated_integer_reads_agree(array: tuple[Path, np.ndarray]) -> None:
     """Reading the same rows of a sharded array again gives the same values."""
     path, truth = array

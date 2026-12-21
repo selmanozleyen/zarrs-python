@@ -296,8 +296,8 @@ def _box_args(entry, shape: tuple[int, ...], drop_axes: tuple[int, ...]) -> tupl
         if axis is None:
             return None
         runs.append(axis)
-    # The description is 16 bytes per run, so a read of one-element runs (a strided
-    # last axis) holds up to 4x a float32 output in coordinates while it runs.
+    # The description is 24 bytes per run, so a read of one-element runs (a strided
+    # last axis) holds up to 6x a float32 output in coordinates while it runs.
     return byte_getter.path, chunk_shape, tuple(shape), runs
 
 
