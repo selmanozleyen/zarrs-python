@@ -18,6 +18,7 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rayon_iter_concurrent_limit::iter_concurrent_limit;
 use unsafe_cell_slice::UnsafeCellSlice;
 use utils::is_whole_chunk;
+use zarrs::array::codec::driver::StoreLatency;
 use zarrs::array::{
     ArrayBytes, ArrayMetadata, ArrayToBytesCodecTraits, CodecChain, CodecChainBound, CodecOptions,
     CodecSpecificOptions, CowBytes, DataType, FillValue, Resources, update_array_bytes,
@@ -65,6 +66,9 @@ pub(crate) struct CodecPipelineImpl {
     /// Each shard's prepared decoder (its decoded index), kept across reads of a read-only
     /// store only: a write moves the bytes an index addresses.
     pub(crate) prepared: Option<read_decode::PreparedCache>,
+    /// The store's latest measured request latency, so a read of a store found slow skips timing
+    /// a request before moving its requests to zarrs' reader pool.
+    pub(crate) latency: StoreLatency,
 }
 
 impl CodecPipelineImpl {
@@ -347,6 +351,7 @@ impl CodecPipelineImpl {
             fill_value,
             data_type,
             prepared: writable_store.is_none().then(Default::default),
+            latency: StoreLatency::new(),
             writable_store,
         })
     }

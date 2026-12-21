@@ -196,6 +196,7 @@ impl CodecPipelineImpl {
         let result = retrieve_chunks_into(
             &self.codec_chain,
             &self.readable_store,
+            Some(&self.latency),
             reads,
             &self.codec_options,
             &config.resources(self.readable_store.read_hints()),
