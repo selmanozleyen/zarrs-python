@@ -32,6 +32,11 @@ use crate::utils::PyErrExt as _;
 /// many requests at once, each with real latency. zarrs caps its readers at 128.
 const READ_WORKERS_FLOOR: usize = 64;
 
+/// The gap of the reads that wait for I/O by default: a request that waits for a device or a
+/// server costs more than reading the bytes between two ranges this close (zarrs' hint for object
+/// stores, against 4 KiB for a local filesystem).
+const READ_GAP_BYTES: u64 = 64 << 10;
+
 /// The read knobs, each one of zarrs' `Resources`; unset keeps zarrs' default, except as noted.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadConfig {
@@ -43,7 +48,7 @@ pub(crate) struct ReadConfig {
     /// `fetched_bytes_limit`: fetched but not yet decoded bytes.
     pub fetched_bytes_limit: Option<usize>,
     /// `read_coalescing`'s gap: byte ranges of a value this close are read as one request by a
-    /// reader (default: the store's hint). zarrs reads without waiting with the store's hint.
+    /// reader (default [`READ_GAP_BYTES`]). zarrs reads without waiting with the store's hint.
     pub gap_bytes: Option<u64>,
 }
 
@@ -67,13 +72,13 @@ impl ReadConfig {
         if let Some(limit) = set(self.fetched_bytes_limit) {
             resources = resources.with_fetched_bytes_limit(Some(limit));
         }
-        // Only the gap differs from the store's hint.
-        if let Some(gap) = self.gap_bytes {
-            let max_bytes = hints
-                .coalescing
-                .map_or(MAX_COALESCED_BYTES, |c| c.max_coalesced_bytes);
-            resources = resources.with_read_coalescing(Some(ReadCoalescing::new(gap, max_bytes)));
-        }
+        // The gap and span of reads that wait, wider than a local filesystem hints
+        let gap = self.gap_bytes.unwrap_or(READ_GAP_BYTES);
+        let max_bytes = hints
+            .coalescing
+            .map_or(MAX_COALESCED_BYTES, |c| c.max_coalesced_bytes)
+            .max(MAX_COALESCED_BYTES);
+        resources = resources.with_read_coalescing(Some(ReadCoalescing::new(gap, max_bytes)));
         resources
     }
 }
