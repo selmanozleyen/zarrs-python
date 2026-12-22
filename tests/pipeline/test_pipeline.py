@@ -126,16 +126,10 @@ def test_direct_io(tmp_path: Path) -> None:
     np.testing.assert_array_equal(z[...], ground_truth_arr)
 
 
-def _open_fds(under: Path | None = None) -> int:
-    """The open file descriptors, or only those of regular files under `under`."""
-    fd_dir = Path("/proc/self/fd")
-    if not fd_dir.is_dir():
-        fd_dir = Path("/dev/fd")
-    fds = list(fd_dir.iterdir())
-    if under is None:
-        return len(fds)
+def _open_files(under: Path) -> int:
+    """The open file descriptors of regular files under `under` (needs `/proc/self/fd`)."""
     files = 0
-    for fd in fds:
+    for fd in Path("/proc/self/fd").iterdir():
         try:
             target = fd.readlink()
         except OSError:
@@ -154,9 +148,7 @@ def _sharded_array(path: Path) -> np.ndarray:
     return ground_truth_arr
 
 
-@pytest.mark.skipif(
-    platform.system() == "Windows", reason="needs /proc/self/fd or /dev/fd"
-)
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc/self/fd")
 @pytest.mark.parametrize("cache_size", [0, 4])
 def test_file_handle_cache(tmp_path: Path, cache_size: int) -> None:
     path = tmp_path / "foo.zarr"
@@ -169,4 +161,4 @@ def test_file_handle_cache(tmp_path: Path, cache_size: int) -> None:
         z = zarr.open_array(path, mode="r")
         np.testing.assert_array_equal(z[...], ground_truth_arr)
         # Shard files stay open only while the cache is enabled.
-        assert _open_fds(path) == cache_size
+        assert _open_files(path) == cache_size

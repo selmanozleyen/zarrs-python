@@ -55,7 +55,7 @@ pub(crate) struct ReadConfig {
 impl ReadConfig {
     /// The `Resources` of a read of a store with `hints`.
     ///
-    /// A knob of `0` is unset.
+    /// A thread or byte count knob of `0` is unset; a gap of `0` merges only touching ranges.
     fn resources(self, hints: ReadHints) -> Resources {
         static CORES: OnceLock<usize> = OnceLock::new();
         let set = |knob: Option<usize>| knob.filter(|&n| n > 0);
@@ -72,13 +72,16 @@ impl ReadConfig {
         if let Some(limit) = set(self.fetched_bytes_limit) {
             resources = resources.with_fetched_bytes_limit(Some(limit));
         }
-        // The gap and span of reads that wait, wider than a local filesystem hints
-        let gap = self.gap_bytes.unwrap_or(READ_GAP_BYTES);
-        let max_bytes = hints
-            .coalescing
-            .map_or(MAX_COALESCED_BYTES, |c| c.max_coalesced_bytes)
-            .max(MAX_COALESCED_BYTES);
-        resources = resources.with_read_coalescing(Some(ReadCoalescing::new(gap, max_bytes)));
+        // The gap and span of reads that wait, wider than a local filesystem hints, unless the
+        // store's requests are not to be coalesced
+        if hints.coalescing.is_none_or(|c| c.max_coalesced_bytes > 0) {
+            let gap = self.gap_bytes.unwrap_or(READ_GAP_BYTES);
+            let max_bytes = hints
+                .coalescing
+                .map_or(MAX_COALESCED_BYTES, |c| c.max_coalesced_bytes)
+                .max(MAX_COALESCED_BYTES);
+            resources = resources.with_read_coalescing(Some(ReadCoalescing::new(gap, max_bytes)));
+        }
         resources
     }
 }
