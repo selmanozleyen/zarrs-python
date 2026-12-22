@@ -29,6 +29,7 @@ from .utils import (
     DiscontiguousArrayError,
     FillValueNoneError,
     UnsupportedVIndexingError,
+    chunk_info_for_read,
     make_chunk_info_for_rust_with_indices,
 )
 
@@ -191,9 +192,7 @@ class ZarrsCodecPipeline(CodecPipeline):
                 raise UnsupportedMetadataError()
             _raise_error_on_non_host_buffer(out)
             self._raise_error_on_unsupported_batch_dtype(batch_info)
-            chunks_desc = make_chunk_info_for_rust_with_indices(
-                batch_info, drop_axes, out.shape
-            )
+            items = chunk_info_for_read(batch_info, drop_axes, out.shape)
         except (
             UnsupportedMetadataError,
             UnsupportedBufferError,
@@ -209,9 +208,7 @@ class ZarrsCodecPipeline(CodecPipeline):
         else:
             out: NDArrayLike = out.as_ndarray_like()
             await asyncio.to_thread(
-                self.impl.retrieve_chunks_and_apply_index,
-                chunks_desc.chunk_info_with_indices,
-                out,
+                self.impl.retrieve_chunk_items_and_apply_index, items, out
             )
             return None
 

@@ -4,6 +4,7 @@
 import builtins
 import typing
 
+import numpy
 import numpy.typing
 import zarr.abc.store
 
@@ -19,6 +20,35 @@ class ChunkItem:
     ) -> ChunkItem: ...
 
 @typing.final
+class ChunkItems:
+    r"""
+    A batch of read items, built and held in Rust.
+    """
+    def __new__(cls) -> ChunkItems: ...
+    def __len__(self) -> builtins.int:
+        r"""
+        The number of read items pushed so far.
+        """
+    def push_box(
+        self,
+        key: builtins.str,
+        shard_shape: typing.Sequence[builtins.int],
+        out_shape: typing.Sequence[builtins.int],
+        runs: typing.Sequence[
+            tuple[
+                numpy.typing.NDArray[numpy.int64],
+                numpy.typing.NDArray[numpy.int64],
+                numpy.typing.NDArray[numpy.int64],
+            ]
+        ],
+    ) -> None:
+        r"""
+        Push one shard's orthogonal selection: per axis, runs `lo[r]..lo[r] + len[r]` of the
+        shard, each written from output offset `out[r]` on. The runs need not be sorted or
+        adjacent, so an index array in any order is a run per index (or per consecutive group).
+        """
+
+@typing.final
 class CodecPipelineImpl:
     def __new__(
         cls,
@@ -32,10 +62,8 @@ class CodecPipelineImpl:
         direct_io: builtins.bool = False,
         file_handle_cache_size: builtins.int = 0,
     ) -> CodecPipelineImpl: ...
-    def retrieve_chunks_and_apply_index(
-        self,
-        chunk_descriptions: typing.Sequence[ChunkItem],
-        value: numpy.typing.NDArray[typing.Any],
+    def retrieve_chunk_items_and_apply_index(
+        self, chunk_items: ChunkItems, value: numpy.typing.NDArray[typing.Any]
     ) -> None: ...
     def store_chunks_with_indices(
         self,

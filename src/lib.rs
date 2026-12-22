@@ -16,12 +16,9 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rayon_iter_concurrent_limit::iter_concurrent_limit;
 use unsafe_cell_slice::UnsafeCellSlice;
 use utils::is_whole_chunk;
-use zarrs::array::codec::driver::{ChunkRead, retrieve_chunks_into};
-use zarrs::array::codec::plan::PlanIndexer;
 use zarrs::array::{
-    ArrayBytes, ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayMetadata,
-    ArrayToBytesCodecTraits, CodecChain, CodecChainBound, CodecOptions, CodecSpecificOptions,
-    CowBytes, DataType, FillValue, Resources, update_array_bytes,
+    ArrayBytes, ArrayMetadata, ArrayToBytesCodecTraits, CodecChain, CodecChainBound, CodecOptions,
+    CodecSpecificOptions, CowBytes, DataType, FillValue, Resources, update_array_bytes,
 };
 use zarrs::config::global_config;
 use zarrs::convert::array_metadata_v2_to_v3;
@@ -32,6 +29,7 @@ use zarrs::storage::{
 
 mod chunk_item;
 mod concurrency;
+mod read_decode;
 mod runtime;
 mod store;
 #[cfg(test)]
@@ -210,6 +208,14 @@ impl CodecPipelineImpl {
         Ok(slice)
     }
 
+    fn element_size(&self) -> PyResult<usize> {
+        self.data_type
+            .as_fixed()
+            .map(|fixed| fixed.size())
+            .ok_or("variable length data type not supported")
+            .map_py_err::<PyTypeError>()
+    }
+
     fn nparray_to_unsafe_cell_slice<'a>(
         value: &'a Bound<'_, PyUntypedArray>,
     ) -> Result<UnsafeCellSlice<'a, u8>, PyErr> {
@@ -316,59 +322,33 @@ impl CodecPipelineImpl {
         })
     }
 
-    fn retrieve_chunks_and_apply_index(
+    fn retrieve_chunk_items_and_apply_index(
         &self,
         py: Python,
-        chunk_descriptions: Vec<chunk_item::ChunkItem>, // FIXME: Ref / iterable?
+        chunk_items: PyRef<'_, chunk_item::ChunkItems>,
         value: &Bound<'_, PyUntypedArray>,
     ) -> PyResult<()> {
-        // Get input array
-        let output = Self::nparray_to_unsafe_cell_slice(value)?;
-
-        if chunk_descriptions.is_empty() {
-            return Ok(());
+        let items = chunk_items.as_slice();
+        // Length-one axes do not move a byte: the read path adds them for dropped scalar axes.
+        let squeezed =
+            |dims: &mut dyn Iterator<Item = u64>| dims.filter(|d| *d != 1).collect::<Vec<_>>();
+        let output_shape = chunk_items.output_shape().unwrap_or_default();
+        if !items.is_empty()
+            && squeezed(&mut value.shape().iter().map(|&d| d as u64))
+                != squeezed(&mut output_shape.iter().copied())
+        {
+            return Err(PyValueError::new_err(format!(
+                "the output has shape {:?}, the selection {output_shape:?}",
+                value.shape(),
+            )));
         }
-        // FIXME: the `_into` reads only support fixed length data types.
-        let element_size = self
-            .data_type
-            .as_fixed()
-            .map(|fixed| fixed.size())
-            .ok_or("variable length data type not supported")
-            .map_py_err::<PyTypeError>()?;
-        let codec_options = self.codec_options.clone();
-
-        py.detach(move || {
-            let reads = chunk_descriptions
-                .into_iter()
-                .map(|item| {
-                    // SAFETY: the chunks of a read write disjoint subsets of the output
-                    let view = unsafe {
-                        ArrayBytesFixedDisjointView::new(
-                            output,
-                            element_size,
-                            bytemuck::must_cast_slice(&item.array_shape),
-                            item.subset,
-                        )
-                    }
-                    .map_py_err::<PyRuntimeError>()?;
-                    Ok(ChunkRead {
-                        key: item.key,
-                        shape: item.shape,
-                        indexer: PlanIndexer::Subset(item.chunk_subset),
-                        target: ArrayBytesTarget::Fixed(view),
-                        prepared: None,
-                    })
-                })
-                .collect::<PyResult<Vec<_>>>()?;
-            retrieve_chunks_into(
-                &self.codec_chain,
-                &self.readable_store,
-                reads,
-                &codec_options,
-                &Resources::default(),
-            )
-            .map_py_err::<PyRuntimeError>()
-        })
+        let output = Self::nparray_to_unsafe_cell_slice(value)?;
+        if output.len() != value.len() * self.element_size()? {
+            return Err(PyValueError::new_err(
+                "the output's element size is not the array's".to_string(),
+            ));
+        }
+        py.detach(|| self.retrieve_chunk_units(items, output_shape, output))
     }
 
     fn store_chunks_with_indices(
@@ -461,6 +441,8 @@ pub mod _internal {
     use super::CodecPipelineImpl;
     #[pymodule_export]
     use super::chunk_item::ChunkItem;
+    #[pymodule_export]
+    use super::chunk_item::ChunkItems;
 }
 
 define_stub_info_gatherer!(stub_info);
