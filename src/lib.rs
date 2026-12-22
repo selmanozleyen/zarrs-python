@@ -57,6 +57,9 @@ pub(crate) struct CodecPipelineImpl {
     pub(crate) num_threads: usize,
     pub(crate) fill_value: FillValue,
     pub(crate) data_type: DataType,
+    /// Each shard's prepared decoder (its decoded index), kept across reads of a read-only
+    /// store, as nothing else may change the shard while it is open read-only.
+    pub(crate) prepared: Option<read_decode::PreparedCache>,
 }
 
 impl CodecPipelineImpl {
@@ -318,6 +321,7 @@ impl CodecPipelineImpl {
             num_threads,
             fill_value,
             data_type,
+            prepared: writable_store.is_none().then(Default::default),
             writable_store,
         })
     }
