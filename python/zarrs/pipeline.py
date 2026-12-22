@@ -67,7 +67,6 @@ def _read_config() -> dict[str, Any]:
         "decode_workers": config.get("codec_pipeline.decode_workers", None),
         "read_ahead_bytes": config.get("codec_pipeline.read_ahead_bytes", None),
         "read_gap_bytes": config.get("codec_pipeline.read_gap_bytes", None),
-        "io_pool_threshold_us": config.get("codec_pipeline.io_pool_threshold_us", None),
     }
 
 

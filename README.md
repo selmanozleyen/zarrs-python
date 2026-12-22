@@ -55,12 +55,10 @@ The `ZarrsCodecPipeline` specific options are:
 - `codec_pipeline.read_buffer_pool_size`: the bytes of read buffers the filesystem store keeps for reuse by later reads of the same size (reads of 64 KiB or more), which spares concurrent reads allocating and freeing large buffers.
   - Defaults to 64 MiB per `Array` object, filled only by buffers in use at once; `0` disables it. Applies to filesystem stores without `direct_io`.
 - `codec_pipeline.read_workers`, `decode_workers` and `read_ahead_bytes`: a read is one call into `zarrs`, which reads and decodes the chunks (shards) of a selection. Each is read per read call, and `0` or `None` means its default.
-  - `read_workers`: the storage requests in flight once a read finds the store slow (its first request takes longer than `io_pool_threshold_us`). Defaults to the number of cores, at least 64; `zarrs` caps it at 128.
+  - `read_workers`: the reader threads, one chunk (shard) each, of a read of more chunks than `decode_workers`. Defaults to the number of cores, at least 64; `zarrs` caps it at 128.
   - `decode_workers`: how many chunks are decoded at once on the Rayon pool. Defaults to the number of Rayon threads.
   - `read_ahead_bytes`: the most bytes fetched for chunks in flight and not yet decoded. Defaults to 256 MiB.
-- `codec_pipeline.read_gap_bytes` and `io_pool_threshold_us`: advanced; both are read per read call.
-  - `read_gap_bytes`: byte ranges of one stored value this close are read as one request. Defaults to the store's hint (4 KiB for a local filesystem, 64 KiB for HTTP and object stores), widened to at least 64 KiB once a read finds the store slow.
-  - `io_pool_threshold_us`: the first request latency, in microseconds, above which a read moves its requests to `zarrs`' reader pool. Defaults to 100; `0` always uses the reader pool.
+- `codec_pipeline.read_gap_bytes`: byte ranges of one stored value this close are read as one request (advanced, read per read call). Defaults to the store's hint (4 KiB for a local filesystem, 64 KiB for HTTP and object stores).
 - `codec_pipeline.direct_io`: enable `O_DIRECT` read/write, needs support from the operating system (currently only Linux) and file system.
   - Defaults to `False`.
 - `codec_pipeline.strict`: raise exceptions for unsupported operations instead of falling back to the default codec pipeline of `zarr-python`.
@@ -84,7 +82,6 @@ zarr.config.set({
         "decode_workers": None,
         "read_ahead_bytes": None,
         "read_gap_bytes": None,
-        "io_pool_threshold_us": None,
         "direct_io": False,
         "strict": False,
     },

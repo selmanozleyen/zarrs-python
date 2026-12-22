@@ -1,7 +1,7 @@
 //! Reading a batch through zarrs' sans-I/O driver: one `retrieve_chunks_into` call per batch.
 //!
-//! zarrs schedules the batch: chunks (shards) run on Rayon, sized from `Resources`, and move to
-//! zarrs' lazy I/O pool once a timed first request is slower than `sync_io_pool_threshold`. Inside
+//! zarrs schedules the batch: with more chunks (shards) than decoders, each is read on a reader
+//! thread and its decodes run on Rayon; otherwise the chunks are read and decoded on Rayon. Inside
 //! a shard, the sharding planner reads the index, coalesces the subchunk byte ranges and plans one
 //! decode per subchunk for all of the boxes it holds.
 //!
@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
 
 use itertools::izip;
 use pyo3::PyResult;
@@ -43,10 +42,8 @@ pub(crate) struct ReadConfig {
     /// `fetched_bytes_limit`: fetched but not yet decoded bytes.
     pub fetched_bytes_limit: Option<usize>,
     /// `read_coalescing`'s gap: byte ranges of a value this close are read as one request
-    /// (default: the store's hint, widened by zarrs for a slow store).
+    /// (default: the store's hint).
     pub gap_bytes: Option<u64>,
-    /// `sync_io_pool_threshold`: a first request slower than this moves reads to the I/O pool.
-    pub io_pool_threshold_us: Option<u64>,
 }
 
 impl ReadConfig {
@@ -75,9 +72,6 @@ impl ReadConfig {
                 .coalescing
                 .map_or(MAX_COALESCED_BYTES, |c| c.max_coalesced_bytes);
             resources = resources.with_read_coalescing(Some(ReadCoalescing::new(gap, max_bytes)));
-        }
-        if let Some(us) = self.io_pool_threshold_us {
-            resources = resources.with_sync_io_pool_threshold(Some(Duration::from_micros(us)));
         }
         resources
     }
@@ -200,9 +194,7 @@ impl CodecPipelineImpl {
             &self.readable_store,
             reads,
             &self.codec_options,
-            &config
-                .resources(self.readable_store.read_hints())
-                .with_store_latency(Some(self.latency.clone())),
+            &config.resources(self.readable_store.read_hints()),
         )
         .map_py_err::<PyRuntimeError>();
         // Forget the slots this read left empty: whole reads, missing shards, failures.

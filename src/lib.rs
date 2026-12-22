@@ -18,8 +18,7 @@ use unsafe_cell_slice::UnsafeCellSlice;
 use utils::is_whole_chunk;
 use zarrs::array::{
     ArrayBytes, ArrayMetadata, ArrayToBytesCodecTraits, CodecChain, CodecChainBound, CodecOptions,
-    CodecSpecificOptions, CowBytes, DataType, FillValue, Resources, StoreLatency,
-    update_array_bytes,
+    CodecSpecificOptions, CowBytes, DataType, FillValue, Resources, update_array_bytes,
 };
 use zarrs::config::global_config;
 use zarrs::convert::array_metadata_v2_to_v3;
@@ -68,9 +67,6 @@ pub(crate) struct CodecPipelineImpl {
     /// Each shard's prepared decoder (its decoded index), kept across reads of a read-only
     /// store only: a write moves the bytes an index addresses.
     pub(crate) prepared: Option<read_decode::PreparedCache>,
-    /// The store's latest measured request latency, so a read of a store found slow skips timing
-    /// a request before moving its requests to zarrs' reader pool.
-    pub(crate) latency: StoreLatency,
 }
 
 impl CodecPipelineImpl {
@@ -356,12 +352,11 @@ impl CodecPipelineImpl {
             fill_value,
             data_type,
             prepared: writable_store.is_none().then(Default::default),
-            latency: StoreLatency::new(),
             writable_store,
         })
     }
 
-    #[pyo3(signature = (chunk_items, value, read_workers=None, decode_workers=None, read_ahead_bytes=None, read_gap_bytes=None, io_pool_threshold_us=None))]
+    #[pyo3(signature = (chunk_items, value, read_workers=None, decode_workers=None, read_ahead_bytes=None, read_gap_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn retrieve_chunk_items_and_apply_index(
         &self,
@@ -372,7 +367,6 @@ impl CodecPipelineImpl {
         decode_workers: Option<usize>,
         read_ahead_bytes: Option<usize>,
         read_gap_bytes: Option<u64>,
-        io_pool_threshold_us: Option<u64>,
     ) -> PyResult<()> {
         // zarrs' Rayon and I/O pool threads do not survive a fork either.
         fork::check()?;
@@ -382,7 +376,6 @@ impl CodecPipelineImpl {
             compute_target: decode_workers,
             fetched_bytes_limit: read_ahead_bytes,
             gap_bytes: read_gap_bytes,
-            io_pool_threshold_us,
         };
         self.warn_read_ignores_chunk_concurrency(py)?;
         // Length-one axes do not move a byte: the read path adds them for dropped scalar axes.
