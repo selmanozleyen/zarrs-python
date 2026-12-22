@@ -43,8 +43,8 @@ pub(crate) struct ReadConfig {
     /// `fetched_bytes_limit`: fetched but not yet decoded bytes.
     pub fetched_bytes_limit: Option<usize>,
     /// `read_coalescing`'s gap: byte ranges of a value this close are read as one request by a
-    /// reader (default: the store's hint for reads that wait). zarrs reads without waiting as the
-    /// store hints for such reads.
+    /// reader (default: the store's hint, wider for a chunk the store found would block). zarrs
+    /// reads without waiting as the store hints.
     pub gap_bytes: Option<u64>,
 }
 
