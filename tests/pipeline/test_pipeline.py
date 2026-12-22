@@ -126,11 +126,23 @@ def test_direct_io(tmp_path: Path) -> None:
     np.testing.assert_array_equal(z[...], ground_truth_arr)
 
 
-def _open_fds() -> int:
+def _open_fds(under: Path | None = None) -> int:
+    """The open file descriptors, or only those of regular files under `under`."""
     fd_dir = Path("/proc/self/fd")
     if not fd_dir.is_dir():
         fd_dir = Path("/dev/fd")
-    return len(list(fd_dir.iterdir()))
+    fds = list(fd_dir.iterdir())
+    if under is None:
+        return len(fds)
+    files = 0
+    for fd in fds:
+        try:
+            target = fd.readlink()
+        except OSError:
+            continue
+        if target.is_relative_to(under.resolve()) and target.is_file():
+            files += 1
+    return files
 
 
 def _sharded_array(path: Path) -> np.ndarray:
@@ -154,8 +166,7 @@ def test_file_handle_cache(tmp_path: Path, cache_size: int) -> None:
         "codec_pipeline.path": "zarrs.ZarrsCodecPipeline",
         "codec_pipeline.file_handle_cache_size": cache_size,
     }):
-        before = _open_fds()
         z = zarr.open_array(path, mode="r")
         np.testing.assert_array_equal(z[...], ground_truth_arr)
         # Shard files stay open only while the cache is enabled.
-        assert _open_fds() - before == cache_size
+        assert _open_fds(path) == cache_size

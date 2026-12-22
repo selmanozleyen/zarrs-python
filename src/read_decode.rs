@@ -1,9 +1,10 @@
 //! Reading a batch through zarrs' sans-I/O driver: one `retrieve_chunks_into` call per batch.
 //!
-//! zarrs schedules the batch: with more chunks (shards) than decoders, each is read on a reader
-//! thread and its decodes run on Rayon; otherwise the chunks are read and decoded on Rayon. Inside
-//! a shard, the sharding planner reads the index, coalesces the subchunk byte ranges and plans one
-//! decode per subchunk for all of the boxes it holds.
+//! zarrs schedules the batch: with more chunks (shards) than decoders, a chunk whose bytes the store
+//! serves without waiting (e.g. from the page cache) is read and decoded on Rayon, and any other is
+//! read on a reader thread, its decodes running on Rayon; otherwise the chunks are read and decoded
+//! on Rayon. Inside a shard, the sharding planner reads the index, coalesces the subchunk byte
+//! ranges and plans one decode per subchunk for all of the boxes it holds.
 //!
 //! What is left here is what zarrs cannot know: where in the output each shard's boxes go.
 use std::collections::HashMap;
@@ -34,15 +35,15 @@ const READ_WORKERS_FLOOR: usize = 64;
 /// The read knobs, each one of zarrs' `Resources`; unset keeps zarrs' default, except as noted.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadConfig {
-    /// `io_target`: requests in flight once a slow store's reads move to zarrs' I/O pool
-    /// (default the number of cores, at least [`READ_WORKERS_FLOOR`]).
+    /// `io_target`: reader threads for the chunks whose reads would wait (default the number of
+    /// cores, at least [`READ_WORKERS_FLOOR`]).
     pub io_target: Option<usize>,
     /// `compute_target`: Rayon threads for decodes.
     pub compute_target: Option<usize>,
     /// `fetched_bytes_limit`: fetched but not yet decoded bytes.
     pub fetched_bytes_limit: Option<usize>,
-    /// `read_coalescing`'s gap: byte ranges of a value this close are read as one request
-    /// (default: the store's hint).
+    /// `read_coalescing`'s gap: byte ranges of a value this close are read as one request by a
+    /// reader (default: the store's hint). zarrs reads without waiting with the store's hint.
     pub gap_bytes: Option<u64>,
 }
 
