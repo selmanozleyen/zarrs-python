@@ -59,7 +59,7 @@ The `ZarrsCodecPipeline` specific options are:
   - `read_workers`: the reader threads, one chunk (shard) each, of a read of more chunks than `decode_workers`. A chunk the store serves without waiting for I/O (on Linux, a filesystem store's data in the page cache) is read and decoded on a decode worker instead. Defaults to the number of cores, at least 64; `zarrs` caps it at 128.
   - `decode_workers`: how many chunks are decoded at once on the Rayon pool. Defaults to the number of Rayon threads.
   - `read_ahead_bytes`: the most bytes fetched for chunks in flight and not yet decoded. Defaults to 256 MiB.
-- `codec_pipeline.read_gap_bytes`: byte ranges of one stored value this close are read as one request by a reader, for chunks whose reads wait for I/O (advanced, read per read call). Defaults to 64 KiB, with requests of up to 16 MiB; `0` merges only touching ranges. A chunk served without waiting (from the page cache) is read with the store's hint (4 KiB for a local filesystem).
+- `codec_pipeline.read_gap_bytes`: byte ranges of one stored value this close are read as one request by a reader, for chunks whose reads wait for I/O (advanced, read per read call). Defaults to the store's hint for reads that wait (64 KiB for a local filesystem, HTTP and object stores); `0` merges only touching ranges. A chunk served without waiting (from the page cache) is read as the store hints for such reads (4 KiB for a local filesystem).
 - `codec_pipeline.direct_io`: enable `O_DIRECT` read/write, needs support from the operating system (currently only Linux) and file system.
   - Defaults to `False`.
 - `codec_pipeline.strict`: raise exceptions for unsupported operations instead of falling back to the default codec pipeline of `zarr-python`.
