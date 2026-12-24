@@ -191,12 +191,13 @@ impl CodecPipelineImpl {
             });
         }
 
+        let resources = config.resources(self.readable_store.read_hints());
         let result = retrieve_chunks_into(
             &self.codec_chain,
             &self.readable_store,
             reads,
             &self.codec_options,
-            &config.resources(self.readable_store.read_hints()),
+            &resources,
         )
         .map_py_err::<PyRuntimeError>();
         // Forget the slots this read left empty: whole reads, missing shards, failures.
@@ -210,36 +211,50 @@ impl CodecPipelineImpl {
         }
         result?;
 
-        // Copy each scratch buffer, box by box, to its output boxes.
-        placements
-            .into_par_iter()
-            .try_for_each(|placement| -> PyResult<()> {
-                let Placement::Scatter {
+        // Copy each scratch buffer, box by box, to its output boxes. As zarrs offloads a decode
+        // step, a copy of at least the offload threshold runs on Rayon, and a smaller one on this
+        // thread: a parallel loop wakes every Rayon thread, which spin a while before sleeping, and
+        // most reads (e.g. of sorted rows) have no scratch to copy at all.
+        let threshold = resources
+            .compute_offload_threshold()
+            .map_or(usize::MAX, |bytes| {
+                usize::try_from(bytes).unwrap_or(usize::MAX)
+            });
+        let (large, small): (Vec<_>, Vec<_>) = placements
+            .into_iter()
+            .filter_map(|placement| match placement {
+                Placement::Scatter {
                     out_boxes, scratch, ..
-                } = placement
-                else {
-                    return Ok(());
-                };
-                let mut at = 0;
-                for out_box in out_boxes {
-                    let n =
-                        usize::try_from(out_box.num_elements()).map_err(view_err)? * element_size;
-                    // SAFETY: as above; the read that wrote the output has ended.
-                    let mut view = unsafe {
-                        ArrayBytesFixedDisjointView::new(
-                            output,
-                            element_size,
-                            output_shape,
-                            out_box.clone(),
-                        )
-                    }
-                    .map_err(view_err)?;
-                    view.copy_from_slice(&scratch[at..at + n])
-                        .map_err(view_err)?;
-                    at += n;
-                }
-                Ok(())
+                } => Some((out_boxes, scratch)),
+                Placement::Box(..) | Placement::Run(..) => None,
             })
+            .partition(|(_, scratch)| scratch.len() >= threshold);
+        let scatter = |(out_boxes, scratch): (Vec<&ArraySubset>, Vec<u8>)| -> PyResult<()> {
+            let mut at = 0;
+            for out_box in out_boxes {
+                let n = usize::try_from(out_box.num_elements()).map_err(view_err)? * element_size;
+                // SAFETY: as above; the read that wrote the output has ended.
+                let mut view = unsafe {
+                    ArrayBytesFixedDisjointView::new(
+                        output,
+                        element_size,
+                        output_shape,
+                        out_box.clone(),
+                    )
+                }
+                .map_err(view_err)?;
+                view.copy_from_slice(&scratch[at..at + n])
+                    .map_err(view_err)?;
+                at += n;
+            }
+            Ok(())
+        };
+        small.into_iter().try_for_each(scatter)?;
+        match large.len() {
+            0 => Ok(()),
+            1 => large.into_iter().try_for_each(scatter),
+            _ => large.into_par_iter().try_for_each(scatter),
+        }
     }
 }
 
