@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use itertools::izip;
 use pyo3::PyResult;
 use pyo3::exceptions::PyRuntimeError;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::array::codec::driver::{ChunkRead, PreparedSlot, retrieve_chunks_into};
 use zarrs::array::codec::plan::PlanIndexer;
@@ -131,12 +131,13 @@ impl CodecPipelineImpl {
                 prepared: slot.as_deref(),
             });
         }
+        let resources = Resources::default();
         let result = retrieve_chunks_into(
             &self.codec_chain,
             &self.readable_store,
             reads,
             &self.codec_options,
-            &Resources::default(),
+            &resources,
         )
         .map_py_err::<PyRuntimeError>();
         // Forget the slots this read left empty: whole reads, missing shards, failures.
@@ -150,36 +151,58 @@ impl CodecPipelineImpl {
         }
         result?;
 
-        // Copy each scratch buffer, box by box, to its output boxes.
-        placements
-            .into_par_iter()
-            .try_for_each(|placement| -> PyResult<()> {
-                let Placement::Scatter {
+        // Copy each scratch buffer, box by box, to its output boxes: on Rayon only if there are
+        // bytes enough for tasks of at least zarrs' offload threshold each, as zarrs offloads a
+        // decode step, else on this thread. A parallel loop wakes every Rayon thread, which spin a
+        // while before sleeping, and most reads (e.g. of sorted rows) have no scratch to copy.
+        let threshold = resources
+            .compute_offload_threshold()
+            .map_or(usize::MAX, |bytes| {
+                usize::try_from(bytes).unwrap_or(usize::MAX)
+            });
+        let scatters: Vec<(Vec<&ArraySubset>, Vec<u8>)> = placements
+            .into_iter()
+            .filter_map(|placement| match placement {
+                Placement::Scatter {
                     out_boxes, scratch, ..
-                } = placement
-                else {
-                    return Ok(());
-                };
-                let mut at = 0;
-                for out_box in out_boxes {
-                    let n =
-                        usize::try_from(out_box.num_elements()).map_err(view_err)? * element_size;
-                    // SAFETY: as above; the read that wrote the output has ended.
-                    let mut view = unsafe {
-                        ArrayBytesFixedDisjointView::new(
-                            output,
-                            element_size,
-                            output_shape,
-                            out_box.clone(),
-                        )
-                    }
-                    .map_err(view_err)?;
-                    view.copy_from_slice(&scratch[at..at + n])
-                        .map_err(view_err)?;
-                    at += n;
-                }
-                Ok(())
+                } => Some((out_boxes, scratch)),
+                Placement::Box(..) | Placement::Run(..) => None,
             })
+            .collect();
+        let bytes: usize = scatters.iter().map(|(_, scratch)| scratch.len()).sum();
+        let scatter = |(out_boxes, scratch): (Vec<&ArraySubset>, Vec<u8>)| -> PyResult<()> {
+            let mut at = 0;
+            for out_box in out_boxes {
+                let n = usize::try_from(out_box.num_elements()).map_err(view_err)? * element_size;
+                // SAFETY: as above; the read that wrote the output has ended.
+                let mut view = unsafe {
+                    ArrayBytesFixedDisjointView::new(
+                        output,
+                        element_size,
+                        output_shape,
+                        out_box.clone(),
+                    )
+                }
+                .map_err(view_err)?;
+                view.copy_from_slice(&scratch[at..at + n])
+                    .map_err(view_err)?;
+                at += n;
+            }
+            Ok(())
+        };
+        if scatters.len() < 2 || bytes / 2 < threshold {
+            scatters.into_iter().try_for_each(scatter)
+        } else {
+            // Scatters enough for a task of about the threshold each
+            let per_task = threshold
+                .saturating_mul(scatters.len())
+                .div_ceil(bytes)
+                .max(1);
+            scatters
+                .into_par_iter()
+                .with_min_len(per_task)
+                .try_for_each(scatter)
+        }
     }
 }
 
