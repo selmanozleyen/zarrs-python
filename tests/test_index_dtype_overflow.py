@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 # served correctly by zarr-python and look like a passing test.
 STRICT = {
     "codec_pipeline.path": "zarrs.ZarrsCodecPipeline",
+    "codec_pipeline.index_array_reads": True,
     "codec_pipeline.strict": True,
 }
 # uint8 arrives as int64; uint64 alone arrives as float64. uint16/uint32 are uint8's path.
