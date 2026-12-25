@@ -3,12 +3,12 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
 use chunk_item::ChunkItem;
-use itertools::Itertools;
 use numpy::npyffi::PyArrayObject;
 use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -23,8 +23,8 @@ use zarrs::array::{
     ArrayBytes, ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayMetadata,
     ArrayToBytesCodecDecodeIntoExt as _, ArrayToBytesCodecTraits, CodecChain, CodecChainBound,
     CodecOptions, CodecSpecificOptions, ComputeResources, CowBytes, DataType, FillValue, Resources,
-    SyncArrayPartialDecoder, SyncArrayPartialDecoderDecodeIntoExt as _, ValidateChecksums,
-    copy_fill_value_into, update_array_bytes,
+    SyncArrayPartialDecoderDecodeIntoExt as _, ValidateChecksums, copy_fill_value_into,
+    update_array_bytes,
 };
 use zarrs::config::global_config;
 use zarrs::convert::array_metadata_v2_to_v3;
@@ -205,6 +205,35 @@ impl CodecPipelineImpl {
         Ok(slice)
     }
 
+    /// The view of `output` that `item` writes.
+    ///
+    /// # Safety
+    /// The views of `output` must not overlap, which holds if the items write disjoint subsets.
+    // TODO: can we guarantee that when this function is called from Python with arbitrary arguments?
+    unsafe fn output_view<'a>(
+        &self,
+        output: UnsafeCellSlice<'a, MaybeUninit<u8>>,
+        item: &ChunkItem,
+    ) -> PyResult<ArrayBytesFixedDisjointView<'a>> {
+        // TODO: why is data_type in `item`, it should be derived from `output`, no?
+        let data_type_size = self
+            .data_type
+            .as_fixed()
+            .map(|fixed| fixed.size())
+            .ok_or("variable length data type not supported")
+            .map_py_err::<PyTypeError>()?;
+        // SAFETY: the caller guarantees that the views do not overlap
+        unsafe {
+            ArrayBytesFixedDisjointView::new(
+                output,
+                data_type_size,
+                bytemuck::must_cast_slice(&item.array_shape),
+                item.subset.clone(),
+            )
+        }
+        .map_py_err::<PyRuntimeError>()
+    }
+
     fn nparray_to_unsafe_cell_slice<'a>(
         value: &'a Bound<'_, PyUntypedArray>,
     ) -> Result<UnsafeCellSlice<'a, MaybeUninit<u8>>, PyErr> {
@@ -223,6 +252,22 @@ impl CodecPipelineImpl {
         };
         Ok(UnsafeCellSlice::new(output))
     }
+}
+
+/// The items of each chunk, in the order the chunks are first seen.
+fn group_by_chunk(items: Vec<ChunkItem>) -> Vec<Vec<ChunkItem>> {
+    let mut chunk_position: HashMap<StoreKey, usize> = HashMap::new();
+    let mut chunks: Vec<Vec<ChunkItem>> = Vec::new();
+    for item in items {
+        match chunk_position.entry(item.key.clone()) {
+            Entry::Occupied(position) => chunks[*position.get()].push(item),
+            Entry::Vacant(position) => {
+                position.insert(chunks.len());
+                chunks.push(vec![item]);
+            }
+        }
+    }
+    chunks
 }
 
 #[gen_stub_pymethods]
@@ -323,74 +368,33 @@ impl CodecPipelineImpl {
         // Get input array
         let output = Self::nparray_to_unsafe_cell_slice(value)?;
 
+        // The items of each chunk, in the order the chunks are first seen
+        let chunks = group_by_chunk(chunk_descriptions);
+
         // Adjust the concurrency based on the codec chain and the first chunk description
         let Some((chunk_concurrent_limit, codec_options, resources)) =
-            chunk_descriptions.get_chunk_concurrent_limit_and_codec_options(self)?
+            chunks.get_chunk_concurrent_limit_and_codec_options(self)?
         else {
             return Ok(());
         };
-        let codec_resources = Resources::from(resources.clone());
+        let partial_decoder_resources = Resources::from(resources.clone());
 
         py.detach(move || {
-            // Assemble partial decoders ahead of time and in parallel.
-            // This can read from the store, which may need the GIL to respond.
-            let partial_chunk_items = chunk_descriptions
-                .iter()
-                .filter(|item| !(is_whole_chunk(item)))
-                .unique_by(|item| item.key.clone())
-                .collect::<Vec<_>>();
-            let mut partial_decoder_cache: HashMap<StoreKey, SyncArrayPartialDecoder> =
-                HashMap::new();
-            if !partial_chunk_items.is_empty() {
-                let key_decoder_pairs = iter_concurrent_limit!(
-                    chunk_concurrent_limit,
-                    partial_chunk_items,
-                    map,
-                    |item| {
-                        let input_handle =
-                            Arc::new((self.readable_store.clone(), item.key.clone()));
-                        let partial_decoder = self
-                            .codec_chain
-                            .clone()
-                            .partial_decoder(
-                                input_handle,
-                                &item.shape,
-                                &codec_options,
-                                &codec_resources,
-                            )
-                            .map_codec_err()?;
-                        Ok((item.key.clone(), partial_decoder))
-                    }
-                )
-                .collect::<PyResult<Vec<_>>>()?;
-                partial_decoder_cache.extend(key_decoder_pairs);
-            }
-
             // FIXME: the `decode_into` methods only support fixed length data types.
             // For variable length data types, need a codepath with non `_into` methods.
             // Collect all the subsets and copy into value on the Python side?
-            let update_chunk_subset = |item: ChunkItem| {
-                let output_view = unsafe {
-                    // TODO: Is the following correct?
-                    //       can we guarantee that when this function is called from Python with arbitrary arguments?
-                    // SAFETY: chunks represent disjoint array subsets
-                    ArrayBytesFixedDisjointView::new(
-                        output,
-                        // TODO: why is data_type in `item`, it should be derived from `output`, no?
-                        self.data_type
-                            .as_fixed()
-                            .map(|fixed| fixed.size())
-                            .ok_or("variable length data type not supported")
-                            .map_py_err::<PyTypeError>()?,
-                        bytemuck::must_cast_slice(&item.array_shape),
-                        item.subset.clone(),
-                    )
-                    .map_py_err::<PyRuntimeError>()?
-                };
-                let mut target = ArrayBytesTarget::Fixed(output_view);
-                // See zarrs::array::Array::retrieve_chunk_subset_into
-                if is_whole_chunk(&item) {
+            // A chunk's partial decoder is built when the chunk is read and dropped once its items
+            // are written, so only the chunks being read hold one: a partial decoder of a chunk
+            // that its codecs cannot decode in part (e.g. zstd) holds the whole decoded chunk.
+            // Building one can read from the store, which may need the GIL to respond.
+            let read_chunk = |items: Vec<ChunkItem>| -> PyResult<()> {
+                let (whole, partial): (Vec<_>, Vec<_>) =
+                    items.iter().partition(|item| is_whole_chunk(item));
+                for item in whole {
                     // See zarrs::array::Array::retrieve_chunk_into
+                    // SAFETY: chunks represent disjoint array subsets
+                    let output_view = unsafe { self.output_view(output, item)? };
+                    let mut target = ArrayBytesTarget::Fixed(output_view);
                     if let Some(chunk_encoded) = self
                         .readable_store
                         .get(&item.key)
@@ -408,27 +412,39 @@ impl CodecPipelineImpl {
                         // The chunk is missing, write the fill value
                         copy_fill_value_into(&self.data_type, &self.fill_value, &mut target)
                     }
-                } else {
-                    let key = &item.key;
-                    let partial_decoder = partial_decoder_cache.get(key).ok_or_else(|| {
-                        PyRuntimeError::new_err(format!("Partial decoder not found for key: {key}"))
-                    })?;
-                    partial_decoder.partial_decode_into(
-                        &item.chunk_subset,
-                        &mut target,
-                        &codec_options,
-                        &codec_resources,
-                    )
+                    .map_codec_err()?;
                 }
-                .map_codec_err()
+                if let Some(first) = partial.first() {
+                    // See zarrs::array::Array::retrieve_partial_chunk_into
+                    let input_handle = Arc::new((self.readable_store.clone(), first.key.clone()));
+                    let partial_decoder = self
+                        .codec_chain
+                        .clone()
+                        .partial_decoder(
+                            input_handle,
+                            &first.shape,
+                            &codec_options,
+                            &partial_decoder_resources,
+                        )
+                        .map_codec_err()?;
+                    for item in partial {
+                        // SAFETY: chunks represent disjoint array subsets
+                        let output_view = unsafe { self.output_view(output, item)? };
+                        let mut target = ArrayBytesTarget::Fixed(output_view);
+                        partial_decoder
+                            .partial_decode_into(
+                                &item.chunk_subset,
+                                &mut target,
+                                &codec_options,
+                                &partial_decoder_resources,
+                            )
+                            .map_codec_err()?;
+                    }
+                }
+                Ok(())
             };
 
-            iter_concurrent_limit!(
-                chunk_concurrent_limit,
-                chunk_descriptions,
-                try_for_each,
-                update_chunk_subset
-            )?;
+            iter_concurrent_limit!(chunk_concurrent_limit, chunks, try_for_each, read_chunk)?;
 
             Ok(())
         })
