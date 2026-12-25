@@ -71,6 +71,11 @@ def make_slice_selection(selection: tuple[np.ndarray | float]) -> list[slice]:
 def selector_tuple_to_slice_selection(selector_tuple: SelectorTuple) -> list[slice]:
     if isinstance(selector_tuple, slice):
         return [selector_tuple]
+    if isinstance(selector_tuple, np.ndarray):
+        # zarr's CoordinateIndexer (vindex, masks) hands over a chunk's output positions as a
+        # bare 1-D array when it has reordered the points by chunk: the selection of the one
+        # (flattened) output axis.
+        selector_tuple = (selector_tuple,)
     if all(isinstance(s, slice) for s in selector_tuple):
         return list(selector_tuple)
     return make_slice_selection(selector_tuple)
@@ -178,6 +183,19 @@ def make_chunk_info_for_rust_with_indices(
     ) in batch_info:
         write_empty_chunks = chunk_spec.config.write_empty_chunks
         chunk_drop_axes = drop_axes  # per chunk: axes detected below must not leak into the next chunk
+        if isinstance(out_selection, np.ndarray) and out_selection.size > 1:
+            # Points reordered by chunk (see `selector_tuple_to_slice_selection`): one 1-D array
+            # per axis in `chunk_selection`, aligned with `out_selection`. Before zarr 3.5 the
+            # sort is not stable, so a chunk's points can come in any order: put them back in
+            # output order, or in chunk order for a constant, which does not use its output
+            # positions.
+            if is_constant:
+                order = np.lexsort(chunk_selection[::-1])
+                out_selection = ()
+            else:
+                order = np.argsort(out_selection)
+                out_selection = out_selection[order]
+            chunk_selection = tuple(sel[order] for sel in chunk_selection)
         # Convert the selector tuples to ones that only have slices i.e., `i: int` replaced by slice(i, i+1)
         out_selection_as_slices = selector_tuple_to_slice_selection(out_selection)
         chunk_selection_as_slices = selector_tuple_to_slice_selection(chunk_selection)
