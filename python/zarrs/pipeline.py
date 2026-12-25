@@ -116,6 +116,7 @@ class ZarrsCodecPipeline(CodecPipeline):
     store: Store
     impl: CodecPipelineImpl | None
     python_impl: BatchedCodecPipeline | None
+    index_array_reads: bool = False
 
     def __getstate__(self) -> ZarrsCodecPipelineState:
         return {"metadata": self.metadata, "store": self.store}
@@ -126,6 +127,7 @@ class ZarrsCodecPipeline(CodecPipeline):
         strict = config.get("codec_pipeline.strict", False)
         self.impl = get_codec_pipeline_impl(self.metadata, self.store, strict=strict)
         self.python_impl = get_codec_pipeline_fallback(self.metadata, strict=strict)
+        self.index_array_reads = config.get("codec_pipeline.index_array_reads", False)
 
     def evolve_from_array_spec(self, array_spec: ArraySpec) -> Self:
         return self
@@ -144,6 +146,7 @@ class ZarrsCodecPipeline(CodecPipeline):
             store=store,
             impl=get_codec_pipeline_impl(array_metadata, store, strict=strict),
             python_impl=get_codec_pipeline_fallback(array_metadata, strict=strict),
+            index_array_reads=config.get("codec_pipeline.index_array_reads", False),
         )
 
     @property
@@ -192,7 +195,12 @@ class ZarrsCodecPipeline(CodecPipeline):
                 raise UnsupportedMetadataError()
             _raise_error_on_non_host_buffer(out)
             self._raise_error_on_unsupported_batch_dtype(batch_info)
-            chunks_desc = chunk_info_for_read(batch_info, drop_axes, out.shape)
+            chunks_desc = chunk_info_for_read(
+                batch_info,
+                drop_axes,
+                out.shape,
+                index_array_reads=self.index_array_reads,
+            )
         except (
             UnsupportedMetadataError,
             UnsupportedBufferError,

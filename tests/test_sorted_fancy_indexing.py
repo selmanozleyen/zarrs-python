@@ -22,7 +22,10 @@ if TYPE_CHECKING:
 SHAPE = (32, 24)
 CHUNKS = (8, 6)
 SHARDS = (16, 12)
-ZARRS = {"codec_pipeline.path": "zarrs.ZarrsCodecPipeline"}
+ZARRS = {
+    "codec_pipeline.path": "zarrs.ZarrsCodecPipeline",
+    "codec_pipeline.index_array_reads": True,
+}
 
 
 def _write(path, values, chunks, shards) -> Path:
@@ -190,3 +193,38 @@ def test_boolean_mask_reads_the_positions_it_marks(
     with zarr.config.set(ZARRS):
         got = zarr.open_array(path, mode="r")[mask, :]
     np.testing.assert_array_equal(got, expected[mask, :])
+
+
+def test_index_array_reads_is_off_by_default(
+    sharded: tuple[Path, np.ndarray],
+) -> None:
+    """Without the option a sorted integer selection is not served, and falls back."""
+    path, expected = sharded
+    index = np.array([0, 3, 4, 5, 17, 30])
+    pipeline = {"codec_pipeline.path": "zarrs.ZarrsCodecPipeline"}
+    with zarr.config.set({**pipeline, "codec_pipeline.strict": True}):
+        z = zarr.open_array(path, mode="r")
+    with pytest.raises(DiscontiguousArrayError):
+        z[index]
+    with zarr.config.set(pipeline):
+        z = zarr.open_array(path, mode="r")
+    np.testing.assert_array_equal(z[index], expected[index])
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        # On main this raised `RuntimeError: incompatible offset`, with or without a fallback.
+        pytest.param((slice(6, 9), np.array([5, 6, 13])), id="slice-cols"),
+        pytest.param((np.array([2, 3, 20]), slice(4, 18)), id="rows-slice"),
+    ],
+)
+def test_one_run_per_chunk_is_read_without_the_option(
+    sharded: tuple[Path, np.ndarray], index: object
+) -> None:
+    """Indices that are one run in each chunk are served whether or not the option is set."""
+    path, expected = sharded
+    pipeline = {"codec_pipeline.path": "zarrs.ZarrsCodecPipeline"}
+    with zarr.config.set({**pipeline, "codec_pipeline.strict": True}):
+        z = zarr.open_array(path, mode="r")
+    np.testing.assert_array_equal(z[index], expected[index])

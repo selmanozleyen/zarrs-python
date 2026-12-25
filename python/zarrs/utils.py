@@ -286,11 +286,17 @@ def chunk_info_for_read(
     batch_info: BatchInfo,
     drop_axes: tuple[int, ...],
     shape: tuple[int, ...],
+    *,
+    index_array_reads: bool = False,
 ) -> RustChunkInfo:
-    """Describe a read batch to Rust, one box per run of consecutive indices.
+    """Describe a read batch to Rust.
 
-    Rust cuts a chunk's runs (`ChunkItem.runs`) in one call per chunk: a selection of every
-    other row is a run per row, which is too many items to build one at a time in Python.
+    A sorted integer-array axis (see `runs_axis`) is read as one box per run of consecutive
+    indices. Rust cuts a chunk's runs (`ChunkItem.runs`) in one call per chunk: a selection
+    of every other row is a run per row, which is too many items to build one at a time in
+    Python. Without `index_array_reads`, only a chunk whose indices are one run is read this
+    way -- the consecutive indices that are always served -- and any other is not served,
+    so the read falls back.
     """
     runs: list[ChunkItem] = []
     rest: list[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]] = []
@@ -304,6 +310,10 @@ def chunk_info_for_read(
         indices = chunk_sel[axis]
         if not indices.size:
             continue  # nothing of this chunk is read
+        # Sorted, so one run exactly when the indices span no more than their count.
+        if not index_array_reads and indices[-1] - indices[0] + 1 != indices.size:
+            rest.append(entry)
+            continue
         runs.extend(
             ChunkItem.runs(
                 key=byte_getter.path,
