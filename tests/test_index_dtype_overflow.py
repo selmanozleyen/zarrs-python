@@ -19,7 +19,7 @@ from zarrs.utils import (
     DiscontiguousArrayError,
     _as_int64_batch_info,
     make_slice_selection,
-    split_selection_runs,
+    runs_axis,
 )
 
 if TYPE_CHECKING:
@@ -95,10 +95,8 @@ def test_negative_chunk_relative_index_is_refused() -> None:
     """A negative index must never become a slice bound: `slice(-13, -12)` is an empty
     subset near the end of the chunk, not the row the caller asked for."""
     with pytest.raises(DiscontiguousArrayError):
-        list(
-            split_selection_runs(
-                (np.array([-13]), slice(0, 20, 1)), (slice(0, 1), slice(0, 20))
-            )
+        runs_axis(
+            (np.array([-13]), slice(0, 20, 1)), (slice(0, 1), slice(0, 20)), (20, 20)
         )
 
 
