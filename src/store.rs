@@ -8,7 +8,7 @@ use pyo3::{
 };
 use pyo3_object_store::PyExternalObjectStore;
 use zarrs::storage::{
-    ReadableWritableListableStorage, storage_adapter::async_to_sync::AsyncToSyncStorageAdapter,
+    SyncReadableWritableListableStorage, storage_adapter::async_to_sync::AsyncToSyncStorageAdapter,
 };
 
 use crate::{runtime::tokio_block_on, utils::PyErrExt};
@@ -112,7 +112,7 @@ impl pyo3_stub_gen::PyStubType for StoreConfig {
     }
 }
 
-impl TryFrom<&StoreConfig> for ReadableWritableListableStorage {
+impl TryFrom<&StoreConfig> for SyncReadableWritableListableStorage {
     type Error = PyErr;
 
     fn try_from(value: &StoreConfig) -> Result<Self, Self::Error> {
@@ -126,7 +126,7 @@ impl TryFrom<&StoreConfig> for ReadableWritableListableStorage {
 
 fn opendal_builder_to_sync_store<B: Builder>(
     builder: B,
-) -> PyResult<ReadableWritableListableStorage> {
+) -> PyResult<SyncReadableWritableListableStorage> {
     let operator = opendal::Operator::new(builder)
         .map_py_err::<PyValueError>()?
         .finish();
