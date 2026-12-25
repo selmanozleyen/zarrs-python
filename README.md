@@ -62,6 +62,7 @@ The `ZarrsCodecPipeline` specific options are:
   - `decode_workers`: how many chunks are decoded at once on the Rayon pool. Defaults to the number of Rayon threads.
   - `read_ahead_bytes`: the most bytes fetched for chunks in flight and not yet decoded. Defaults to 256 MiB.
 - `codec_pipeline.read_gap_bytes`: byte ranges of one stored value this close are read as one request by a reader, for chunks whose reads wait for I/O (advanced, read per read call). Defaults to the store's hint: for a filesystem 64 KiB for a chunk the store found would block on the disk or could not check (e.g. on a network filesystem such as Lustre without `file_handle_cache_size`), else 4 KiB; 64 KiB for HTTP and object stores. `0` merges only touching ranges. A chunk served without waiting (from the page cache) is always read as the store hints (4 KiB for a filesystem).
+- `codec_pipeline.kept_decode_buffer_bytes`: a read of part of a compressed chunk (e.g. some rows of a `zstd` chunk) decodes the chunk whole, into a buffer that a thread kept from such a read of a chunk of the same size, if the decoded chunk is at most this many bytes, rather than into a new allocation each time (read per read call). The thread that drops a decoded chunk keeps its buffer, one per thread, so at most this many bytes per thread. Defaults to 8 MiB; `0` keeps none.
 - `codec_pipeline.direct_io`: enable `O_DIRECT` read/write, needs support from the operating system (currently only Linux) and file system.
   - Defaults to `False`.
 - `codec_pipeline.strict`: raise exceptions for unsupported operations instead of falling back to the default codec pipeline of `zarr-python`.
@@ -85,6 +86,7 @@ zarr.config.set({
         "decode_workers": None,
         "read_ahead_bytes": None,
         "read_gap_bytes": None,
+        "kept_decode_buffer_bytes": None,
         "direct_io": False,
         "strict": False,
     },

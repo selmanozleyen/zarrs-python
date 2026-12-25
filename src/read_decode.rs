@@ -32,6 +32,10 @@ use crate::utils::PyErrExt as _;
 /// many requests at once, each with real latency. zarrs caps its readers at 128.
 const READ_WORKERS_FLOOR: usize = 64;
 
+/// The largest decoded chunk whose decode buffer a thread keeps for its next read of part of a
+/// chunk of that size, by default: each thread keeps at most one.
+const KEPT_DECODE_BUFFER_BYTES: usize = 8 << 20;
+
 /// The read knobs, each one of zarrs' `Resources`; unset keeps zarrs' default, except as noted.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadConfig {
@@ -46,6 +50,9 @@ pub(crate) struct ReadConfig {
     /// reader (default: the store's hint, wider for a chunk the store found would block). zarrs
     /// reads without waiting as the store hints.
     pub gap_bytes: Option<u64>,
+    /// `kept_decode_buffer_limit`: the largest decoded chunk whose decode buffer a thread keeps for
+    /// its next read of part of a chunk (default [`KEPT_DECODE_BUFFER_BYTES`]; `0` keeps none).
+    pub kept_decode_buffer_bytes: Option<usize>,
 }
 
 impl ReadConfig {
@@ -61,7 +68,12 @@ impl ReadConfig {
             });
             cores.max(READ_WORKERS_FLOOR)
         });
-        let mut resources = Resources::default().with_io_target(io_target);
+        let mut resources = Resources::default()
+            .with_io_target(io_target)
+            .with_kept_decode_buffer_limit(
+                self.kept_decode_buffer_bytes
+                    .unwrap_or(KEPT_DECODE_BUFFER_BYTES),
+            );
         if let Some(compute_target) = set(self.compute_target) {
             resources = resources.with_compute_target(compute_target);
         }

@@ -356,7 +356,7 @@ impl CodecPipelineImpl {
         })
     }
 
-    #[pyo3(signature = (chunk_items, value, read_workers=None, decode_workers=None, read_ahead_bytes=None, read_gap_bytes=None))]
+    #[pyo3(signature = (chunk_items, value, read_workers=None, decode_workers=None, read_ahead_bytes=None, read_gap_bytes=None, kept_decode_buffer_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn retrieve_chunk_items_and_apply_index(
         &self,
@@ -367,6 +367,7 @@ impl CodecPipelineImpl {
         decode_workers: Option<usize>,
         read_ahead_bytes: Option<usize>,
         read_gap_bytes: Option<u64>,
+        kept_decode_buffer_bytes: Option<usize>,
     ) -> PyResult<()> {
         // zarrs' Rayon and I/O pool threads do not survive a fork either.
         fork::check()?;
@@ -376,6 +377,7 @@ impl CodecPipelineImpl {
             compute_target: decode_workers,
             fetched_bytes_limit: read_ahead_bytes,
             gap_bytes: read_gap_bytes,
+            kept_decode_buffer_bytes,
         };
         self.warn_read_ignores_chunk_concurrency(py)?;
         // Length-one axes do not move a byte: the read path adds them for dropped scalar axes.
