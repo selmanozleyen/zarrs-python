@@ -64,6 +64,9 @@ def open_strict(path: Path) -> zarr.Array:
         pytest.param(np.array([0, 31]), id="rows-endpoints"),
         pytest.param(np.array([11]), id="single-row"),
         pytest.param(np.arange(0, 32), id="every-row"),
+        # A run per index, several in each chunk.
+        pytest.param(np.arange(1, 32, 2), id="every-other-row"),
+        pytest.param((slice(3, 30), np.arange(0, 24, 2)), id="every-other-col"),
         # A repeat ends its run early and reads that index again into the next output slot.
         pytest.param(np.array([3, 3, 3]), id="all-repeats"),
         pytest.param(np.array([0, 0, 1, 2, 2]), id="repeats-either-side-of-a-run"),
@@ -95,6 +98,9 @@ def test_sorted_vindex_1d(sharded_1d: tuple[Path, np.ndarray]) -> None:
         # Two array axes: outer and coordinate indexing disagree on what this means.
         pytest.param((np.array([1, 3]), np.array([0, 2])), id="two-array-axes"),
         pytest.param((slice(None), slice(None, None, 2)), id="strided"),
+        pytest.param(
+            (np.array([0, 3, 6, 9]), slice(None, None, 2)), id="rows-strided-cols"
+        ),
     ],
 )
 def test_unsupported_raises_strictly_but_falls_back_correctly(
@@ -120,8 +126,8 @@ def test_writes_are_not_split(
     path, expected = sharded
     index = np.array([1, 3, 4])
     monkeypatch.setattr(
-        "zarrs.utils.split_selection_runs",
-        lambda *_: pytest.fail("a write reached split_selection_runs"),
+        "zarrs.utils.runs_axis",
+        lambda *_: pytest.fail("a write reached runs_axis"),
     )
     with zarr.config.set(ZARRS):
         z = zarr.open_array(path, mode="r+")
@@ -155,10 +161,7 @@ def test_a_split_read_is_rejected_without_the_splitter(
     sharded: tuple[Path, np.ndarray], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The tests above must be exercising the splitter, not passing for some other reason."""
-    monkeypatch.setattr(
-        "zarrs.utils.split_selection_runs",
-        lambda chunk_sel, out_sel, chunk_shape=None: ((chunk_sel, out_sel),),
-    )
+    monkeypatch.setattr("zarrs.utils.runs_axis", lambda *_: None)
     path, _ = sharded
     with pytest.raises(DiscontiguousArrayError):
         open_strict(path)[np.array([0, 3, 4, 5, 17, 30])]
