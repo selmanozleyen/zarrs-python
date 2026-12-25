@@ -20,6 +20,10 @@ if TYPE_CHECKING:
     from zarr.core.indexing import SelectorTuple
     from zarr.dtype import ZDType
 
+    BatchInfo = Iterable[
+        tuple[ByteGetter | ByteSetter, ArraySpec, SelectorTuple, SelectorTuple, bool]
+    ]
+
 
 # adapted from https://docs.python.org/3/library/concurrent.futures.html#concurrent.futures.ThreadPoolExecutor
 def get_max_threads() -> int:
@@ -44,6 +48,50 @@ class FillValueNoneError(Exception):
     pass
 
 
+# `isinstance(x, np.ndarray)` as a function of `x`, for `map`
+_is_ndarray = np.ndarray.__instancecheck__
+
+
+def _has_array(selection: SelectorTuple) -> bool:
+    """Does the selection hold an index array or a mask?"""
+    if isinstance(selection, tuple):
+        # `map` rather than a generator, which takes about twice as long: this runs for every
+        # chunk of every read.
+        return any(map(_is_ndarray, selection))
+    return isinstance(selection, np.ndarray)
+
+
+def _as_int64(selection: SelectorTuple) -> SelectorTuple:
+    """The selection with its index arrays and masks as int64 positions."""
+    if isinstance(selection, tuple):
+        return tuple(map(_as_int64, selection))
+    if not isinstance(selection, np.ndarray):
+        return selection
+    # A boolean mask is not an index array; its positions are what it means.
+    if selection.dtype.kind == "b":
+        return np.flatnonzero(selection).astype(np.int64, copy=False)
+    # "f" is required: zarr 3.1 to 3.3 hand over a uint64 selection as float64, because
+    # they subtract an int64 chunk offset.
+    if selection.dtype.kind not in "iuf":
+        raise DiscontiguousArrayError(selection.dtype)
+    return selection.astype(np.int64, copy=False)
+
+
+def _as_int64_batch_info(batch_info: BatchInfo) -> BatchInfo:
+    """The batch with its index arrays and masks as int64 positions, lazily."""
+    for entry in batch_info:
+        byte_getter, chunk_spec, chunk_sel, out_sel, is_complete = entry
+        if _has_array(chunk_sel) or _has_array(out_sel):
+            entry = (
+                byte_getter,
+                chunk_spec,
+                _as_int64(chunk_sel),
+                _as_int64(out_sel),
+                is_complete,
+            )
+        yield entry
+
+
 # This is a (mostly) copy of the function from zarr.core.indexing that fixes:
 #   DeprecationWarning: Conversion of an array with ndim > 0 to a scalar is deprecated
 # TODO: Upstream this fix
@@ -59,10 +107,11 @@ def make_slice_selection(selection: tuple[np.ndarray | float]) -> list[slice]:
                     slice(int(dim_selection.item()), int(dim_selection.item()) + 1, 1)
                 )
             else:
-                diff = np.diff(dim_selection)
-                if (diff != 1).any() and (diff != 0).any():
-                    raise DiscontiguousArrayError(diff)
-                ls.append(slice(dim_selection[0], dim_selection[-1] + 1, 1))
+                # Callers must normalise to int64 first: an unsigned diff wraps a decrease into +1.
+                steps = dim_selection[1:] - dim_selection[:-1]
+                if (steps != 1).any() and (steps != 0).any():
+                    raise DiscontiguousArrayError(steps)
+                ls.append(slice(int(dim_selection[0]), int(dim_selection[-1]) + 1, 1))
         else:
             ls.append(dim_selection)
     return ls
@@ -74,6 +123,85 @@ def selector_tuple_to_slice_selection(selector_tuple: SelectorTuple) -> list[sli
     if all(isinstance(s, slice) for s in selector_tuple):
         return list(selector_tuple)
     return make_slice_selection(selector_tuple)
+
+
+def _as_selector_tuples(
+    chunk_selection: SelectorTuple, out_selection: SelectorTuple
+) -> tuple[tuple, tuple]:
+    """Both selections as tuples."""
+    return (
+        chunk_selection if isinstance(chunk_selection, tuple) else (chunk_selection,),
+        out_selection if isinstance(out_selection, tuple) else (out_selection,),
+    )
+
+
+def _is_sorted_integer_axis(indices: Any, out_axis_sel: Any) -> bool:
+    """Is this one sorted 1-D integer axis written to a contiguous output slice?"""
+    return (
+        isinstance(indices, np.ndarray)
+        and indices.ndim == 1
+        # Non-decreasing only, the selections this path is for: unsorted indices are left to
+        # the fallback. `ChunkItem.runs` cuts indices in any order, but the bounds check in
+        # `runs_axis` reads the extremes at the ends.
+        and not (indices[1:] < indices[:-1]).any()
+        and isinstance(out_axis_sel, slice)
+        and out_axis_sel.step in (None, 1)
+    )
+
+
+def _output_run_matches(indices: np.ndarray, out_axis_sel: slice) -> bool:
+    """Does the output slice hold exactly one element per index."""
+    start = out_axis_sel.start or 0
+    return out_axis_sel.stop - start == indices.size
+
+
+def runs_axis(
+    chunk_selection: SelectorTuple,
+    out_selection: SelectorTuple,
+    chunk_shape: tuple[int, ...],
+) -> int | None:
+    """The axis along which a chunk's selection is read as runs of consecutive indices.
+
+    That is a selection with one sorted integer-array axis, written to a contiguous output
+    slice, whose other axes are slices of the chunk and of the output. `None` for anything
+    else. Only one array axis is split: with two, outer and coordinate indexing disagree on
+    what the selection means.
+
+    Raises `DiscontiguousArrayError` for such a selection that is not served -- a slice with
+    a step, or an index outside the chunk -- so the read falls back.
+    """
+    chunk_sel, out_sel = _as_selector_tuples(chunk_selection, out_selection)
+    array_axes = [
+        axis for axis, sel in enumerate(chunk_sel) if isinstance(sel, np.ndarray)
+    ]
+    # Equal arity means no axis was dropped, so chunk axis `axis` is output axis `axis`.
+    if len(array_axes) != 1 or len(chunk_sel) != len(out_sel):
+        return None
+    (axis,) = array_axes
+    indices = chunk_sel[axis]
+    out_axis_sel = out_sel[axis]
+    # The selections of the other axes, of the chunk and of the output.
+    other_sels = [
+        sel
+        for i, sels in enumerate(zip(chunk_sel, out_sel))
+        if i != axis
+        for sel in sels
+    ]
+    if not _is_sorted_integer_axis(indices, out_axis_sel) or not all(
+        isinstance(sel, slice) for sel in other_sels
+    ):
+        return None
+    if any(sel.step not in (None, 1) for sel in other_sels):
+        raise DiscontiguousArrayError("Step size greater than 1 is not supported")
+    # An index outside the chunk is not a run of it, so the read falls back. zarr versions
+    # with zarr-developers/zarr-python#4285 hand over a negative index for descending
+    # unsigned indices. The indices are sorted, so the ends are the extremes; an empty
+    # array has none.
+    if indices.size and (indices[0] < 0 or indices[-1] >= chunk_shape[axis]):
+        raise DiscontiguousArrayError(indices)
+    if not _output_run_matches(indices, out_axis_sel):
+        return None
+    return axis
 
 
 def resulting_shape_from_index(
@@ -159,13 +287,84 @@ class RustChunkInfo:
     write_empty_chunks: bool
 
 
-def make_chunk_info_for_rust_with_indices(
-    batch_info: Iterable[
-        tuple[ByteGetter | ByteSetter, ArraySpec, SelectorTuple, SelectorTuple, bool]
-    ],
+def chunk_info_for_write(
+    batch_info: BatchInfo,
     drop_axes: tuple[int, ...],
     shape: tuple[int, ...],
 ) -> RustChunkInfo:
+    """Describe a write batch to Rust, one item per entry.
+
+    Never split: two items on one chunk key make the read-modify-writes race.
+    """
+    return _chunk_items(_as_int64_batch_info(batch_info), drop_axes, shape)
+
+
+def chunk_info_for_read(
+    batch_info: BatchInfo,
+    drop_axes: tuple[int, ...],
+    shape: tuple[int, ...],
+    *,
+    index_array_reads: bool = False,
+) -> RustChunkInfo:
+    """Describe a read batch to Rust.
+
+    A sorted integer-array axis (see `runs_axis`) is read as one box per run of consecutive
+    indices. Rust cuts a chunk's runs (`ChunkItem.runs`) in one call per chunk: a selection
+    of every other row is a run per row, which is too many items to build one at a time in
+    Python. Without `index_array_reads`, only a chunk whose indices are one run is read this
+    way -- the consecutive indices that are always served -- and any other is not served,
+    so the read falls back.
+    """
+    runs: list[ChunkItem] = []
+    rest: list[tuple[ByteGetter, ArraySpec, SelectorTuple, SelectorTuple, bool]] = []
+    for entry in batch_info:
+        byte_getter, chunk_spec, chunk_selection, out_selection, is_complete = entry
+        # zarr selects output positions with an array only for a chunk selected with one.
+        if not _has_array(chunk_selection):
+            rest.append(entry)
+            continue
+        chunk_selection = _as_int64(chunk_selection)
+        out_selection = _as_int64(out_selection)
+        entry = (byte_getter, chunk_spec, chunk_selection, out_selection, is_complete)
+        chunk_sel, out_sel = _as_selector_tuples(chunk_selection, out_selection)
+        axis = runs_axis(chunk_sel, out_sel, chunk_spec.shape)
+        if axis is None:
+            rest.append(entry)
+            continue
+        indices = chunk_sel[axis]
+        if not indices.size:
+            continue  # nothing of this chunk is read
+        if not index_array_reads and not (np.diff(indices) == 1).all():
+            # More than one run, which is not served without the option
+            raise DiscontiguousArrayError(indices)
+        runs.extend(
+            ChunkItem.runs(
+                key=byte_getter.path,
+                # Along `axis` the whole chunk, which Rust cuts into the runs.
+                chunk_subset=[
+                    slice(None) if i == axis else sel for i, sel in enumerate(chunk_sel)
+                ],
+                chunk_shape=chunk_spec.shape,
+                subset=list(out_sel),
+                shape=list(shape),
+                axis=axis,
+                indices=indices,
+            )
+        )
+    rest_info = _chunk_items(rest, drop_axes, shape)
+    if not runs:
+        return rest_info
+    return RustChunkInfo(
+        rest_info.chunk_info_with_indices + runs, rest_info.write_empty_chunks
+    )
+
+
+def _chunk_items(
+    batch_info: BatchInfo,
+    drop_axes: tuple[int, ...],
+    shape: tuple[int, ...],
+) -> RustChunkInfo:
+    """One ChunkItem per batch entry."""
     is_constant = shape == ()
     chunk_info_with_indices: list[ChunkItem] = []
     write_empty_chunks: bool = True

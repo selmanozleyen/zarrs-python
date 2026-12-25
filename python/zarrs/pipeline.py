@@ -29,7 +29,8 @@ from .utils import (
     DiscontiguousArrayError,
     FillValueNoneError,
     UnsupportedVIndexingError,
-    make_chunk_info_for_rust_with_indices,
+    chunk_info_for_read,
+    chunk_info_for_write,
 )
 
 
@@ -42,11 +43,19 @@ class UnsupportedMetadataError(Exception):
 
 
 class UnsupportedBufferError(Exception):
-    """The buffer is not in host memory (e.g. a CuPy array)."""
+    """The buffer is not in host memory (e.g. a CuPy array), or is an output zarrs cannot
+    read into because it is not C-contiguous (e.g. of an array with `order="F"`)."""
 
 
 def _raise_error_on_non_host_buffer(buf: NDBuffer) -> None:
     if not isinstance(buf.as_ndarray_like(), np.ndarray):
+        raise UnsupportedBufferError()
+
+
+def _raise_error_on_unsupported_output(out: NDBuffer) -> None:
+    _raise_error_on_non_host_buffer(out)
+    # A write copies a value that is not C-contiguous instead (see `write`).
+    if not out.as_ndarray_like().flags.c_contiguous:
         raise UnsupportedBufferError()
 
 
@@ -115,6 +124,7 @@ class ZarrsCodecPipeline(CodecPipeline):
     store: Store
     impl: CodecPipelineImpl | None
     python_impl: BatchedCodecPipeline | None
+    index_array_reads: bool = False
 
     def __getstate__(self) -> ZarrsCodecPipelineState:
         return {"metadata": self.metadata, "store": self.store}
@@ -125,6 +135,7 @@ class ZarrsCodecPipeline(CodecPipeline):
         strict = config.get("codec_pipeline.strict", False)
         self.impl = get_codec_pipeline_impl(self.metadata, self.store, strict=strict)
         self.python_impl = get_codec_pipeline_fallback(self.metadata, strict=strict)
+        self.index_array_reads = config.get("codec_pipeline.index_array_reads", False)
 
     def evolve_from_array_spec(self, array_spec: ArraySpec) -> Self:
         return self
@@ -143,6 +154,7 @@ class ZarrsCodecPipeline(CodecPipeline):
             store=store,
             impl=get_codec_pipeline_impl(array_metadata, store, strict=strict),
             python_impl=get_codec_pipeline_fallback(array_metadata, strict=strict),
+            index_array_reads=config.get("codec_pipeline.index_array_reads", False),
         )
 
     @property
@@ -189,10 +201,13 @@ class ZarrsCodecPipeline(CodecPipeline):
         try:
             if self.impl is None:
                 raise UnsupportedMetadataError()
-            _raise_error_on_non_host_buffer(out)
+            _raise_error_on_unsupported_output(out)
             self._raise_error_on_unsupported_batch_dtype(batch_info)
-            chunks_desc = make_chunk_info_for_rust_with_indices(
-                batch_info, drop_axes, out.shape
+            chunks_desc = chunk_info_for_read(
+                batch_info,
+                drop_axes,
+                out.shape,
+                index_array_reads=self.index_array_reads,
             )
         except (
             UnsupportedMetadataError,
@@ -228,9 +243,7 @@ class ZarrsCodecPipeline(CodecPipeline):
                 raise UnsupportedMetadataError()
             _raise_error_on_non_host_buffer(value)
             self._raise_error_on_unsupported_batch_dtype(batch_info)
-            chunks_desc = make_chunk_info_for_rust_with_indices(
-                batch_info, drop_axes, value.shape
-            )
+            chunks_desc = chunk_info_for_write(batch_info, drop_axes, value.shape)
         except (
             UnsupportedMetadataError,
             UnsupportedBufferError,
