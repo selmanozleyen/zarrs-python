@@ -18,10 +18,11 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rayon_iter_concurrent_limit::iter_concurrent_limit;
 use unsafe_cell_slice::UnsafeCellSlice;
 use utils::is_whole_chunk;
+use zarrs::array::codec::array_to_bytes::sharding::ShardingCodec;
 use zarrs::array::{
     ArrayBytes, ArrayBytesDecodeIntoTarget, ArrayBytesFixedDisjointView, ArrayMetadata,
-    ArrayToBytesCodecTraits, CodecChain, CodecOptions, DataType, FillValue, StoragePartialDecoder,
-    copy_fill_value_into, update_array_bytes,
+    ArraySubset, ArrayToBytesCodecTraits, CodecChain, CodecOptions, DataType, FillValue,
+    StoragePartialDecoder, copy_fill_value_into, update_array_bytes,
 };
 use zarrs::config::global_config;
 use zarrs::convert::array_metadata_v2_to_v3;
@@ -29,6 +30,7 @@ use zarrs::plugin::ZarrVersion;
 use zarrs::storage::{ReadableStorage, ReadableWritableListableStorage, StorageHandle, StoreKey};
 
 mod chunk_item;
+mod coalesce;
 mod concurrency;
 mod runtime;
 mod store;
@@ -203,7 +205,7 @@ impl CodecPipelineImpl {
         Ok(slice)
     }
 
-    /// The view of `output` that `item` writes.
+    /// The view of `subset` of `output`, an array of the shape `item` writes into.
     ///
     /// # Safety
     /// The views of `output` must not overlap, which holds if the items write disjoint subsets.
@@ -212,6 +214,7 @@ impl CodecPipelineImpl {
         &self,
         output: UnsafeCellSlice<'a, u8>,
         item: &'a ChunkItem,
+        subset: &ArraySubset,
     ) -> PyResult<ArrayBytesFixedDisjointView<'a>> {
         // TODO: why is data_type in `item`, it should be derived from `output`, no?
         let data_type_size = self
@@ -225,7 +228,7 @@ impl CodecPipelineImpl {
                 output,
                 data_type_size,
                 bytemuck::must_cast_slice(&item.array_shape),
-                item.subset.clone(),
+                subset.clone(),
             )
         }
         .map_py_err::<PyRuntimeError>()
@@ -345,11 +348,18 @@ impl CodecPipelineImpl {
         })
     }
 
+    /// Read the chunk items into `value`.
+    ///
+    /// With `coalesce_max_gap_bytes` and `coalesce_max_bytes`, partial reads of a chunk read nearby
+    /// byte ranges as one range, as zarr-python's `Store.get_ranges` does with these settings.
+    #[pyo3(signature = (chunk_descriptions, value, *, coalesce_max_gap_bytes=None, coalesce_max_bytes=None))]
     fn retrieve_chunks_and_apply_index(
         &self,
         py: Python,
         chunk_descriptions: Vec<chunk_item::ChunkItem>, // FIXME: Ref / iterable?
         value: &Bound<'_, PyUntypedArray>,
+        coalesce_max_gap_bytes: Option<u64>,
+        coalesce_max_bytes: Option<u64>,
     ) -> PyResult<()> {
         // Get input array
         let output = Self::nparray_to_unsafe_cell_slice(value)?;
@@ -363,6 +373,15 @@ impl CodecPipelineImpl {
         else {
             return Ok(());
         };
+
+        let coalesce = coalesce_max_gap_bytes.zip(coalesce_max_bytes);
+        // zarrs reads a box list from a shard element by element, so the runs of a shard are
+        // read one by one.
+        let box_lists = !self
+            .codec_chain
+            .array_to_bytes_codec()
+            .as_any()
+            .is::<ShardingCodec>();
 
         py.detach(move || {
             // FIXME: the `decode_into` methods only support fixed length data types.
@@ -378,7 +397,7 @@ impl CodecPipelineImpl {
                 for item in whole {
                     // See zarrs::array::Array::retrieve_chunk_into
                     // SAFETY: chunks represent disjoint array subsets
-                    let mut output_view = unsafe { self.output_view(output, item)? };
+                    let mut output_view = unsafe { self.output_view(output, item, &item.subset)? };
                     let target = ArrayBytesDecodeIntoTarget::Fixed(&mut output_view);
                     if let Some(chunk_encoded) = self
                         .readable_store
@@ -403,7 +422,10 @@ impl CodecPipelineImpl {
                 }
                 if let Some(first) = partial.first() {
                     // See zarrs::array::Array::retrieve_chunk_subset_into
-                    let storage_handle = Arc::new(StorageHandle::new(self.readable_store.clone()));
+                    let storage_handle = Arc::new(StorageHandle::new(coalesce::coalescing(
+                        &self.readable_store,
+                        coalesce,
+                    )));
                     let input_handle =
                         StoragePartialDecoder::new(storage_handle, first.key.clone());
                     let partial_decoder = self
@@ -418,12 +440,39 @@ impl CodecPipelineImpl {
                         )
                         .map_codec_err()?;
                     for item in partial {
-                        // SAFETY: chunks represent disjoint array subsets
-                        let mut output_view = unsafe { self.output_view(output, item)? };
-                        let target = ArrayBytesDecodeIntoTarget::Fixed(&mut output_view);
-                        partial_decoder
-                            .partial_decode_into(&item.chunk_subset, target, &codec_options)
+                        if item.runs.is_empty() || box_lists {
+                            // SAFETY: chunks represent disjoint array subsets
+                            let mut output_view =
+                                unsafe { self.output_view(output, item, &item.subset)? };
+                            let target = ArrayBytesDecodeIntoTarget::Fixed(&mut output_view);
+                            if item.runs.is_empty() {
+                                partial_decoder.partial_decode_into(
+                                    &item.chunk_subset,
+                                    target,
+                                    &codec_options,
+                                )
+                            } else {
+                                // The runs fill the item's output box in order (see `ChunkItem::runs`)
+                                let boxes: Vec<ArraySubset> = item
+                                    .runs
+                                    .iter()
+                                    .map(|(chunk_box, _)| chunk_box.clone())
+                                    .collect();
+                                partial_decoder.partial_decode_into(&boxes, target, &codec_options)
+                            }
                             .map_codec_err()?;
+                        } else {
+                            for (chunk_box, out_box) in &item.runs {
+                                // SAFETY: chunks represent disjoint array subsets, and the runs of
+                                // an item disjoint subsets of its output box
+                                let mut output_view =
+                                    unsafe { self.output_view(output, item, out_box)? };
+                                let target = ArrayBytesDecodeIntoTarget::Fixed(&mut output_view);
+                                partial_decoder
+                                    .partial_decode_into(chunk_box, target, &codec_options)
+                                    .map_codec_err()?;
+                            }
+                        }
                     }
                 }
                 Ok(())

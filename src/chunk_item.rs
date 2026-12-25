@@ -34,6 +34,9 @@ pub(crate) struct ChunkItem {
     pub shape: Vec<NonZeroU64>,
     pub num_elements: u64,
     pub array_shape: Vec<NonZeroU64>,
+    /// The runs the item reads, in order, each a box of the chunk and the box of the output it
+    /// fills. Empty for an item that reads `chunk_subset` into `subset`.
+    pub runs: Vec<(ArraySubset, ArraySubset)>,
 }
 
 #[gen_stub_pymethods]
@@ -68,11 +71,15 @@ impl ChunkItem {
             shape: chunk_shape_nonzero_u64,
             num_elements,
             array_shape: shape_nonzero_u64,
+            runs: Vec::new(),
         })
     }
 
-    /// The items of a read of `indices` along `axis` of a chunk: one per run of consecutive
+    /// The items of a read of `indices` along `axis` of a chunk, cut into runs of consecutive
     /// indices, each a box of the chunk and the box of the output it fills.
+    ///
+    /// The runs are one item if they fill its output box in order, which they do when every axis
+    /// before `axis` reads one element; otherwise each run is an item.
     ///
     /// `chunk_subset` and `subset` are the boxes of the chunk and of the output the read spans.
     /// Along `axis`, every index must lie in `chunk_subset` and `subset` must hold one element
@@ -122,7 +129,7 @@ impl ChunkItem {
         }
 
         let in_chunk = chunk_ranges[axis].clone();
-        let mut items = Vec::new();
+        let mut runs = Vec::new();
         // The first index of the current run, and its position in `indices`.
         let mut run = None;
         for (position, &index) in indices.iter().enumerate() {
@@ -147,17 +154,49 @@ impl ChunkItem {
             let mut out_box = out_ranges.clone();
             let out_lo = out_ranges[axis].start + first as u64;
             out_box[axis] = out_lo..out_lo + len;
-            items.push(Self {
-                key: key.clone(),
-                chunk_subset: ArraySubset::new_with_ranges(&chunk_box),
-                subset: ArraySubset::new_with_ranges(&out_box),
-                shape: chunk_shape.clone(),
-                num_elements,
-                array_shape: array_shape.clone(),
-            });
+            runs.push((
+                ArraySubset::new_with_ranges(&chunk_box),
+                ArraySubset::new_with_ranges(&out_box),
+            ));
             run = None;
         }
-        Ok(items)
+
+        let item = |chunk_subset, subset, runs| Self {
+            key: key.clone(),
+            chunk_subset,
+            subset,
+            shape: chunk_shape.clone(),
+            num_elements,
+            array_shape: array_shape.clone(),
+            runs,
+        };
+        let stacked = chunk_ranges[..axis]
+            .iter()
+            .all(|range| range.end - range.start == 1);
+        if stacked && runs.len() > 1 {
+            // The box of the chunk the runs span
+            let mut span = chunk_ranges.clone();
+            span[axis] = runs
+                .iter()
+                .map(|(chunk_box, _)| chunk_box.start()[axis])
+                .min()
+                .unwrap_or_default()
+                ..runs
+                    .iter()
+                    .map(|(chunk_box, _)| chunk_box.end_exc()[axis])
+                    .max()
+                    .unwrap_or_default();
+            Ok(vec![item(
+                ArraySubset::new_with_ranges(&span),
+                ArraySubset::new_with_ranges(&out_ranges),
+                runs,
+            )])
+        } else {
+            Ok(runs
+                .into_iter()
+                .map(|(chunk_box, out_box)| item(chunk_box, out_box, Vec::new()))
+                .collect())
+        }
     }
 }
 

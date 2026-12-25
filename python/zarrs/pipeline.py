@@ -214,11 +214,18 @@ class ZarrsCodecPipeline(CodecPipeline):
             await self.python_impl.read(batch_info, out, drop_axes)
             return None
         else:
+            # Partial reads of a chunk read nearby byte ranges as one range, with the settings
+            # zarr-python reads the byte ranges of a shard with (older zarr versions have none).
+            config = next((chunk_spec.config for _, chunk_spec, *_ in batch_info), None)
             out: NDArrayLike = out.as_ndarray_like()
             await asyncio.to_thread(
                 self.impl.retrieve_chunks_and_apply_index,
                 chunks_desc.chunk_info_with_indices,
                 out,
+                coalesce_max_gap_bytes=getattr(
+                    config, "sharding_coalesce_max_gap_bytes", None
+                ),
+                coalesce_max_bytes=getattr(config, "sharding_coalesce_max_bytes", None),
             )
             return None
 
