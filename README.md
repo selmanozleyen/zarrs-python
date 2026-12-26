@@ -54,6 +54,10 @@ The `ZarrsCodecPipeline` specific options are:
   - The cache is per `Array` object, not per process, so compare `file_handle_cache_size` times the number of open arrays against `ulimit -n`. See [here](https://docs.rs/zarrs_filesystem/latest/zarrs_filesystem/struct.FilesystemStoreOptions.html#method.file_handle_cache_size) for more info.
 - `codec_pipeline.direct_io`: enable `O_DIRECT` read/write, needs support from the operating system (currently only Linux) and file system.
   - Defaults to `False`.
+- `codec_pipeline.index_array_reads`: read sparse selections with a sorted integer array on one axis (e.g. `arr[np.array([1, 5, 6, 9])]` or a boolean mask) with the `ZarrsCodecPipeline` instead of falling back: the indices in each chunk are cut into runs of consecutive indices, which are read together.
+  - Defaults to `False`, in which case only indices that are consecutive within each chunk are read this way.
+  - A chunk still falls back when its indices hold half of it or more along the axis, as `zarr-python` then reads at most twice what is asked for, or when they are runs along an axis after one that reads several elements (e.g. `arr.oindex[:, np.array([0, 2, 9])]`).
+  - Arrays of more than one dimension need zarr 3.2 or later: zarr 3.1 hands over their orthogonal selections as `np.ix_` arrays, which fall back, as does an integer on another axis (e.g. `arr[np.array([1, 5]), 7]`) in any version.
 - `codec_pipeline.strict`: raise exceptions for unsupported operations instead of falling back to the default codec pipeline of `zarr-python`.
   - Defaults to `False`.
 
@@ -69,6 +73,7 @@ zarr.config.set({
         "chunk_concurrent_minimum": 4,
         "file_handle_cache_size": 0,
         "direct_io": False,
+        "index_array_reads": False,
         "strict": False,
     },
 })
@@ -126,7 +131,7 @@ The following methods will trigger use with the old zarr-python pipeline:
    ```
 
 
-Furthermore, using anything except contiguous (i.e., slices or consecutive integer) `np.ndarray` for numeric data will fall back to the default `zarr-python` implementation.
+Furthermore, using anything except contiguous (i.e., slices or consecutive integer) `np.ndarray` for numeric data will fall back to the default `zarr-python` implementation, except for the sorted integer arrays read with `codec_pipeline.index_array_reads`.
 
 Please file an issue if you believe we have more holes in our coverage than we are aware of or you wish to contribute!  For example, we have an [issue in zarrs for integer-array indexing](https://github.com/LDeakin/zarrs/issues/52) that would unblock a lot the use of the rust pipeline for that use-case (very useful for mini-batch training perhaps!).
 

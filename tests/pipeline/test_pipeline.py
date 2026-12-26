@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import operator
 import pickle
 import platform
@@ -154,6 +155,8 @@ def test_file_handle_cache(tmp_path: Path, cache_size: int) -> None:
         "codec_pipeline.path": "zarrs.ZarrsCodecPipeline",
         "codec_pipeline.file_handle_cache_size": cache_size,
     }):
+        # Close the files of earlier tests' unreachable objects first, rather than mid-count.
+        gc.collect()
         before = _open_fds()
         z = zarr.open_array(path, mode="r")
         np.testing.assert_array_equal(z[...], ground_truth_arr)

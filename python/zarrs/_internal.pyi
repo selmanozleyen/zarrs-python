@@ -4,6 +4,7 @@
 import builtins
 import typing
 
+import numpy
 import numpy.typing
 import zarr.abc.store
 
@@ -17,6 +18,34 @@ class ChunkItem:
         subset: typing.Sequence[slice],
         shape: typing.Sequence[builtins.int],
     ) -> ChunkItem: ...
+    @staticmethod
+    def runs(
+        key: builtins.str,
+        chunk_subset: typing.Sequence[slice],
+        chunk_shape: typing.Sequence[builtins.int],
+        subset: typing.Sequence[slice],
+        shape: typing.Sequence[builtins.int],
+        axis: builtins.int,
+        indices: numpy.typing.NDArray[numpy.int64],
+    ) -> builtins.list[ChunkItem]:
+        r"""
+        The items of a read of `indices` along `axis` of a chunk, cut into runs of consecutive
+        indices, each a box of the chunk and the box of the output it fills.
+
+        The runs are one item if they fill its output box in order, which they do when every axis
+        before `axis` reads one element; otherwise each run is an item.
+
+        `chunk_subset` and `subset` are the boxes of the chunk and of the output the read spans.
+        Along `axis`, every index must lie in `chunk_subset` and `subset` must hold one element
+        per index; the other axes are read whole, so they must have the same length in both.
+
+        Each run fills the next positions of `subset` along `axis`, so the output boxes never
+        overlap, which the output views of `retrieve_chunks_and_apply_index` require.
+        Indices in any order are cut correctly; a repeated index starts a new run.
+
+        An index outside `chunk_subset` raises `IndexError`: a caller that falls back for such a
+        selection checks the indices first.
+        """
 
 @typing.final
 class CodecPipelineImpl:
