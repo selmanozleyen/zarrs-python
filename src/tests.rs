@@ -6,6 +6,7 @@ use numpy::{PyArray1, PyArrayMethods as _, PyUntypedArray};
 use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::PySlice;
+use zarrs::array::ArraySubset;
 
 use crate::CodecPipelineImpl;
 use crate::chunk_item::ChunkItem;
@@ -44,11 +45,17 @@ fn runs_boxes(items: &[ChunkItem]) -> Boxes {
         .collect()
 }
 
+/// The runs of an item that reads several, as boxes of the chunk.
+fn item_runs(item: &ChunkItem) -> Vec<Vec<Range<u64>>> {
+    item.runs.iter().map(ArraySubset::to_ranges).collect()
+}
+
 #[test]
 fn test_chunk_item_runs_cuts_runs_and_keeps_repeats_apart() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
-        // Rows 1, 2, 3, 3, 5 and columns 1..3 of an 8x4 chunk, into rows 10..15 of a 20x2 output.
+        // Rows 1, 2, 3, 3, 5 and columns 1..3 of an 8x4 chunk, into rows 10..15 of a 20x2 output:
+        // runs along the first axis, one item that spans them.
         let items = ChunkItem::runs(
             "c/0/0".to_string(),
             vec![PySlice::new(py, 1, 6, 1), PySlice::new(py, 1, 3, 1)],
@@ -60,14 +67,33 @@ fn test_chunk_item_runs_cuts_runs_and_keeps_repeats_apart() -> PyResult<()> {
         )?;
         assert_eq!(
             runs_boxes(&items),
-            vec![
-                (vec![1..4, 1..3], vec![10..13, 0..2]),
-                (vec![3..4, 1..3], vec![13..14, 0..2]),
-                (vec![5..6, 1..3], vec![14..15, 0..2]),
-            ]
+            vec![(vec![1..6, 1..3], vec![10..15, 0..2])]
+        );
+        assert_eq!(
+            item_runs(&items[0]),
+            vec![vec![1..4, 1..3], vec![3..4, 1..3], vec![5..6, 1..3]]
         );
 
-        // Along the last axis, columns 0 and 2 of rows 4..6.
+        // Along the last axis of one row the runs still fill the output in order: one item.
+        let items = ChunkItem::runs(
+            "c/0/0".to_string(),
+            vec![PySlice::new(py, 4, 5, 1), PySlice::new(py, 0, 3, 1)],
+            vec![8, 4],
+            vec![PySlice::new(py, 0, 1, 1), PySlice::new(py, 3, 5, 1)],
+            vec![2, 5],
+            1,
+            PyArray1::from_vec(py, vec![0_i64, 2]).readonly(),
+        )?;
+        assert_eq!(
+            runs_boxes(&items),
+            vec![(vec![4..5, 0..3], vec![0..1, 3..5])]
+        );
+        assert_eq!(
+            item_runs(&items[0]),
+            vec![vec![4..5, 0..1], vec![4..5, 2..3]]
+        );
+
+        // Along the last axis of rows 4..6 they do not: one item per run.
         let items = ChunkItem::runs(
             "c/0/0".to_string(),
             vec![PySlice::new(py, 4, 6, 1), PySlice::new(py, 0, 3, 1)],

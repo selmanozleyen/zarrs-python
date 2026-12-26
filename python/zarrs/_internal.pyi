@@ -29,8 +29,11 @@ class ChunkItem:
         indices: numpy.typing.NDArray[numpy.int64],
     ) -> builtins.list[ChunkItem]:
         r"""
-        The items of a read of `indices` along `axis` of a chunk: one per run of consecutive
+        The items of a read of `indices` along `axis` of a chunk, cut into runs of consecutive
         indices, each a box of the chunk and the box of the output it fills.
+
+        The runs are one item if they fill its output box in order, which they do when every axis
+        before `axis` reads one element; otherwise each run is an item.
 
         `chunk_subset` and `subset` are the boxes of the chunk and of the output the read spans.
         Along `axis`, every index must lie in `chunk_subset` and `subset` must hold one element

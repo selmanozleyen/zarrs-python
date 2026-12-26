@@ -8,12 +8,15 @@ whether it has a fallback -- so every test opens its own handle via `open_strict
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 import zarr
+from zarr.storage import LocalStore
 
+from zarrs._internal import ChunkItem, CodecPipelineImpl
 from zarrs.utils import DiscontiguousArrayError, UnsupportedVIndexingError
 
 if TYPE_CHECKING:
@@ -275,3 +278,25 @@ def test_f_order_output_falls_back(sharded: tuple[Path, np.ndarray]) -> None:
         z = zarr.open_array(path, mode="r", config={"order": "F"})
         np.testing.assert_array_equal(z[index], expected[index])
         np.testing.assert_array_equal(z[2:9], expected[2:9])
+
+
+def test_items_with_runs_are_refused_on_writes(tmp_path: Path) -> None:
+    """An item with runs reads its runs; written, it would write the whole box it spans."""
+    z = zarr.create_array(tmp_path / "a.zarr", shape=(8, 4), chunks=(8, 4), dtype="f4")
+    impl = CodecPipelineImpl(
+        json.dumps(z.metadata.to_dict()), store_config=LocalStore(tmp_path / "a.zarr")
+    )
+    items = ChunkItem.runs(
+        "c/0/0",
+        [slice(None), slice(0, 4)],
+        [8, 4],
+        [slice(0, 3), slice(0, 4)],
+        [3, 4],
+        0,
+        np.array([0, 2, 3]),
+    )
+    assert len(items) == 1
+    with pytest.raises(ValueError, match="for reads only"):
+        impl.store_chunks_with_indices(
+            items, np.ones((3, 4), dtype="f4"), write_empty_chunks=True
+        )

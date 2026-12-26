@@ -409,14 +409,23 @@ impl CodecPipelineImpl {
                         // SAFETY: the items of a read write disjoint subsets of the output
                         let output_view = unsafe { self.output_view(output, item)? };
                         let mut target = ArrayBytesTarget::Fixed(output_view);
-                        partial_decoder
-                            .partial_decode_into(
+                        if item.runs.is_empty() {
+                            partial_decoder.partial_decode_into(
                                 &item.chunk_subset,
                                 &mut target,
                                 &codec_options,
                                 &resources,
                             )
-                            .map_codec_err()?;
+                        } else {
+                            // The runs fill the item's output box in order (see `ChunkItem::runs`)
+                            partial_decoder.partial_decode_into(
+                                &item.runs,
+                                &mut target,
+                                &codec_options,
+                                &resources,
+                            )
+                        }
+                        .map_codec_err()?;
                     }
                 }
                 Ok(())
@@ -437,6 +446,11 @@ impl CodecPipelineImpl {
     ) -> PyResult<()> {
         // Fail before decoding anything; the write site checks again by construction.
         self.writable()?;
+        if chunk_descriptions.iter().any(|item| !item.runs.is_empty()) {
+            return Err(PyValueError::new_err(
+                "chunk items with runs are for reads only",
+            ));
+        }
 
         enum InputValue<'a> {
             Array(ArrayBytes<'a>),

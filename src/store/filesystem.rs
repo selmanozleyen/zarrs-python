@@ -3,10 +3,16 @@ use std::sync::Arc;
 use pyo3::{PyErr, exceptions::PyRuntimeError};
 use zarrs::{
     filesystem::{FilesystemStore, FilesystemStoreOptions},
-    storage::SyncReadableWritableListableStorage,
+    storage::{
+        SyncReadableWritableListableStorage, storage_adapter::coalescing::CoalescingStorageAdapter,
+    },
 };
 
 use crate::utils::PyErrExt;
+
+/// The largest read that nearby byte ranges are merged into, zarr-python's default for the
+/// reads of a shard.
+const MAX_COALESCED_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct FilesystemStoreConfig {
@@ -39,6 +45,12 @@ impl TryInto<SyncReadableWritableListableStorage> for &FilesystemStoreConfig {
             FilesystemStore::new_with_options(self.root.clone(), self.opts.clone())
                 .map_py_err::<PyRuntimeError>()?,
         );
-        Ok(store)
+        // Byte ranges of a value less than a page apart are read as one: the kernel reads whole
+        // pages, so a read that spans the gap costs about as much as the reads it replaces.
+        Ok(Arc::new(CoalescingStorageAdapter::new(
+            store,
+            page_size::get() as u64,
+            MAX_COALESCED_BYTES,
+        )))
     }
 }
