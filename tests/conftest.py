@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import mmap
 from dataclasses import dataclass
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Literal
@@ -30,6 +31,13 @@ class ArrayRequest:
 def _setup_codec_pipeline():
     config.set({"codec_pipeline.path": "zarrs.ZarrsCodecPipeline"})
     pass
+
+
+@pytest.fixture
+def every_run_served(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read the runs of a chunk however short they are, so a test checks how runs are read
+    rather than whether reading them pays (see `zarrs.utils._runs_fall_back`)."""
+    monkeypatch.setattr(mmap, "PAGESIZE", 1)
 
 
 async def parse_store(

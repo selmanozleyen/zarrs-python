@@ -3,7 +3,9 @@ use std::sync::Arc;
 use pyo3::{PyErr, exceptions::PyRuntimeError};
 use zarrs::{
     filesystem::{FilesystemStore, FilesystemStoreOptions},
-    storage::SyncReadableWritableListableStorage,
+    storage::{
+        SyncReadableWritableListableStorage, storage_adapter::coalescing::CoalescingStorageAdapter,
+    },
 };
 
 use crate::utils::PyErrExt;
@@ -39,6 +41,13 @@ impl TryInto<SyncReadableWritableListableStorage> for &FilesystemStoreConfig {
             FilesystemStore::new_with_options(self.root.clone(), self.opts.clone())
                 .map_py_err::<PyRuntimeError>()?,
         );
-        Ok(store)
+        // Byte ranges of a value less than a page apart are read as one: the kernel reads whole
+        // pages, so a read that spans the gap costs about as much as the reads it replaces. A gap
+        // no longer than the range after it keeps a read at most twice the bytes asked for.
+        Ok(Arc::new(
+            CoalescingStorageAdapter::new(store)
+                .with_max_gap_bytes(page_size::get() as u64)
+                .with_gaps_at_most_range_lengths(true),
+        ))
     }
 }
