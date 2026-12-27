@@ -219,11 +219,27 @@ class ZarrsCodecPipeline(CodecPipeline):
             await self.python_impl.read(batch_info, out, drop_axes)
             return None
         else:
-            await asyncio.to_thread(
+            task = asyncio.get_running_loop().run_in_executor(
+                None,
                 self.impl.retrieve_chunks_and_apply_index,
                 chunks_desc.chunk_info_with_indices,
                 output,
             )
+            # Cancelling an executor await otherwise leaves Rust writing to the
+            # caller's output after the awaiter regains access to it.
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not task.cancelled():
+                    task.exception()
+                raise
             return None
 
     async def write(

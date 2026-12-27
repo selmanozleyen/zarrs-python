@@ -78,6 +78,8 @@ If the `ZarrsCodecPipeline` is pickled, and then un-pickled, and during that tim
 
 ## Concurrency
 
+Give the pipeline exclusive use of the output until the read finishes. Cancelling a read waits for any running Rust worker to finish writing to the output.
+
 After initializing the pipeline, start child processes with `spawn` or `forkserver`. A forked child cannot use the parent's worker threads, so the pipeline raises an error in the child.
 
 Concurrency can be classified into two types:
