@@ -128,6 +128,8 @@ The following methods will trigger use with the old zarr-python pipeline:
    ```
 
 
+Reads into non-C-contiguous buffers or buffers requiring dtype conversion use the Python fallback when enabled.
+
 Furthermore, using anything except contiguous (i.e., slices or consecutive integer) `np.ndarray` for numeric data will fall back to the default `zarr-python` implementation.
 
 Please file an issue if you believe we have more holes in our coverage than we are aware of or you wish to contribute!  For example, we have an [issue in zarrs for integer-array indexing](https://github.com/LDeakin/zarrs/issues/52) that would unblock a lot the use of the rust pipeline for that use-case (very useful for mini-batch training perhaps!).

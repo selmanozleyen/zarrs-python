@@ -42,7 +42,7 @@ class UnsupportedMetadataError(Exception):
 
 
 class UnsupportedBufferError(Exception):
-    """The buffer is not in host memory (e.g. a CuPy array)."""
+    """The buffer is incompatible with the Rust pipeline."""
 
 
 def _raise_error_on_non_host_buffer(buf: NDBuffer) -> None:
@@ -192,8 +192,17 @@ class ZarrsCodecPipeline(CodecPipeline):
         try:
             if self.impl is None:
                 raise UnsupportedMetadataError()
-            _raise_error_on_non_host_buffer(out)
+            output = out.as_ndarray_like()
+            if not isinstance(output, np.ndarray) or not output.flags.c_contiguous:
+                raise UnsupportedBufferError()
             self._raise_error_on_unsupported_batch_dtype(batch_info)
+            # Rust writes native chunk bytes. Let NumPy handle dtype conversion.
+            if (
+                batch_info
+                and batch_info[0][1].dtype.to_native_dtype().newbyteorder("=")
+                != output.dtype
+            ):
+                raise UnsupportedDataTypeError()
             chunks_desc = make_chunk_info_for_rust_with_indices(
                 batch_info, drop_axes, out.shape
             )
@@ -210,11 +219,10 @@ class ZarrsCodecPipeline(CodecPipeline):
             await self.python_impl.read(batch_info, out, drop_axes)
             return None
         else:
-            out: NDArrayLike = out.as_ndarray_like()
             await asyncio.to_thread(
                 self.impl.retrieve_chunks_and_apply_index,
                 chunks_desc.chunk_info_with_indices,
-                out,
+                output,
             )
             return None
 
