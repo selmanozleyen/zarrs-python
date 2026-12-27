@@ -10,7 +10,9 @@ use std::sync::Arc;
 use chunk_item::ChunkItem;
 use itertools::Itertools;
 use numpy::npyffi::PyArrayObject;
-use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{
+    PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods,
+};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_stub_gen::define_stub_info_gatherer;
@@ -32,6 +34,9 @@ use zarrs::storage::{StoreKey, SyncReadableStorage, SyncReadableWritableListable
 
 mod chunk_item;
 mod concurrency;
+mod fork;
+mod indexed;
+mod projection;
 mod runtime;
 mod store;
 #[cfg(test)]
@@ -46,6 +51,8 @@ use crate::utils::{PyCodecErrExt, PyErrExt as _};
 #[gen_stub_pyclass]
 #[pyclass]
 pub(crate) struct CodecPipelineImpl {
+    read_config: projection::ReadConfig,
+    async_store: Option<zarrs::storage::AsyncReadableStorage>,
     /// Read handle, deliberately the READ-ONLY type: `set`/`erase` are not in its interface,
     /// so the only way to reach a write is `writable()`.
     pub(crate) readable_store: SyncReadableStorage,
@@ -62,11 +69,57 @@ pub(crate) struct CodecPipelineImpl {
 }
 
 impl CodecPipelineImpl {
+    fn read_indexed_into(
+        &self,
+        py: Python,
+        chunk_descriptions: Vec<ChunkItem>,
+        value: &Bound<'_, PyUntypedArray>,
+        coalescing: Option<(u64, u64)>,
+    ) -> PyResult<()> {
+        let size = self
+            .data_type
+            .as_fixed()
+            .ok_or_else(|| PyTypeError::new_err("fixed-size output required"))?
+            .size();
+        if value.dtype().itemsize() != size
+            || value.dtype().has_object()
+            || Self::py_untyped_array_to_array_object(value).flags
+                & numpy::npyffi::NPY_ARRAY_WRITEABLE
+                == 0
+        {
+            return Err(PyValueError::new_err(
+                "incompatible or read-only output buffer",
+            ));
+        }
+        // Register the output with rust-numpy for the full detached operation.
+        // A byte view preserves the backing allocation for every fixed-size dtype.
+        let bytes = value
+            .call_method1("view", ("u1",))?
+            .cast_into::<PyArrayDyn<u8>>()?;
+        let _borrow = bytes
+            .try_readwrite()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        // Validate every descriptor against the real destination in projection::validate_output_partition.
+        let shape = value.shape().iter().map(|&d| d as u64).collect::<Vec<_>>();
+        let data = Self::nparray_to_unsafe_cell_slice(value)?;
+        py.detach(move || {
+            let output = projection::Output {
+                data,
+                shape: &shape,
+                size,
+                pipeline: self,
+            };
+            output
+                .read_indexed_chunks(chunk_descriptions, coalescing)
+                .map_codec_err()
+        })
+    }
+
     fn retrieve_chunk_bytes<'a>(
         &self,
         item: &ChunkItem,
         codec_chain: &CodecChainBound,
-        codec_options: &CodecOptions,
+        codec_options: CodecOptions,
         resources: &ComputeResources,
     ) -> PyResult<ArrayBytes<'a>> {
         let value_encoded = self
@@ -78,7 +131,7 @@ impl CodecPipelineImpl {
                 .decode(
                     CowBytes::Shared(value_encoded),
                     &item.shape,
-                    codec_options,
+                    &codec_options,
                     resources,
                 )
                 .map_codec_err()?
@@ -102,7 +155,7 @@ impl CodecPipelineImpl {
         item: &ChunkItem,
         codec_chain: &CodecChainBound,
         value_decoded: ArrayBytes,
-        codec_options: &CodecOptions,
+        codec_options: CodecOptions,
         resources: &ComputeResources,
     ) -> PyResult<()> {
         value_decoded
@@ -115,7 +168,7 @@ impl CodecPipelineImpl {
             store.erase(&item.key).map_py_err::<PyRuntimeError>()
         } else {
             let value_encoded = codec_chain
-                .encode(value_decoded, &item.shape, codec_options, resources)
+                .encode(value_decoded, &item.shape, &codec_options, resources)
                 .map_codec_err()?;
 
             // Store the encoded chunk
@@ -130,7 +183,7 @@ impl CodecPipelineImpl {
         item: &ChunkItem,
         codec_chain: &CodecChainBound,
         chunk_subset_bytes: ArrayBytes,
-        codec_options: &CodecOptions,
+        codec_options: CodecOptions,
         resources: &ComputeResources,
     ) -> PyResult<()> {
         let array_shape = &item.shape;
@@ -238,8 +291,10 @@ impl CodecPipelineImpl {
         num_threads=None,
         direct_io=false,
         file_handle_cache_size=0,
+        read_workers=None, decode_workers=None, read_ahead_bytes=None, kept_decode_buffer_bytes=None,
     ))]
     #[new]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         array_metadata: &str,
         mut store_config: StoreConfig,
@@ -249,7 +304,12 @@ impl CodecPipelineImpl {
         num_threads: Option<usize>,
         direct_io: bool,
         file_handle_cache_size: usize,
+        read_workers: Option<usize>,
+        decode_workers: Option<usize>,
+        read_ahead_bytes: Option<usize>,
+        kept_decode_buffer_bytes: Option<usize>,
     ) -> PyResult<Self> {
+        fork::check_process_id()?;
         store_config.direct_io(direct_io);
         store_config.file_handle_cache_size(file_handle_cache_size);
         let metadata = serde_json::from_str(array_metadata).map_py_err::<PyTypeError>()?;
@@ -272,8 +332,7 @@ impl CodecPipelineImpl {
             chunk_concurrent_maximum.unwrap_or(rayon::current_num_threads());
         let num_threads = num_threads.unwrap_or(rayon::current_num_threads());
 
-        let store: SyncReadableWritableListableStorage =
-            (&store_config).try_into().map_py_err::<PyTypeError>()?;
+        let (store, async_store) = store_config.open().map_py_err::<PyTypeError>()?;
         let writable_store = (!store_config.read_only).then(|| store.clone());
         let readable_store: SyncReadableStorage = store.readable();
 
@@ -303,6 +362,15 @@ impl CodecPipelineImpl {
 
         Ok(Self {
             readable_store,
+            async_store,
+            read_config: projection::ReadConfig::new(
+                read_workers,
+                decode_workers,
+                read_ahead_bytes,
+                kept_decode_buffer_bytes,
+                num_threads,
+                chunk_concurrent_maximum,
+            ),
             codec_chain,
             codec_options,
             chunk_concurrent_minimum,
@@ -314,12 +382,18 @@ impl CodecPipelineImpl {
         })
     }
 
+    #[pyo3(signature=(chunk_descriptions,value,coalescing=None))]
     fn retrieve_chunks_and_apply_index(
         &self,
         py: Python,
-        chunk_descriptions: Vec<chunk_item::ChunkItem>, // FIXME: Ref / iterable?
+        chunk_descriptions: Vec<ChunkItem>,
         value: &Bound<'_, PyUntypedArray>,
+        coalescing: Option<(u64, u64)>,
     ) -> PyResult<()> {
+        fork::check_process_id()?;
+        if chunk_descriptions.iter().any(|item| item.indexed.is_some()) {
+            return self.read_indexed_into(py, chunk_descriptions, value, coalescing);
+        }
         // Get input array
         let output = Self::nparray_to_unsafe_cell_slice(value)?;
 
@@ -373,7 +447,7 @@ impl CodecPipelineImpl {
                         // TODO: why is data_type in `item`, it should be derived from `output`, no?
                         self.data_type
                             .as_fixed()
-                            .map(|fixed| fixed.size())
+                            .map(zarrs::array::data_type::api::FixedDataTypeTraits::size)
                             .ok_or("variable length data type not supported")
                             .map_py_err::<PyTypeError>()?,
                         bytemuck::must_cast_slice(&item.array_shape),
@@ -435,13 +509,17 @@ impl CodecPipelineImpl {
         value: &Bound<'_, PyUntypedArray>,
         write_empty_chunks: bool,
     ) -> PyResult<()> {
-        // Fail before decoding anything; the write site checks again by construction.
-        self.writable()?;
-
         enum InputValue<'a> {
             Array(ArrayBytes<'a>),
             Constant(FillValue),
         }
+
+        fork::check_process_id()?;
+        if chunk_descriptions.iter().any(|item| item.indexed.is_some()) {
+            return Err(PyValueError::new_err("indexed descriptors are read only"));
+        }
+        // Fail before decoding anything; the write site checks again by construction.
+        self.writable()?;
 
         // Get input array
         let input_slice = Self::nparray_to_slice(value)?;
@@ -474,7 +552,7 @@ impl CodecPipelineImpl {
                         &item,
                         &self.codec_chain,
                         chunk_subset_bytes,
-                        &codec_options,
+                        codec_options,
                         resources.compute(),
                     )
                 }
@@ -490,7 +568,7 @@ impl CodecPipelineImpl {
                         &item,
                         &self.codec_chain,
                         chunk_subset_bytes,
-                        &codec_options,
+                        codec_options,
                         resources.compute(),
                     )
                 }

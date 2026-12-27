@@ -1,12 +1,7 @@
 use std::sync::Arc;
 
-use pyo3::PyErr;
-use zarrs::storage::{
-    SyncReadableWritableListableStorage, storage_adapter::async_to_sync::AsyncToSyncStorageAdapter,
-};
+use zarrs::storage::AsyncReadableWritableListableStorage;
 use zarrs_object_store::{AsyncObjectStore, object_store::ObjectStore};
-
-use crate::runtime::tokio_block_on;
 
 #[derive(Debug, Clone)]
 pub struct ObStoreConfig {
@@ -19,15 +14,8 @@ impl ObStoreConfig {
     }
 }
 
-impl TryInto<SyncReadableWritableListableStorage> for &ObStoreConfig {
-    type Error = PyErr;
-
-    fn try_into(self) -> Result<SyncReadableWritableListableStorage, Self::Error> {
-        let async_store = Arc::new(AsyncObjectStore::new(self.store.clone()));
-        let sync_store = Arc::new(AsyncToSyncStorageAdapter::new(
-            async_store,
-            tokio_block_on(),
-        ));
-        Ok(sync_store)
+impl ObStoreConfig {
+    pub fn open(&self) -> AsyncReadableWritableListableStorage {
+        Arc::new(AsyncObjectStore::new(self.store.clone()))
     }
 }

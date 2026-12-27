@@ -4,6 +4,7 @@
 import builtins
 import typing
 
+import numpy
 import numpy.typing
 import zarr.abc.store
 
@@ -17,6 +18,21 @@ class ChunkItem:
         subset: typing.Sequence[slice],
         shape: typing.Sequence[builtins.int],
     ) -> ChunkItem: ...
+    @staticmethod
+    def indexed(
+        key: builtins.str,
+        chunk_subset: typing.Sequence[slice],
+        chunk_shape: typing.Sequence[builtins.int],
+        subset: typing.Sequence[slice],
+        shape: typing.Sequence[builtins.int],
+        axis: builtins.int,
+        indices: numpy.typing.NDArray[numpy.int64],
+        positions: numpy.typing.NDArray[numpy.int64] | None = None,
+    ) -> ChunkItem:
+        r"""
+        One integer-array axis. Source indices may repeat and the output
+        locations are the original positions supplied by zarr-python.
+        """
 
 @typing.final
 class CodecPipelineImpl:
@@ -31,11 +47,16 @@ class CodecPipelineImpl:
         num_threads: builtins.int | None = None,
         direct_io: builtins.bool = False,
         file_handle_cache_size: builtins.int = 0,
+        read_workers: builtins.int | None = None,
+        decode_workers: builtins.int | None = None,
+        read_ahead_bytes: builtins.int | None = None,
+        kept_decode_buffer_bytes: builtins.int | None = None,
     ) -> CodecPipelineImpl: ...
     def retrieve_chunks_and_apply_index(
         self,
         chunk_descriptions: typing.Sequence[ChunkItem],
         value: numpy.typing.NDArray[typing.Any],
+        coalescing: tuple[builtins.int, builtins.int] | None = None,
     ) -> None: ...
     def store_chunks_with_indices(
         self,

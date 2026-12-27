@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 
-use pyo3::{Bound, PyAny, PyErr, PyResult, exceptions::PyValueError};
-use zarrs::storage::SyncReadableWritableListableStorage;
-
-use super::opendal_builder_to_sync_store;
+use pyo3::{Bound, PyAny, PyResult, exceptions::PyValueError};
+use std::sync::Arc;
+use zarrs::storage::AsyncReadableWritableListableStorage;
 
 #[derive(Debug, Clone)]
 pub struct HttpStoreConfig {
@@ -32,11 +31,12 @@ impl HttpStoreConfig {
     }
 }
 
-impl TryInto<SyncReadableWritableListableStorage> for &HttpStoreConfig {
-    type Error = PyErr;
-
-    fn try_into(self) -> Result<SyncReadableWritableListableStorage, Self::Error> {
+impl HttpStoreConfig {
+    pub fn open(&self) -> PyResult<AsyncReadableWritableListableStorage> {
         let builder = opendal::services::Http::default().endpoint(&self.endpoint);
-        opendal_builder_to_sync_store(builder)
+        let operator = opendal::Operator::new(builder)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .finish();
+        Ok(Arc::new(zarrs_opendal::AsyncOpendalStore::new(operator)))
     }
 }

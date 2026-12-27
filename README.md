@@ -36,13 +36,13 @@ A `NotImplementedError` will be raised if a store is not supported.
 `ZarrsCodecPipeline` options are exposed through `zarr.config`.
 
 Standard `zarr.config` options control some functionality (see the defaults in the [config.py](https://github.com/zarr-developers/zarr-python/blob/main/src/zarr/core/config.py) of `zarr-python`):
-- `threading.max_workers`: the maximum number of threads used internally by the `ZarrsCodecPipeline` on the Rust side.
+- `threading.max_workers`: the target thread count for ordinary reads and writes. Indexed reads use it as the default width of each stage.
   - Defaults to the number of threads in the global `rayon` thread pool if set to `None`, which is [typically the number of logical CPUs](https://docs.rs/rayon/latest/rayon/struct.ThreadPoolBuilder.html#method.num_threads).
 - `array.write_empty_chunks`: whether or not to store empty chunks.
   - Defaults to false if `None`. Note that checking for emptiness has some overhead, see [here](https://docs.rs/zarrs/latest/zarrs/config/struct.Config.html#store-empty-chunks) for more info.
 
 The `ZarrsCodecPipeline` specific options are:
-- `codec_pipeline.chunk_concurrent_maximum`: the maximum number of chunks stored/retrieved concurrently.
+- `codec_pipeline.chunk_concurrent_maximum`: the concurrency limit for ordinary chunk reads and writes. It also caps the default reader count for indexed reads.
   - Defaults to the number of logical CPUs if `None`. It is constrained by `threading.max_workers` as well.
 - `codec_pipeline.chunk_concurrent_minimum`: the minimum number of chunks retrieved/stored concurrently when balancing chunk/codec concurrency.
   - Defaults to 4 if `None`. See [here](https://docs.rs/zarrs/latest/zarrs/config/struct.Config.html#chunk-concurrent-minimum) for more info.
@@ -77,6 +77,23 @@ zarr.config.set({
 If the `ZarrsCodecPipeline` is pickled, and then un-pickled, and during that time one of `chunk_concurrent_minimum`, `chunk_concurrent_maximum`, or `num_threads` has changed, the newly un-pickled version will pick up the new value.  However, once a `ZarrsCodecPipeline` object has been instantiated, these values are then fixed.  This may change in the future as guidance from the `zarr` community becomes clear.
 
 ## Concurrency
+
+### Indexed reads
+
+Supported orthogonal reads with one integer vector and slices use separate read and decode workers. Repeated and unordered source indices are allowed. Workers can share a fetched inner chunk across multiple output positions. A fully covered shard uses one storage request. Partial shards use the array's `sharding_coalesce_max_gap_bytes` and `sharding_coalesce_max_bytes` settings when available.
+
+Configure the stages before opening the array. Their limits are independent, so one reader and one decoder can run simultaneously even when `threading.max_workers` is one.
+
+| Setting | Default | Scope |
+| --- | --- | --- |
+| `codec_pipeline.read_workers` | Smaller of the thread count and chunk maximum | Blocking reader threads or outstanding async requests |
+| `codec_pipeline.decode_workers` | Thread count | Decode and output workers |
+| `codec_pipeline.read_ahead_bytes` | 256 MiB | Estimated in-flight encoded data per batch. A larger request can run alone. |
+| `codec_pipeline.kept_decode_buffer_bytes` | 8 MiB | Maximum scratch capacity retained per decode worker. Zero disables retention. |
+
+Give the pipeline exclusive use of the output buffer until the read finishes, including during cancellation. Use spawn or forkserver for child processes after initializing the pipeline.
+
+### Ordinary reads and writes
 
 Concurrency can be classified into two types:
 - chunk (outer) concurrency: the number of chunks retrieved/stored concurrently.
@@ -126,8 +143,6 @@ The following methods will trigger use with the old zarr-python pipeline:
    ```
 
 
-Furthermore, using anything except contiguous (i.e., slices or consecutive integer) `np.ndarray` for numeric data will fall back to the default `zarr-python` implementation.
-
-Please file an issue if you believe we have more holes in our coverage than we are aware of or you wish to contribute!  For example, we have an [issue in zarrs for integer-array indexing](https://github.com/LDeakin/zarrs/issues/52) that would unblock a lot the use of the rust pipeline for that use-case (very useful for mini-batch training perhaps!).
+One integer-vector axis can contain gaps, repeated values and arbitrary order. A non-C-contiguous output or a transpose codec on an indexed read normally triggers the Python fallback. Strict mode raises for unsupported outputs and can run indexed transpose reads through Rust.
 
 Further, any codecs not supported by `zarrs` will also automatically fall back to the python implementation.
