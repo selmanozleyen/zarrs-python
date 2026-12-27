@@ -1,0 +1,257 @@
+--- a/zarrs_object_store/Cargo.toml
++++ b/zarrs_object_store/Cargo.toml
+@@ -61,7 +61,7 @@
+ default-features = false
+
+ [dependencies.zarrs_storage]
+-version = "0.4.0"
++path = "../../zarrs-all/zarrs_storage"
+ features = ["async"]
+
+ [dev-dependencies.object_store]
+@@ -79,7 +79,7 @@
+ ]
+
+ [dev-dependencies.zarrs_storage]
+-version = "0.4.0"
++path = "../../zarrs-all/zarrs_storage"
+ features = [
+     "async",
+     "tests",
+--- a/zarrs_object_store/src/lib.rs
++++ b/zarrs_object_store/src/lib.rs
+@@ -42,7 +42,7 @@
+
+ use zarrs_storage::{
+     async_store_set_partial_many, byte_range::ByteRangeIterator, AsyncListableStorageTraits,
+-    AsyncMaybeBytesIterator, AsyncReadableStorageTraits, AsyncWritableStorageTraits, Bytes,
++    AsyncMaybePartialValues, AsyncReadableStorageTraits, AsyncWritableStorageTraits, Bytes,
+     MaybeBytes, OffsetBytesIterator, StorageError, StoreKey, StoreKeys, StoreKeysPrefixes,
+     StorePrefix,
+ };
+@@ -103,13 +103,68 @@
+         &'a self,
+         key: &StoreKey,
+         byte_ranges: ByteRangeIterator<'a>,
+-    ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
++    ) -> Result<AsyncMaybePartialValues<'a>, StorageError> {
++        use object_store::{GetOptions, GetRange};
++        use zarrs_storage::byte_range::{ByteRange, InvalidByteRangeError};
++
++        // An individual range request already returns the size of the object.
++        let mut byte_ranges = byte_ranges.peekable();
++        let first = byte_ranges.next();
++        if let Some(range) = first.filter(|range| {
++            byte_ranges.peek().is_none()
++                && !matches!(
++                    range,
++                    ByteRange::FromStart(_, Some(0)) | ByteRange::Suffix(0)
++                )
++        }) {
++            let request = match range {
++                ByteRange::FromStart(start, Some(n)) => Some(GetRange::Bounded(
++                    start
++                        ..start
++                            .checked_add(n)
++                            .ok_or_else(|| StorageError::Other("range overflow".into()))?,
++                )),
++                ByteRange::FromStart(0, None) => None,
++                ByteRange::FromStart(start, None) => Some(GetRange::Offset(start)),
++                ByteRange::Suffix(n) => Some(GetRange::Suffix(n)),
++            };
++            let options = GetOptions {
++                range: request,
++                ..Default::default()
++            };
++            let Some(response) = handle_result_notfound(
++                self.object_store.get_opts(&key_to_path(key), options).await,
++            )?
++            else {
++                return Ok(None);
++            };
++            let size = response.meta.size;
++            let expected = range
++                .checked_range(size)
++                .ok_or_else(|| InvalidByteRangeError::new(range, size))?;
++            if response.range != expected {
++                return Err(StorageError::Other("incorrect response range".into()));
++            }
++            let bytes = handle_result(response.bytes().await)?;
++            if bytes.len() as u64 != expected.end - expected.start {
++                return Err(StorageError::Other("incorrect response length".into()));
++            }
++            return Ok(Some(
++                zarrs_storage::PartialValues::new(stream::iter([Ok(bytes)]).boxed())
++                    .with_size(Some(size)),
++            ));
++        }
++        let byte_ranges = first.into_iter().chain(byte_ranges);
+         let Some(size) = self.size_key(key).await? else {
+             return Ok(None);
+         };
+         let ranges = byte_ranges
+-            .map(|byte_range| byte_range.to_range(size))
+-            .collect::<Vec<_>>();
++            .map(|r| {
++                r.checked_range(size).ok_or_else(|| {
++                    zarrs_storage::byte_range::InvalidByteRangeError::new(r, size).into()
++                })
++            })
++            .collect::<Result<Vec<_>, StorageError>>()?;
+         let get_ranges = handle_result_notfound(
+             self.object_store
+                 .get_ranges(&key_to_path(key), &ranges)
+@@ -128,7 +183,10 @@
+                     )))
+                 }
+             });
+-            Ok(Some(stream::iter(result).boxed()))
++            Ok(Some(
++                zarrs_storage::PartialValues::new(stream::iter(result).boxed())
++                    .with_size(Some(size)),
++            ))
+         } else {
+             Ok(None)
+         }
+@@ -149,7 +207,12 @@
+ #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+ #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+ impl<T: object_store::ObjectStore> AsyncWritableStorageTraits for AsyncObjectStore<T> {
+-    async fn set(&self, key: &StoreKey, value: Bytes) -> Result<(), StorageError> {
++    async fn set(
++        &self,
++        key: &StoreKey,
++        value: zarrs_storage::CowBytes<'_>,
++    ) -> Result<(), StorageError> {
++        let value: Bytes = value.into();
+         handle_result(self.object_store.put(&key_to_path(key), value.into()).await)?;
+         Ok(())
+     }
+@@ -180,6 +243,10 @@
+                 .try_collect::<Vec<Path>>()
+                 .await,
+         )?;
++        Ok(())
++    }
++
++    async fn flush(&self) -> Result<(), StorageError> {
+         Ok(())
+     }
+
+--- a/zarrs_opendal/Cargo.toml
++++ b/zarrs_opendal/Cargo.toml
+@@ -58,7 +58,7 @@
+ default-features = false
+
+ [dependencies.zarrs_storage]
+-version = "0.4.0"
++path = "../../zarrs-all/zarrs_storage"
+ features = ["async"]
+
+ [dev-dependencies.opendal]
+@@ -79,7 +79,7 @@
+ ]
+
+ [dev-dependencies.zarrs_storage]
+-version = "0.4.0"
++path = "../../zarrs-all/zarrs_storage"
+ features = [
+     "async",
+     "tests",
+--- a/zarrs_opendal/src/async.rs
++++ b/zarrs_opendal/src/async.rs
+@@ -7,7 +7,7 @@
+     byte_range::InvalidByteRangeError, AsyncListableStorageTraits, AsyncReadableStorageTraits,
+     AsyncWritableStorageTraits, StorageError, StoreKey, StoreKeys, StoreKeysPrefixes, StorePrefix,
+ };
+-use zarrs_storage::{AsyncMaybeBytesIterator, Bytes, MaybeBytes, OffsetBytesIterator};
++use zarrs_storage::{AsyncMaybePartialValues, Bytes, MaybeBytes, OffsetBytesIterator};
+
+ use crate::{handle_result, handle_result_notfound};
+
+@@ -50,23 +50,51 @@
+         &'a self,
+         key: &StoreKey,
+         byte_ranges: ByteRangeIterator<'a>,
+-    ) -> Result<AsyncMaybeBytesIterator<'a>, StorageError> {
++    ) -> Result<AsyncMaybePartialValues<'a>, StorageError> {
++        use zarrs_storage::byte_range::ByteRange;
++        let mut byte_ranges = byte_ranges.peekable();
++        let first = byte_ranges.next();
++        // OpenDAL needs an explicit size for suffixes, but not bounded reads.
++        if let Some(ByteRange::FromStart(offset, Some(n))) =
++            first.filter(|_| byte_ranges.peek().is_none())
++        {
++            if n > 0 {
++                let end = offset
++                    .checked_add(n)
++                    .ok_or_else(|| StorageError::Other("range overflow".into()))?;
++                let Some(buffer) = handle_result_notfound(
++                    self.operator
++                        .read_with(key.as_str())
++                        .range(offset..end)
++                        .await,
++                )?
++                else {
++                    return Ok(None);
++                };
++                if buffer.len() as u64 != n {
++                    return Err(StorageError::Other("incorrect response length".into()));
++                }
++                return Ok(Some(zarrs_storage::PartialValues::new(
++                    futures::stream::iter([Ok(buffer.to_bytes())]).boxed(),
++                )));
++            }
++        }
++        let byte_ranges = first.into_iter().chain(byte_ranges);
+         let (size, reader) = futures::join!(self.size_key(key), self.operator.reader(key.as_str()));
+         if let (Some(size), Some(reader)) = (size?, handle_result_notfound(reader)?) {
+             let byte_ranges_fetch = byte_ranges
+-                .map(|byte_range| {
+-                    let byte_range_opendal = byte_range.to_range(size);
+-                    if byte_range_opendal.end > size {
+-                        Err(InvalidByteRangeError::new(byte_range, size).into())
+-                    } else {
+-                        Ok(byte_range_opendal)
+-                    }
++                .map(|r| {
++                    r.checked_range(size)
++                        .ok_or_else(|| InvalidByteRangeError::new(r, size).into())
+                 })
+                 .collect::<Result<Vec<_>, StorageError>>()?;
+
+             let result = handle_result(reader.fetch(byte_ranges_fetch).await)?;
+             Ok(Some(
+-                futures::stream::iter(result.into_iter().map(|b| Ok(b.to_bytes()))).boxed(),
++                zarrs_storage::PartialValues::new(
++                    futures::stream::iter(result.into_iter().map(|b| Ok(b.to_bytes()))).boxed(),
++                )
++                .with_size(Some(size)),
+             ))
+         } else {
+             Ok(None)
+@@ -87,7 +115,12 @@
+
+ #[async_trait::async_trait]
+ impl AsyncWritableStorageTraits for AsyncOpendalStore {
+-    async fn set(&self, key: &StoreKey, value: Bytes) -> Result<(), StorageError> {
++    async fn set(
++        &self,
++        key: &StoreKey,
++        value: zarrs_storage::CowBytes<'_>,
++    ) -> Result<(), StorageError> {
++        let value: Bytes = value.into();
+         handle_result(self.operator.write(key.as_str(), value).await)?;
+         Ok(())
+     }
+@@ -106,6 +139,10 @@
+
+     async fn erase_prefix(&self, prefix: &StorePrefix) -> Result<(), StorageError> {
+         handle_result(self.operator.remove_all(prefix.as_str()).await)
++    }
++
++    async fn flush(&self) -> Result<(), StorageError> {
++        Ok(())
+     }
+
+     fn supports_set_partial(&self) -> bool {
