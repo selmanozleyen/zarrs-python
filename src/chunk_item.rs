@@ -23,6 +23,13 @@ fn to_nonzero_u64_vec(v: Vec<u64>) -> PyResult<Vec<NonZeroU64>> {
         .collect::<PyResult<Vec<NonZeroU64>>>()
 }
 
+fn chunk_num_elements(shape: &[u64]) -> PyResult<u64> {
+    shape
+        .iter()
+        .try_fold(1u64, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| PyIndexError::new_err("chunk size overflow"))
+}
+
 #[derive(Clone)]
 #[gen_stub_pyclass]
 #[pyclass]
@@ -47,7 +54,7 @@ impl ChunkItem {
         subset: Vec<Bound<'_, PySlice>>,
         shape: Vec<u64>,
     ) -> PyResult<Self> {
-        let num_elements = chunk_shape.iter().product();
+        let num_elements = chunk_num_elements(&chunk_shape)?;
         let shape_nonzero_u64 = to_nonzero_u64_vec(shape)?;
         let chunk_shape_nonzero_u64 = to_nonzero_u64_vec(chunk_shape)?;
         let chunk_subset = selection_to_array_subset(&chunk_subset, &chunk_shape_nonzero_u64)?;
