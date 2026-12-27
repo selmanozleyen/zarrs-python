@@ -78,6 +78,8 @@ If the `ZarrsCodecPipeline` is pickled, and then un-pickled, and during that tim
 
 ## Concurrency
 
+After initializing the pipeline, start child processes with `spawn` or `forkserver`. A forked child cannot use the parent's worker threads, so the pipeline raises an error in the child.
+
 Concurrency can be classified into two types:
 - chunk (outer) concurrency: the number of chunks retrieved/stored concurrently.
   - This is chosen automatically based on various factors, such as the chunk size and codecs.
