@@ -184,6 +184,9 @@ class ZarrsCodecPipeline(CodecPipeline):
         out: NDBuffer,  # type: ignore
         drop_axes: tuple[int, ...] = (),  # FIXME: unused
     ) -> None:
+        # Validation, translation and fallback must see the same batch.
+        if not isinstance(batch_info, (list, tuple)):
+            batch_info = list(batch_info)
         if not out.dtype.isnative:
             raise RuntimeError("Non-native byte order not supported")
         try:
