@@ -139,7 +139,8 @@ impl CodecPipelineImpl {
                 source,
                 decode,
                 budget: &budget,
-                coalescing,
+                // Older Zarr releases and direct callers may omit the array limits.
+                coalescing: coalescing.unwrap_or((1 << 20, 1 << 20)),
             };
             let read = driver
                 .reader
@@ -194,7 +195,7 @@ struct ReadSession<'s, 'env> {
     source: ReadSource<'s, 'env>,
     decode: &'s Scope<'env>,
     budget: &'env Budget,
-    coalescing: Option<(u64, u64)>,
+    coalescing: (u64, u64),
 }
 
 async fn run_on_worker<'env, T: Send + 'env>(
@@ -212,9 +213,6 @@ async fn run_on_worker<'env, T: Send + 'env>(
 impl<'env> ReadSession<'_, 'env> {
     fn parallel_reads(self) -> bool {
         matches!(self.source, ReadSource::Sync(..)) && self.driver.readers > 1
-    }
-    fn coalescing_limits(self) -> (u64, u64) {
-        self.coalescing.unwrap_or((1 << 20, 16 << 20))
     }
 
     fn max_in_flight(self) -> usize {

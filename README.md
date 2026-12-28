@@ -100,7 +100,16 @@ Configure the stages before opening the array. Their limits are independent, so 
 
 For example, with 4 KiB rows, `a.oindex[[2, 3, 18, 19], :]` skips 14 rows (56 KiB) between two runs. The default 64 KiB split threshold keeps the vector. A 16 KiB threshold produces two slices. The split check requires strictly increasing indices and enough skipped bytes to cover the descriptor cost. Ordinary slices and compressed chunks bypass it.
 
-The partial merge limit affects only the resulting reads. With one reader and enough space under the coalesced size limit, a 16 KiB merge limit keeps those two reads separate and a 64 KiB limit combines them. The configured coalesced size limit stays the same for any reader count.
+With enough space under the merged size limit, a 16 KiB partial gap keeps those reads separate and a 64 KiB gap combines them. The reader count does not change either limit. It can still affect the initial windows of a noncontiguous unsharded slice.
+
+For local files, the benchmark uses a fixed 1 MiB maximum for new merges, including skipped bytes. Set it before opening the array.
+
+```python
+with zarr.config.set({"array.sharding_coalesce_max_bytes": 1 << 20}):
+    array = zarr.open_array(path, mode="r")
+```
+
+Per-array settings take precedence. Zarr versions that supply a 16 MiB default keep that value unless configured otherwise. If the caller supplies no coalescing settings, the driver uses 1 MiB for both the ordinary gap and the merged size. A single range can be larger. To apply the ordinary gap to partial raw windows as well, set `codec_pipeline.uncompressed_partial_max_gap_bytes` to `None`.
 
 ### Writes
 

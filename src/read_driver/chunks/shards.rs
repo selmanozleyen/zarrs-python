@@ -268,7 +268,7 @@ impl Group {
         raw_object_size: Option<u64>,
         raw: bool,
     ) -> Result<()> {
-        let (gap, limit) = session.coalescing_limits();
+        let (gap, limit) = session.coalescing;
         let partial = if raw && let Some(max_gap) = self.reader.partial_raw_gap {
             let len = super::chunk_byte_len(&self.shape, self.reader.element_size()?)?;
             Some((len as u64, max_gap))
