@@ -12,8 +12,8 @@ use zarrs::array::{
 
 #[derive(Debug)]
 pub(super) struct Projection {
-    source: ArraySubset,
-    output: ArraySubset,
+    pub(super) source: ArraySubset,
+    pub(super) output: ArraySubset,
     pub(super) inner: ArraySubset,
     indexed: Option<(Arc<Indexed>, OrthogonalIndex)>,
 }
@@ -183,8 +183,22 @@ impl Projection {
         )
     }
 
-    pub(super) fn partition(&self, readers: usize, size: usize, max_gap: u64) -> Option<Vec<Self>> {
-        if !self.is_slice() {
+    pub(super) fn wide_slice(&self, size: usize, max_gap: u64) -> bool {
+        let shape = self.source.shape();
+        let Some(axis) = shape.iter().position(|&n| n > 1) else {
+            return false;
+        };
+        let skipped = self.inner.shape()[axis + 1..]
+            .iter()
+            .zip(&shape[axis + 1..])
+            .fold(0u64, |n, (&width, &selected)| {
+                n * width + (width - selected)
+            });
+        skipped * size as u64 > max_gap
+    }
+
+    pub(super) fn partition(&self, readers: usize) -> Option<Vec<Self>> {
+        if !self.is_slice() || readers == 1 {
             return None;
         }
         let shape = self.source.shape();
@@ -192,21 +206,7 @@ impl Projection {
         if shape[axis + 1..] == self.inner.shape()[axis + 1..] {
             return None;
         }
-        // Bytes from the end of one selected row to the start of the next.
-        // Count omitted trailing coordinates in C order before widening.
-        let skipped = self.inner.shape()[axis + 1..]
-            .iter()
-            .zip(&shape[axis + 1..])
-            .fold(0u64, |n, (&width, &selected)| {
-                n * width + (width - selected)
-            });
-        let step = if skipped * size as u64 > max_gap {
-            1
-        } else if readers == 1 {
-            return None;
-        } else {
-            shape[axis].div_ceil(readers as u64)
-        };
+        let step = shape[axis].div_ceil(readers as u64);
         let parts = (0..shape[axis]).step_by(row_position(step)).map(|start| {
             self.interval(
                 axis,
@@ -417,23 +417,12 @@ mod tests {
             )
         };
         let wide = make(1 << 20);
-        for readers in [1, 8] {
-            let rows = wide.partition(readers, 1, 16384).unwrap();
-            assert_eq!(rows.len(), 64);
-            for (i, row) in rows.iter().enumerate() {
-                assert_eq!(row.source.start(), &[i as u64, 2]);
-                assert_eq!(row.output.start(), &[i as u64, 0]);
-                assert_eq!(
-                    Projection::raw_read_window(std::slice::from_ref(row)).num_elements(),
-                    1
-                );
-            }
-        }
+        assert!(wide.wide_slice(1, 16384));
         let ordinary = make(2048);
         let gap = 2047 * 4;
-        assert!(ordinary.partition(1, 4, gap).is_none());
-        assert_eq!(ordinary.partition(8, 4, gap).unwrap().len(), 8);
-        assert_eq!(ordinary.partition(8, 4, gap - 1).unwrap().len(), 64);
+        assert!(!ordinary.wide_slice(4, gap));
+        assert!(ordinary.wide_slice(4, gap - 1));
+        assert_eq!(ordinary.partition(8).unwrap().len(), 8);
     }
 
     #[test]

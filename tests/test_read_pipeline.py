@@ -197,3 +197,48 @@ def test_wide_raw_column_with_nonzero_offset(tmp_path, sharded):
         )
         np.testing.assert_array_equal(a[3:28, 17:18], data[3:28, 17:18])
         np.testing.assert_array_equal(a[:, :1], data[:, :1])
+
+
+@pytest.mark.parametrize("chunks", [(3, 5, 11), (3, 2, 6), (1, 5, 4), (2, 3, 11)])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_wide_slices_3d(tmp_path, chunks, sharded):
+    data = np.arange(6 * 10 * 22, dtype=np.int32).reshape(6, 10, 22)
+    zarr.create_array(
+        tmp_path,
+        data=data,
+        chunks=chunks,
+        shards=tuple(2 * n for n in chunks) if sharded else None,
+        compressors=None,
+    )
+    with zarr.config.set(
+        {
+            "codec_pipeline.uncompressed_partial_max_gap_bytes": 0,
+            "codec_pipeline.read_ahead_bytes": 8,
+            "codec_pipeline.strict": True,
+        }
+    ):
+        a = zarr.open_array(tmp_path, mode="r")
+        for key in (
+            np.s_[:, :, 4:5],
+            np.s_[1:6, 2:8, 2:17],
+            np.s_[:, 1:3, :],
+            np.s_[2:5, 1:6, 1:22],
+        ):
+            np.testing.assert_array_equal(a[key], data[key])
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_big_endian_slices(tmp_path, sharded):
+    data = np.arange(32 * 32, dtype=np.uint32).reshape(32, 32) * 65537
+    zarr.create_array(
+        tmp_path,
+        data=data,
+        chunks=(8, 8),
+        shards=(16, 16) if sharded else None,
+        serializer=zarr.codecs.BytesCodec(endian="big"),
+        compressors=None,
+    )
+    with zarr.config.set({"codec_pipeline.strict": True}):
+        a = zarr.open_array(tmp_path, mode="r")
+        for key in (np.s_[13, 26], np.s_[3:12, 14:29], np.s_[15:26, 10:11]):
+            np.testing.assert_array_equal(a[key], data[key])

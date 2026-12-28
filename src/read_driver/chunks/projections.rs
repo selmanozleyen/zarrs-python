@@ -191,7 +191,7 @@ impl ChunkReader {
         self.read_chunks(session, requests).await
     }
 }
-impl Destination<'_> {
+impl<'env> Destination<'env> {
     // A single rectangle covers a shard only if it spans every axis. For a
     // complete rectangle each inner chunk has the same output strides.
     pub(super) fn whole_shard_for_slice(
@@ -272,10 +272,57 @@ impl Destination<'_> {
         }
     }
 
-    // Keep reader-sized rectangles unless the gap between rows is too wide.
-    pub(super) fn partition_slice(&mut self, readers: usize, max_gap: u64) {
+    pub(super) fn wide_slice(&self, max_gap: u64) -> bool {
+        matches!(self.parts.as_slice(), [part] if part.is_slice() && part.wide_slice(self.out.size,max_gap))
+    }
+
+    pub(super) fn wide_bytes(&self) -> usize {
+        self.parts[0].output.num_elements_usize() * self.out.size
+    }
+
+    pub(super) fn read_wide(
+        self,
+        file: &dyn zarrs::storage::read_into::DirectReadHandle,
+        base: u64,
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        let part = &self.parts[0];
+        let size = self.out.size;
+        let runs = part
+            .source
+            .relative_to(part.inner.start())?
+            .contiguous_linearised_indices(part.inner.shape())?;
+        let run = runs.contiguous_elements_usize() * size;
+        let mut view = self.out.view(part.output.clone())?;
+        let width = run.min(view.contiguous_bytes_len());
+        let mut start = 0;
+        // SAFETY: disjoint output regions are split into disjoint slices. Each successful
+        // read fills its entire slice. Failure prevents the output from being published.
+        unsafe {
+            view.for_each_region_mut(|region| -> Result<()> {
+                region.par_chunks_mut(width).enumerate().try_for_each(
+                    |(i, dst)| -> Result<()> {
+                        let position = start + i * width;
+                        let (index, _) = runs.iter().nth(position / run).ok_or("invalid run")?;
+                        let offset = base + index * size as u64 + (position % run) as u64;
+                        let mut dst = [dst];
+                        let mut output = zarrs::storage::ReadIntoBuffers::new(&mut dst);
+                        file.read_into(offset, &mut output)?;
+                        if !output.is_full() {
+                            return Err("incomplete raw slice".into());
+                        }
+                        Ok(())
+                    },
+                )?;
+                start += region.len();
+                Ok(())
+            })
+        }
+    }
+
+    pub(super) fn partition_slice(&mut self, readers: usize) {
         if let [part] = self.parts.as_slice()
-            && let Some(parts) = part.partition(readers, self.out.size, max_gap)
+            && let Some(parts) = part.partition(readers)
         {
             self.parts = parts;
         }

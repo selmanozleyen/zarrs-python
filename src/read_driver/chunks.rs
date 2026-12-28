@@ -105,8 +105,14 @@ impl ChunkReader {
         let estimate = chunk_byte_len(&shape, self.element_size()?)?;
         let (range, selection) = if partial {
             if matches!(session.source, super::ReadSource::Sync(..)) {
-                selection
-                    .partition_slice(session.driver.readers, self.raw_gap(session.coalescing.0));
+                if session.direct_reader().is_some()
+                    && selection.wide_slice(self.raw_gap(session.coalescing.0))
+                {
+                    return session
+                        .read_wide(key, Some(estimate as u64), vec![(0, selection)])
+                        .await;
+                }
+                selection.partition_slice(session.driver.readers);
             }
             let direct = selection.slices_only();
             let mut windows = selection.raw_windows();

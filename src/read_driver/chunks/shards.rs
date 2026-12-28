@@ -172,6 +172,7 @@ impl Group {
         };
         let local = matches!(session.source, ReadSource::Sync(..));
         let encoded_size = self.reader.codec.encoded_representation(&self.shape)?;
+        let mut wide = Vec::new();
         let mut present = Vec::new();
         let mut missing = Vec::new();
         for (coord, unit) in inner {
@@ -180,9 +181,9 @@ impl Group {
                 continue;
             };
             if raw && whole_block.is_none() && (local || unit.slices_only()) {
-                let mut unit = unit;
-                if local {
-                    unit.partition_slice(1, self.reader.raw_gap(session.coalescing.0));
+                if direct && unit.wide_slice(self.reader.raw_gap(session.coalescing.0)) {
+                    wide.push((bounds.start, unit));
+                    continue;
                 }
                 for part in unit.raw_windows() {
                     let (window, dest) = part?;
@@ -212,12 +213,45 @@ impl Group {
             })
             .await;
         }
+        if !wide.is_empty() {
+            session.read_wide(key.clone(), None, wide).await?;
+        }
         self.read_coalesced_ranges(session, key, present, None, raw)
             .await
     }
 }
 
 impl<'s, 'env> ReadSession<'s, 'env> {
+    pub(super) async fn read_wide(
+        self,
+        key: StoreKey,
+        size: Option<u64>,
+        units: Vec<(u64, Destination<'env>)>,
+    ) -> Result<()> {
+        let (store, scope) = self.direct_reader().ok_or("missing direct reader")?;
+        // Wide slices go straight into the result. No encoded buffer or per-row plan.
+        let bytes = units.iter().map(|(_, d)| d.wide_bytes()).sum();
+        let permit = self.budget.reserve_bytes(bytes).await;
+        run_on_worker(scope, move || {
+            let _permit = permit;
+            let Some(file) = store.open_read(&key)? else {
+                if size.is_none() {
+                    return Err("shard vanished during read".into());
+                }
+                return units
+                    .into_iter()
+                    .try_for_each(|(_, d)| d.consume_decoded_chunk(None));
+            };
+            if size.is_some_and(|s| s != file.size()) {
+                return Err("unexpected raw chunk size".into());
+            }
+            units
+                .into_par_iter()
+                .try_for_each(|(offset, d)| d.read_wide(file.as_ref(), offset))
+        })
+        .await
+    }
+
     pub(super) fn direct_reader(self) -> Option<(&'env dyn DirectReader, &'s rayon::Scope<'env>)> {
         let ReadSource::Sync(store, scope) = self.source else {
             return None;
