@@ -288,7 +288,7 @@ impl Group {
         } else {
             limit
         };
-        let reads = coalesce_byte_ranges(present, gap, limit, partial);
+        let mut reads = coalesce_byte_ranges(present, gap, limit, partial);
         // A direct read needs no per-range handoff to a decoder. When the
         // request fits the budget, dispatch the independent reads together.
         if raw
@@ -302,12 +302,15 @@ impl Group {
                     && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
             })
         {
+            let width = reads.len().div_ceil(session.driver.readers).max(1);
             let permit = session.budget.reserve_bytes(bytes).await;
             return run_on_worker(scope, move || {
                 let _permit = permit;
-                reads
-                    .into_par_iter()
-                    .try_for_each(|mut read| read.direct(store, &key, raw_object_size))
+                // Keep neighbouring file offsets together on each blocking reader.
+                reads.par_chunks_mut(width).try_for_each(|work| {
+                    work.iter_mut()
+                        .try_for_each(|read| read.direct(store, &key, raw_object_size))
+                })
             })
             .await;
         }
