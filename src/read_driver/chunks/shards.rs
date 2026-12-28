@@ -261,12 +261,7 @@ impl<'s, 'env> ReadSession<'s, 'env> {
 }
 
 impl Read<Destination<'_>> {
-    fn direct(
-        &mut self,
-        store: &dyn DirectReader,
-        key: &StoreKey,
-        expected: Option<u64>,
-    ) -> Result<()> {
+    fn direct(&mut self, file: &dyn zarrs::storage::read_into::DirectReadHandle) -> Result<()> {
         let mut views = Vec::with_capacity(self.parts.len());
         let mut gaps = Vec::with_capacity(self.parts.len());
         let mut end = self.range.start;
@@ -284,24 +279,15 @@ impl Read<Destination<'_>> {
         let mut buffers = Vec::with_capacity(views.len());
         for view in &mut views {
             // SAFETY: views form a validated disjoint partition. A successful direct
-            // read must fill every buffer. A missing chunk uses the fill value below.
+            // read must fill every buffer.
             buffers.push(unsafe { view.as_mut_slice() }.ok_or("non-contiguous output")?);
         }
         // Only gaps already approved by the coalescer occur here.
         let mut output =
             ReadIntoBuffers::with_gaps(&mut buffers, &gaps).with_max_read_gap(usize::MAX);
-        if let Some(size) = store.read_into(key, self.range.start, &mut output)? {
-            if !output.is_full() || expected.is_some_and(|n| n != size) {
-                return Err("incorrect direct read length".into());
-            }
-        } else {
-            if expected.is_none() {
-                return Err("shard vanished during read".into());
-            }
-            drop(views);
-            for (_, unit) in self.parts.drain(..) {
-                unit.consume_decoded_chunk(None)?;
-            }
+        file.read_into(self.range.start, &mut output)?;
+        if !output.is_full() {
+            return Err("incorrect direct read length".into());
         }
         Ok(())
     }
@@ -346,10 +332,23 @@ impl Group {
             let permit = session.budget.reserve_bytes(bytes).await;
             return run_on_worker(scope, move || {
                 let _permit = permit;
+                // All ranges in this group use one key and one positioned-read handle.
+                let Some(file) = store.open_read(&key)? else {
+                    if raw_object_size.is_none() {
+                        return Err("shard vanished during read".into());
+                    }
+                    return reads
+                        .into_iter()
+                        .flat_map(|read| read.parts)
+                        .try_for_each(|(_, unit)| unit.consume_decoded_chunk(None));
+                };
+                if raw_object_size.is_some_and(|size| size != file.size()) {
+                    return Err("unexpected raw chunk size".into());
+                }
                 // Keep neighbouring file offsets together on each blocking reader.
                 reads.par_chunks_mut(width).try_for_each(|work| {
                     work.iter_mut()
-                        .try_for_each(|read| read.direct(store, &key, raw_object_size))
+                        .try_for_each(|read| read.direct(file.as_ref()))
                 })
             })
             .await;
