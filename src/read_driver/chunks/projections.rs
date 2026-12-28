@@ -192,6 +192,30 @@ impl ChunkReader {
     }
 }
 impl Destination<'_> {
+    // A single rectangle covers a shard only if it spans every axis. For a
+    // complete rectangle each inner chunk has the same output strides.
+    pub(super) fn whole_shard_for_slice(
+        &self,
+        inner: &ChunkShape,
+        direct: bool,
+    ) -> Result<Option<bool>> {
+        let [part] = self.parts.as_slice() else {
+            return Ok(None);
+        };
+        if !part.is_slice() {
+            return Ok(None);
+        }
+        if !part.is_whole_slice() {
+            return Ok(Some(false));
+        }
+        let contiguous = direct
+            && ArraySubset::new_with_shape(bytemuck::must_cast_slice::<_, u64>(inner))
+                .contiguous_linearised_indices(self.out.shape)?
+                .len()
+                == 1;
+        Ok(Some(!contiguous))
+    }
+
     pub(super) fn split_by_subchunk(
         &self,
         grid: &RegularBoundedChunkGrid,

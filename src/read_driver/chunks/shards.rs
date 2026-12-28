@@ -98,18 +98,28 @@ impl Group {
             bytemuck::must_cast_slice::<_, u64>(&shape).to_vec(),
             self.shape.clone(),
         )?;
-        let inner = selection.split_by_subchunk(&grid, &self.shape)?;
-        let all = inner.len() as u64 == grid.grid_shape().iter().product::<u64>();
-        if inner.is_empty() {
-            return Ok(());
-        }
+        let split = || selection.split_by_subchunk(&grid, &self.shape);
         let partial = session.source.supports_get_partial();
-        let local = matches!(session.source, ReadSource::Sync(..));
-        let full = |unit: &Destination<'_>| unit.needs_full_chunk(raw && local);
-        let direct = raw
-            && session.direct_reader().is_some()
-            && inner.values().all(Destination::contiguous_slice);
-        let whole = !partial || (all && !direct && inner.values().all(full));
+        let direct = raw && session.direct_reader().is_some();
+        // Delay expansion until the first fetch confirms the shard exists.
+        // Batches and vectors can require grouping to establish coverage.
+        let mut planned = None;
+        let whole = if !partial {
+            true
+        } else if let Some(whole) = selection.whole_shard_for_slice(&self.shape, direct)? {
+            whole
+        } else {
+            let inner = split()?;
+            if inner.is_empty() {
+                return Ok(());
+            }
+            let local_raw = raw && matches!(session.source, ReadSource::Sync(..));
+            let whole = inner.len() as u64 == grid.grid_shape().iter().product::<u64>()
+                && !(direct && inner.values().all(Destination::contiguous_slice))
+                && inner.values().all(|unit| unit.needs_full_chunk(local_raw));
+            planned = Some(inner);
+            whole
+        };
         // A whole read also supplies the index. On subsequent local reads,
         // cached offsets let the readers fetch inner chunks concurrently.
         let cacheable = !whole || (partial && session.parallel_reads());
@@ -156,6 +166,11 @@ impl Group {
             .await?;
             (&*loaded.insert(index), whole_block)
         };
+        let inner = match planned {
+            Some(inner) => inner,
+            None => split()?,
+        };
+        let local = matches!(session.source, ReadSource::Sync(..));
         let encoded_size = self.reader.codec.encoded_representation(&self.shape)?;
         let mut present = Vec::new();
         let mut missing = Vec::new();

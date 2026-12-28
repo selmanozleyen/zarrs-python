@@ -130,3 +130,24 @@ def test_vindex_inconsistent_chunk_outputs(tmp_path, key):
     expected = np.arange(5 ** len(key), dtype=np.int32).reshape(shape)
     a = zarr.create_array(tmp_path, data=expected, chunks=(3,) * len(key))
     np.testing.assert_array_equal(a.vindex[key], expected[key])
+
+
+@pytest.mark.parametrize("compressors", [None, "auto"])
+def test_missing_shard_then_populated(tmp_path, compressors):
+    with zarr.config.set({"codec_pipeline.strict": True}):
+        a = zarr.create_array(
+            tmp_path,
+            shape=(16, 16),
+            chunks=(1, 1),
+            shards=(16, 16),
+            dtype="i4",
+            fill_value=17,
+            compressors=compressors,
+        )
+        expected = np.full(a.shape, 17, dtype="i4")
+        np.testing.assert_array_equal(a[:], expected)
+        np.testing.assert_array_equal(a[1:12, 3:7], expected[1:12, 3:7])
+        a[1:4, 3:5] = 9
+        expected[1:4, 3:5] = 9
+        np.testing.assert_array_equal(a[:], expected)
+        np.testing.assert_array_equal(a[1:12, 3:7], expected[1:12, 3:7])
