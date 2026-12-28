@@ -272,11 +272,10 @@ impl Destination<'_> {
         }
     }
 
-    // A single rectangle can span many non-contiguous runs. Keep one
-    // rectangle per reader at most, regardless of the number of rows.
-    pub(super) fn partition_slice(&mut self, readers: usize) {
+    // Keep reader-sized rectangles unless the gap between rows is too wide.
+    pub(super) fn partition_slice(&mut self, readers: usize, max_gap: u64) {
         if let [part] = self.parts.as_slice()
-            && let Some(parts) = part.partition(readers)
+            && let Some(parts) = part.partition(readers, self.out.size, max_gap)
         {
             self.parts = parts;
         }

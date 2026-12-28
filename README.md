@@ -99,6 +99,8 @@ Configure the stages before opening the array. Their limits are independent, so 
 | `codec_pipeline.uncompressed_partial_max_gap_bytes` | OS page size | Additional gap limit for partial raw windows. Zero merges only touching or overlapping ranges. Set to `None` to inherit the ordinary gap. |
 | `codec_pipeline.shard_index_cache_size` | 0 | Approximate number of decoded shard indexes retained per read-only pipeline. Only enable this for immutable data. Writable pipelines always bypass this cache. |
 
+For a single local raw slice, the driver checks the bytes skipped between rows before widening the read. A gap above the effective limit keeps the rows separate. For example, reading one uint8 column of a 64 × 1,048,576 chunk with a 16 KiB gap limit requests 64 individual bytes. The OS may load larger pages. A column of a 2,048-wide int32 chunk skips only 8,188 bytes per row, so the driver can group rows into larger windows.
+
 For example, with 4 KiB rows, `a.oindex[[2, 3, 18, 19], :]` skips 14 rows (56 KiB) between two runs. The default 64 KiB split threshold keeps the vector. A 16 KiB threshold produces two slices. The split check requires strictly increasing indices and enough skipped bytes to cover the descriptor cost. Ordinary slices and compressed chunks bypass it.
 
 When the array permits a 56 KiB gap and the combined span fits, a 16 KiB partial limit keeps those reads separate and a 64 KiB partial limit combines them. An array gap limit of zero keeps them separate in either case. The reader count does not change either limit. It can still affect the initial windows of a noncontiguous unsharded slice.

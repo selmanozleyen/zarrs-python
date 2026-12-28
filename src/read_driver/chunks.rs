@@ -59,6 +59,10 @@ impl ChunkReader {
             .await
     }
 
+    fn raw_gap(&self, general: u64) -> u64 {
+        general.min(self.partial_raw_gap.unwrap_or(u64::MAX))
+    }
+
     async fn read_chunk<'env>(
         &self,
         session: ReadSession<'_, 'env>,
@@ -101,7 +105,8 @@ impl ChunkReader {
         let estimate = chunk_byte_len(&shape, self.element_size()?)?;
         let (range, selection) = if partial {
             if matches!(session.source, super::ReadSource::Sync(..)) {
-                selection.partition_slice(session.driver.readers);
+                selection
+                    .partition_slice(session.driver.readers, self.raw_gap(session.coalescing.0));
             }
             let direct = selection.slices_only();
             let mut windows = selection.raw_windows();

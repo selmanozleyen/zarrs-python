@@ -157,3 +157,20 @@ def test_missing_shard_then_populated(tmp_path, compressors):
         expected[1:4, 3:5] = 9
         np.testing.assert_array_equal(a[:], expected)
         np.testing.assert_array_equal(a[1:12, 3:7], expected[1:12, 3:7])
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_wide_raw_column_with_nonzero_offset(tmp_path, sharded):
+    data = np.arange(32 * 32768, dtype=np.int32).reshape(32, 32768)
+    with zarr.config.set(
+        {"codec_pipeline.strict": True, "codec_pipeline.read_workers": 2}
+    ):
+        a = zarr.create_array(
+            tmp_path,
+            data=data,
+            chunks=(8, 32768) if sharded else data.shape,
+            shards=data.shape if sharded else None,
+            compressors=None,
+        )
+        np.testing.assert_array_equal(a[3:28, 17:18], data[3:28, 17:18])
+        np.testing.assert_array_equal(a[:, :1], data[:, :1])

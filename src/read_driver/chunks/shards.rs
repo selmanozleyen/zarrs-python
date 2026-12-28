@@ -180,6 +180,10 @@ impl Group {
                 continue;
             };
             if raw && whole_block.is_none() && (local || unit.slices_only()) {
+                let mut unit = unit;
+                if local {
+                    unit.partition_slice(1, self.reader.raw_gap(session.coalescing.0));
+                }
                 for part in unit.raw_windows() {
                     let (window, dest) = part?;
                     if window.end > bounds.end - bounds.start {
