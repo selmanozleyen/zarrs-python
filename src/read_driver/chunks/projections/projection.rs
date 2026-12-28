@@ -131,7 +131,7 @@ impl Projection {
 
     // Only expand sorted vectors of contiguous slabs when the average
     // skipped interval exceeds the gap we would merge back into the read.
-    pub(super) fn sparse_slices(&self, size: usize, gap: u64) -> Option<Vec<Self>> {
+    pub(super) fn sparse_slices(&self, inner: &[u64], size: usize, gap: u64) -> Option<Vec<Self>> {
         let (index, _) = self.indexed.as_ref()?;
         let axis = index.axis;
         let shape = self.source.shape();
@@ -144,7 +144,8 @@ impl Projection {
         let indices = &index.indices;
         let count = indices.len() as u64;
         let skipped = (index.bounds.end - index.bounds.start).checked_sub(count)?;
-        let stride = shape[axis + 1..].iter().product::<u64>() * size as u64;
+        // Each trailing tile gets a projection. Measure the holes in one tile.
+        let stride = inner[axis + 1..].iter().product::<u64>() * size as u64;
         // A zero merge gap must not turn a flat gather into a larger
         // allocation of descriptors than the bytes it would avoid.
         let gap = gap.max(size_of::<Self>() as u64);
@@ -440,20 +441,23 @@ mod tests {
             )
         };
         let part = project(vec![2, 3, 80], None);
-        let runs = part.sparse_slices(4, 16384).unwrap();
+        let full = &[4, 100, 1024];
+        // The same outer rows span just one element in each column tile.
+        assert!(part.sparse_slices(&[4, 100, 1], 4, 16384).is_none());
+        let runs = part.sparse_slices(full, 4, 16384).unwrap();
         assert_eq!(runs.len(), 2);
         assert!(runs.iter().all(Projection::is_slice));
         assert_eq!(runs[0].source.to_ranges(), [2..3, 2..4, 0..1024]);
         assert_eq!(runs[0].output.to_ranges(), [3..4, 7..9, 0..1024]);
         assert_eq!(runs[1].source.to_ranges(), [2..3, 80..81, 0..1024]);
         assert_eq!(runs[1].output.to_ranges(), [3..4, 9..10, 0..1024]);
-        assert!(part.sparse_slices(4, u64::MAX).is_none());
+        assert!(part.sparse_slices(full, 4, u64::MAX).is_none());
         for v in [vec![2, 2, 80], vec![2, 80, 3], vec![2, 4, 6]] {
-            assert!(project(v, None).sparse_slices(4, 16384).is_none());
+            assert!(project(v, None).sparse_slices(full, 4, 16384).is_none());
         }
         assert!(
             project(vec![2, 3, 80], Some(vec![0, 2, 1]))
-                .sparse_slices(4, 16384)
+                .sparse_slices(full, 4, 16384)
                 .is_none()
         );
     }
