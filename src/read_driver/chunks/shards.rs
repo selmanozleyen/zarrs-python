@@ -289,49 +289,51 @@ impl Group {
             limit
         };
         let reads = coalesce_byte_ranges(present, gap, limit, partial);
+        // A direct read needs no per-range handoff to a decoder. When the
+        // request fits the budget, dispatch the independent reads together.
+        if raw
+            && let Some((store, scope)) = session.direct_reader()
+            && let Some(bytes) = reads.iter().try_fold(0usize, |n, read| {
+                n.checked_add(usize::try_from(read.range.end - read.range.start).ok()?)
+            })
+            && bytes <= session.driver.ahead
+            && reads.iter().all(|read| {
+                read.parts.iter().all(|(_, d)| d.contiguous_slice())
+                    && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
+            })
+        {
+            let permit = session.budget.reserve_bytes(bytes).await;
+            return run_on_worker(scope, move || {
+                let _permit = permit;
+                reads
+                    .into_par_iter()
+                    .try_for_each(|mut read| read.direct(store, &key, raw_object_size))
+            })
+            .await;
+        }
         let reads = interleave_reads(reads, session.driver.readers);
         let group = Arc::new(self);
         stream::iter(reads.map(Ok))
-            .try_for_each_concurrent(session.max_in_flight(), |mut read| {
+            .try_for_each_concurrent(session.max_in_flight(), |Read { range, parts }| {
+                let request = ByteRange::new(range.clone());
                 let key = &key;
                 let group = Arc::clone(&group);
-                async move {
-                    if raw
-                        && let Some((store, scope)) = session.direct_reader()
-                        && read.parts.iter().all(|(_, d)| d.contiguous_slice())
-                        && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
+                session.read_and_consume(key, request, 0, raw, move |block| {
+                    let Some(block) = block else {
+                        if raw_object_size.is_none() {
+                            return Err("shard vanished during read".into());
+                        }
+                        return parts
+                            .into_iter()
+                            .try_for_each(|(_, unit)| unit.consume_decoded_chunk(None));
+                    };
+                    if let Some(size) = raw_object_size
+                        && block.size.is_some_and(|n| n != size)
                     {
-                        let key = key.clone();
-                        let n = usize::try_from(read.range.end - read.range.start)
-                            .map_err(|_| "range too large")?;
-                        let permit = session.budget.reserve_bytes(n).await;
-                        return run_on_worker(scope, move || {
-                            let _permit = permit;
-                            read.direct(store, &key, raw_object_size)
-                        })
-                        .await;
+                        return Err("unexpected raw chunk size".into());
                     }
-                    let Read { range, parts } = read;
-                    let request = ByteRange::new(range.clone());
-                    session
-                        .read_and_consume(key, request, 0, raw, move |block| {
-                            let Some(block) = block else {
-                                if raw_object_size.is_none() {
-                                    return Err("shard vanished during read".into());
-                                }
-                                return parts
-                                    .into_iter()
-                                    .try_for_each(|(_, unit)| unit.consume_decoded_chunk(None));
-                            };
-                            if let Some(size) = raw_object_size
-                                && block.size.is_some_and(|n| n != size)
-                            {
-                                return Err("unexpected raw chunk size".into());
-                            }
-                            group.decode_subchunks(&block, range.start, parts, raw)
-                        })
-                        .await
-                }
+                    group.decode_subchunks(&block, range.start, parts, raw)
+                })
             })
             .await
     }
