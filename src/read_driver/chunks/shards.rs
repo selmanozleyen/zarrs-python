@@ -307,6 +307,10 @@ impl Group {
         raw_object_size: Option<u64>,
         raw: bool,
     ) -> Result<()> {
+        // A shard may already be complete after wide reads and missing fills.
+        if present.is_empty() {
+            return Ok(());
+        }
         let (gap, limit) = session.coalescing;
         let partial = if raw && let Some(max_gap) = self.reader.partial_raw_gap {
             let len = super::chunk_byte_len(&self.shape, self.reader.element_size()?)?;
