@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mmap
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, TypedDict
 from warnings import warn
 
 import numpy as np
 from zarr.abc.codec import Codec, CodecPipeline
+from zarr.codecs import ShardingCodec, TransposeCodec
 from zarr.codecs._v2 import V2Codec
 from zarr.core import BatchedCodecPipeline
 from zarr.core.config import config
@@ -70,6 +73,18 @@ def get_codec_pipeline_impl(
                 "codec_pipeline.chunk_concurrent_maximum", None
             ),
             num_threads=config.get("threading.max_workers", None),
+            uncompressed_partial_max_gap_bytes=config.get(
+                "codec_pipeline.uncompressed_partial_max_gap_bytes", mmap.PAGESIZE
+            ),
+            shard_index_cache_size=config.get(
+                "codec_pipeline.shard_index_cache_size", 0
+            ),
+            read_workers=config.get("codec_pipeline.read_workers", None),
+            decode_workers=config.get("codec_pipeline.decode_workers", None),
+            read_ahead_bytes=config.get("codec_pipeline.read_ahead_bytes", None),
+            kept_decode_buffer_bytes=config.get(
+                "codec_pipeline.kept_decode_buffer_bytes", None
+            ),
             direct_io=config.get("codec_pipeline.direct_io", False),
             file_handle_cache_size=config.get(
                 "codec_pipeline.file_handle_cache_size", 0
@@ -176,6 +191,22 @@ class ZarrsCodecPipeline(CodecPipeline):
     ) -> Iterable[Buffer | None]:
         raise NotImplementedError("encode")
 
+    @cached_property
+    def _has_transpose(self) -> bool:
+        def contains_transpose(codecs: Iterable[Codec]) -> bool:
+            return any(
+                isinstance(codec, TransposeCodec)
+                or (
+                    isinstance(codec, ShardingCodec)
+                    and contains_transpose(codec.codecs)
+                )
+                for codec in codecs
+            )
+
+        return isinstance(self.metadata, ArrayV3Metadata) and contains_transpose(
+            self.metadata.codecs
+        )
+
     async def read(
         self,
         batch_info: Iterable[
@@ -195,6 +226,13 @@ class ZarrsCodecPipeline(CodecPipeline):
             output = out.as_ndarray_like()
             if not isinstance(output, np.ndarray) or not output.flags.c_contiguous:
                 raise UnsupportedBufferError()
+            # NumPy can index a transposed view. Rust materializes the entire
+            # transposed chunk before gathering even a few rows.
+            if self.python_impl is not None and not drop_axes and self._has_transpose:
+                for _, _, selection, _, _ in batch_info:
+                    axes = selection if isinstance(selection, tuple) else (selection,)
+                    if sum(isinstance(axis, np.ndarray) for axis in axes) == 1:
+                        raise UnsupportedMetadataError("indexed read with transpose")
             self._raise_error_on_unsupported_batch_dtype(batch_info)
             # Rust writes native chunk bytes. Let NumPy handle dtype conversion.
             if (
@@ -204,7 +242,10 @@ class ZarrsCodecPipeline(CodecPipeline):
             ):
                 raise UnsupportedDataTypeError()
             chunks_desc = make_chunk_info_for_rust_with_indices(
-                batch_info, drop_axes, out.shape
+                batch_info,
+                drop_axes,
+                out.shape,
+                indexed_reads=True,
             )
         except (
             UnsupportedMetadataError,
@@ -224,6 +265,7 @@ class ZarrsCodecPipeline(CodecPipeline):
                 self.impl.retrieve_chunks_and_apply_index,
                 chunks_desc.chunk_info_with_indices,
                 output,
+                chunks_desc.coalescing,
             )
             # Cancelling an executor await otherwise leaves Rust writing to the
             # caller's output after the awaiter regains access to it.

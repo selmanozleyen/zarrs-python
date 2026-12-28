@@ -28,7 +28,8 @@ def test_read_output_conversion(tmp_path, dtype):
     np.testing.assert_array_equal(target, data[1:11].astype(dtype))
 
 
-async def test_cancelled_read_waits_for_output(monkeypatch, tmp_path):
+@pytest.mark.parametrize("selection", [slice(1, 4), np.array([1, 3])])
+async def test_cancelled_read_waits_for_output(monkeypatch, tmp_path, selection):
     import asyncio
     import threading
 
@@ -49,7 +50,7 @@ async def test_cancelled_read_waits_for_output(monkeypatch, tmp_path):
         finished.set()
 
     monkeypatch.setattr(CodecPipelineImpl, "retrieve_chunks_and_apply_index", blocked)
-    read = asyncio.create_task(a.get_orthogonal_selection(slice(1, 4)))
+    read = asyncio.create_task(a.get_orthogonal_selection(selection))
     try:
         await asyncio.wait_for(started.wait(), 5)
         for _ in range(2):
@@ -61,3 +62,42 @@ async def test_cancelled_read_waits_for_output(monkeypatch, tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await read
     assert finished.is_set()
+
+
+@pytest.mark.parametrize("separate_reader", [False, True])
+def test_shard_does_not_reuse_stale_offsets(tmp_path, separate_reader):
+    a = zarr.create_array(
+        tmp_path, shape=(16,), chunks=(4,), shards=(16,), dtype="i4", compressors=None
+    )
+    a[:4] = 1
+    reader = zarr.open_array(tmp_path, mode="r") if separate_reader else a
+    np.testing.assert_array_equal(reader[4:6], [0, 0])
+    a[4:8] = 7
+    np.testing.assert_array_equal(reader[4:6], [7, 7])
+
+
+@pytest.mark.parametrize("key", [(1, slice(3, 6)), (slice(3, 6), 1)])
+def test_dropped_axis_at_chunk_boundary(tmp_path, key):
+    data = np.arange(64, dtype=np.int32).reshape(8, 8)
+    a = zarr.create_array(tmp_path, data=data, chunks=(4, 4), compressors=None)
+    np.testing.assert_array_equal(a[key], data[key])
+
+
+def test_partial_raw_gap_is_configured_on_open(tmp_path):
+    import mmap
+    from unittest.mock import patch
+
+    from zarrs._internal import CodecPipelineImpl
+
+    zarr.create_array(tmp_path, shape=(8,), chunks=(4,), dtype="i4", compressors=None)
+    with patch("zarrs.pipeline.CodecPipelineImpl", wraps=CodecPipelineImpl) as init:
+        zarr.open_array(tmp_path, mode="r")
+        assert (
+            init.call_args.kwargs["uncompressed_partial_max_gap_bytes"] == mmap.PAGESIZE
+        )
+        for gap in (0, 12345, None):
+            with zarr.config.set(
+                {"codec_pipeline.uncompressed_partial_max_gap_bytes": gap}
+            ):
+                zarr.open_array(tmp_path, mode="r")
+            assert init.call_args.kwargs["uncompressed_partial_max_gap_bytes"] == gap

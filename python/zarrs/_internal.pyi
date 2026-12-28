@@ -4,6 +4,7 @@
 import builtins
 import typing
 
+import numpy
 import numpy.typing
 import zarr.abc.store
 
@@ -12,11 +13,15 @@ class ChunkItem:
     def __new__(
         cls,
         key: builtins.str,
-        chunk_subset: typing.Sequence[slice],
+        chunk_subset: typing.Sequence[slice | numpy.typing.NDArray[numpy.int64]],
         chunk_shape: typing.Sequence[builtins.int],
-        subset: typing.Sequence[slice],
+        subset: typing.Sequence[slice | numpy.typing.NDArray[numpy.int64]],
         shape: typing.Sequence[builtins.int],
-    ) -> ChunkItem: ...
+    ) -> ChunkItem:
+        r"""
+        One selector per axis. A single integer vector may replace a slice
+        on the source and, for scattered reads, the same axis of the output.
+        """
 
 @typing.final
 class CodecPipelineImpl:
@@ -31,11 +36,18 @@ class CodecPipelineImpl:
         num_threads: builtins.int | None = None,
         direct_io: builtins.bool = False,
         file_handle_cache_size: builtins.int = 0,
+        read_workers: builtins.int | None = None,
+        decode_workers: builtins.int | None = None,
+        read_ahead_bytes: builtins.int | None = None,
+        kept_decode_buffer_bytes: builtins.int | None = None,
+        shard_index_cache_size: builtins.int = 0,
+        uncompressed_partial_max_gap_bytes: builtins.int | None = None,
     ) -> CodecPipelineImpl: ...
     def retrieve_chunks_and_apply_index(
         self,
         chunk_descriptions: typing.Sequence[ChunkItem],
         value: numpy.typing.NDArray[typing.Any],
+        coalescing: tuple[builtins.int, builtins.int] | None = None,
     ) -> None: ...
     def store_chunks_with_indices(
         self,

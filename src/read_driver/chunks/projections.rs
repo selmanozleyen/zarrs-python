@@ -1,0 +1,289 @@
+//! Plan fixed-size projections as one consumer per storage key and per inner chunk.
+use super::{ChunkReader, ReadSession, Result};
+use std::{collections::BTreeMap, mem::MaybeUninit};
+use unsafe_cell_slice::UnsafeCellSlice;
+use zarrs::array::{
+    ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayIndices, ArraySubset, ChunkShape,
+    CodecChainBound, chunk_grid::RegularBoundedChunkGrid,
+};
+use zarrs::storage::StoreKey;
+
+mod projection;
+use projection::Projection;
+
+// Check the entire output partition before splitting it into worker jobs.
+fn validate_output_partition(
+    items: &[crate::ChunkItem],
+    shape: &[u64],
+    mut remaining: u64,
+) -> Result<()> {
+    let mut regions = Vec::new();
+    let mut scattered = BTreeMap::<(usize, &ArraySubset), Vec<&[u64]>>::new();
+    for item in items {
+        if bytemuck::must_cast_slice::<_, u64>(&item.array_shape) != shape {
+            return Err("invalid slice projection".into());
+        }
+        let chunk: &[u64] = bytemuck::must_cast_slice(&item.shape);
+        if (item.indexed.is_none() && item.source.shape() != item.output.shape())
+            || !item.output.inbounds_shape(shape)
+            || !item.source.inbounds_shape(chunk)
+        {
+            return Err("invalid slice projection".into());
+        }
+        if item.output.is_empty() {
+            continue;
+        }
+        if let Some(index) = &item.indexed
+            && let Some(positions) = &index.positions
+        {
+            if item.output.shape()[index.axis] != shape[index.axis] {
+                return Err("scattered output must cover its axis".into());
+            }
+            scattered
+                .entry((index.axis, &item.output))
+                .or_default()
+                .push(positions);
+        } else {
+            regions.push(&item.output);
+        }
+    }
+    // Check all scattered positions together. Verify the total first so the
+    // bitmap is bounded by the supplied input, even for sparse projections.
+    let mut fragments = Vec::new();
+    for ((axis, region), groups) in &scattered {
+        let n = region.shape()[*axis];
+        // A split axis can have both explicit positions and contiguous
+        // destinations. Only the mixed case needs to form output runs.
+        if groups.iter().map(|g| g.len() as u64).sum::<u64>() < n {
+            let mut positions: Vec<_> = groups.iter().flat_map(|g| g.iter().copied()).collect();
+            positions.sort_unstable();
+            let mut ranges = region.to_ranges();
+            for run in positions.chunk_by(|a, b| *a + 1 == *b) {
+                ranges[*axis] = run[0]..run[run.len() - 1] + 1;
+                fragments.push(ArraySubset::new_with_ranges(&ranges));
+            }
+            continue;
+        }
+        let mut used = vec![0u64; usize::try_from(n.div_ceil(64)).map_err(|_| "axis too large")?];
+        for &pos in groups.iter().flat_map(|g| g.iter()) {
+            let w = &mut used[usize::try_from(pos / 64).expect("checked axis")];
+            let bit = 1 << (pos % 64);
+            if *w & bit != 0 {
+                return Err("overlapping output positions".into());
+            }
+            *w |= bit;
+        }
+        regions.push(*region);
+    }
+    regions.extend(&fragments);
+    for region in &regions {
+        remaining = remaining
+            .checked_sub(region.num_elements())
+            .ok_or("output slices overlap")?;
+    }
+    if remaining != 0 {
+        if !scattered.is_empty() {
+            return Err("incomplete scattered output".into());
+        }
+        return Err("slice projections leave unwritten elements".into());
+    }
+    if regions.len() > 1 {
+        // Sweep along the axis with the smallest average relative extent.
+        let axis = (0..shape.len())
+            .min_by_key(|&d| {
+                regions
+                    .iter()
+                    .map(|r| u128::from(r.shape()[d]))
+                    .sum::<u128>()
+                    / u128::from(shape[d])
+            })
+            .ok_or("overlapping scalar outputs")?;
+        regions.sort_unstable_by_key(|b| b.start()[axis]);
+        let mut open: Vec<&ArraySubset> = Vec::new();
+        for b in regions {
+            open.retain(|a| a.start()[axis] + a.shape()[axis] > b.start()[axis]);
+            if open.iter().any(|a| {
+                (0..shape.len()).all(|d| {
+                    a.start()[d] < b.start()[d] + b.shape()[d]
+                        && b.start()[d] < a.start()[d] + a.shape()[d]
+                })
+            }) {
+                return Err("overlapping output slices".into());
+            }
+            open.push(b);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Output<'a> {
+    data: UnsafeCellSlice<'a, MaybeUninit<u8>>,
+    shape: &'a [u64],
+    size: usize,
+    codec: &'a CodecChainBound,
+}
+pub(super) struct Destination<'a> {
+    out: Output<'a>,
+    parts: Vec<Projection>,
+    subchunk: bool,
+}
+impl<'a> Output<'a> {
+    fn view(&self, subset: ArraySubset) -> Result<ArrayBytesFixedDisjointView<'a>> {
+        // SAFETY: validate_output_partition proves disjointness and coverage before submission.
+        // Splitting by inner chunk preserves that partition, and scope drains writers.
+        Ok(unsafe { ArrayBytesFixedDisjointView::new(self.data, self.size, self.shape, subset) }?)
+    }
+}
+
+impl ChunkReader {
+    pub(in crate::read_driver) async fn read_projections_into<'env>(
+        &'env self,
+        session: ReadSession<'_, 'env>,
+        mut items: Vec<crate::ChunkItem>,
+        shape: &'env [u64],
+        data: &'env mut [MaybeUninit<u8>],
+    ) -> Result<()> {
+        let size = self.element_size()?;
+        if size == 0
+            || shape
+                .iter()
+                .try_fold(size, |n, &d| n.checked_mul(usize::try_from(d).ok()?))
+                != Some(data.len())
+        {
+            return Err("invalid output byte length".into());
+        }
+        validate_output_partition(&items, shape, (data.len() / size) as u64)?;
+        let out = Output {
+            data: UnsafeCellSlice::new(data),
+            shape,
+            size,
+            codec: &self.codec,
+        };
+        items.sort_by(|a, b| a.key.cmp(&b.key));
+        let mut requests = Vec::<(StoreKey, ChunkShape, Destination<'_>)>::new();
+        for item in items {
+            if item.output.is_empty() || item.indexed.as_ref().is_some_and(|i| i.indices.is_empty())
+            {
+                continue;
+            }
+            let inner =
+                ArraySubset::new_with_shape(bytemuck::must_cast_slice::<_, u64>(&item.shape));
+            let part = Projection::new(item.indexed, inner, item.source, item.output);
+            if let Some((key, shape, dest)) = requests.last_mut()
+                && *key == item.key
+            {
+                if *shape != item.shape {
+                    return Err("inconsistent chunk shape".into());
+                }
+                dest.parts.push(part);
+            } else {
+                super::chunk_byte_len(&item.shape, size)?;
+                requests.push((
+                    item.key,
+                    item.shape,
+                    Destination {
+                        out,
+                        parts: vec![part],
+                        subchunk: false,
+                    },
+                ));
+            }
+        }
+        self.read_chunks(session, requests).await
+    }
+}
+impl Destination<'_> {
+    pub(super) fn split_by_subchunk(
+        &self,
+        grid: &RegularBoundedChunkGrid,
+        inner: &ChunkShape,
+    ) -> Result<BTreeMap<ArrayIndices, Self>> {
+        let mut groups = BTreeMap::new();
+        for part in &self.parts {
+            part.split_by_subchunk(grid, inner, |coord, part| {
+                groups
+                    .entry(coord)
+                    .or_insert_with(|| Self {
+                        out: self.out,
+                        parts: Vec::new(),
+                        subchunk: true,
+                    })
+                    .parts
+                    .push(part);
+            })?;
+        }
+        Ok(groups)
+    }
+    pub(super) fn decode_target(&mut self) -> Result<Option<ArrayBytesTarget<'_>>> {
+        let [part] = self.parts.as_slice() else {
+            return Ok(None);
+        };
+        let Some(subset) = part.whole_chunk_destination() else {
+            return Ok(None);
+        };
+        Ok(Some(ArrayBytesTarget::Fixed(self.out.view(subset)?)))
+    }
+    pub(super) fn slices_only(&self) -> bool {
+        self.parts.iter().all(Projection::is_slice)
+    }
+    pub(super) fn needs_full_chunk(&self) -> bool {
+        !self.slices_only() || self.parts.iter().all(Projection::is_whole_slice)
+    }
+    pub(super) fn split_sparse_indices(&mut self, gap: u64) {
+        if let [part] = self.parts.as_slice()
+            && let Some(parts) = part.sparse_slices(self.out.size, gap)
+        {
+            self.parts = parts;
+        }
+    }
+
+    // A single rectangle can span many non-contiguous runs. Keep one
+    // rectangle per reader at most, regardless of the number of rows.
+    pub(super) fn partition_slice(&mut self, readers: usize) {
+        if let [part] = self.parts.as_slice()
+            && let Some(parts) = part.partition(readers)
+        {
+            self.parts = parts;
+        }
+    }
+
+    // A raw slice can have its own range. Indexed destinations share a single window.
+    pub(super) fn raw_windows(
+        self,
+    ) -> impl ExactSizeIterator<Item = Result<(std::ops::Range<u64>, Self)>> {
+        use itertools::Either;
+        let windows = if self.parts.len() > 1 && self.slices_only() {
+            Either::Left(self.parts.into_iter().map(move |part| Self {
+                out: self.out,
+                parts: vec![part],
+                subchunk: self.subchunk,
+            }))
+        } else {
+            Either::Right(std::iter::once(self))
+        };
+        windows.map(|mut dest| {
+            let first = dest.parts.first().ok_or("missing projection")?;
+            let dims = first.inner.shape();
+            let size = dest.out.size as u64;
+            let Some(window) = Projection::raw_read_window(&dest.parts, dest.subchunk) else {
+                return Ok((0..first.inner.num_elements() * size, dest));
+            };
+            // raw_read_window spans complete trailing dimensions. The full
+            // chunk byte count has already been checked before planning.
+            let start = zarrs::array::ravel_indices(window.start(), dims)
+                .ok_or("invalid raw window")?
+                * size;
+            let range = start..start + window.num_elements() * size;
+            for part in &mut dest.parts {
+                part.inner = window.clone();
+            }
+            Ok((range, dest))
+        })
+    }
+    pub(super) fn consume_decoded_chunk(self, decoded: Option<&[u8]>) -> Result<()> {
+        self.parts
+            .iter()
+            .try_for_each(|part| part.gather_into_output(decoded, self.out))
+    }
+}

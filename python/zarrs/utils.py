@@ -157,6 +157,50 @@ def get_implicit_fill_value(dtype: ZDType, fill_value: Any) -> Any:
 class RustChunkInfo:
     chunk_info_with_indices: list[ChunkItem]
     write_empty_chunks: bool
+    coalescing: tuple[int, int] | None = None
+
+
+def _make_indexed_chunk_item(
+    key: str,
+    chunk_shape: tuple[int, ...],
+    shape: tuple[int, ...],
+    chunk_selection: SelectorTuple,
+    out_selection: SelectorTuple,
+) -> ChunkItem | None:
+    """Pass one index vector and its output locations to the whole-chunk reader."""
+    source = (
+        chunk_selection if isinstance(chunk_selection, tuple) else (chunk_selection,)
+    )
+    axes = [i for i, v in enumerate(source) if isinstance(v, np.ndarray)]
+    if len(axes) != 1:
+        return None
+    src = list(source)
+    dst = list(out_selection) if isinstance(out_selection, tuple) else [out_selection]
+    if len(src) != len(dst) or len(src) != len(shape) or len(src) != len(chunk_shape):
+        return None
+    axis = axes[0]
+    indices = src[axis]
+    if indices.ndim != 1 or indices.dtype.kind not in "iub":
+        return None
+    if indices.dtype.kind == "b":
+        indices = np.flatnonzero(indices)
+    src[axis] = indices.astype(np.int64, copy=not indices.flags.aligned)
+    if isinstance(dst[axis], np.ndarray):
+        positions = dst[axis]
+        if positions.ndim != 1 or positions.dtype.kind not in "iu":
+            return None
+        dst[axis] = positions.astype(np.int64, copy=not positions.flags.aligned)
+    for selector in (src, dst):
+        for dim, part in enumerate(selector):
+            if dim == axis and isinstance(part, np.ndarray):
+                continue
+            if not isinstance(part, slice) or part.step not in (None, 1):
+                return None
+    try:
+        return ChunkItem(key, src, chunk_shape, dst, shape)
+    except IndexError as err:
+        # Some zarr versions emit invalid chunk-relative unsigned indices.
+        raise DiscontiguousArrayError(str(err)) from err
 
 
 def make_chunk_info_for_rust_with_indices(
@@ -165,10 +209,14 @@ def make_chunk_info_for_rust_with_indices(
     ],
     drop_axes: tuple[int, ...],
     shape: tuple[int, ...],
+    *,
+    indexed_reads: bool = False,
 ) -> RustChunkInfo:
     is_constant = shape == ()
     chunk_info_with_indices: list[ChunkItem] = []
     write_empty_chunks: bool = True
+    read_config = None
+    has_index = False
     for (
         byte_getter,
         chunk_spec,
@@ -177,6 +225,24 @@ def make_chunk_info_for_rust_with_indices(
         _,
     ) in batch_info:
         write_empty_chunks = chunk_spec.config.write_empty_chunks
+        if indexed_reads:
+            read_config = chunk_spec.config
+        if indexed_reads and not drop_axes:
+            item = _make_indexed_chunk_item(
+                byte_getter.path,
+                chunk_spec.shape,
+                shape,
+                chunk_selection,
+                out_selection,
+            )
+            if item is not None:
+                if chunk_info_with_indices and not has_index:
+                    raise DiscontiguousArrayError("mixed selection")
+                has_index = True
+                chunk_info_with_indices.append(item)
+                continue
+        if has_index:
+            raise DiscontiguousArrayError("mixed selection")
         chunk_drop_axes = drop_axes  # per chunk: axes detected below must not leak into the next chunk
         # Convert the selector tuples to ones that only have slices i.e., `i: int` replaced by slice(i, i+1)
         out_selection_as_slices = selector_tuple_to_slice_selection(out_selection)
@@ -205,21 +271,23 @@ def make_chunk_info_for_rust_with_indices(
             )
         io_array_shape = list(shape)
         out_selection_expanded = out_selection_as_slices
-        # We need to have io_array_shape and out_selection_expanded with dimensionalities matching that of the underlying array.
-        # `drop_axes`` is only triggered via fancy outer-indexing because applying `chunk_selection_as_slices` to the chunk array would not drop a dimension that the out-array thinks should be dropped, thus that dimension needs to be indicated.
-        # However, other indexing operations can silently drop a dimension on input to match the output, like `z[1, ...]`.
-        # In other words, applying the `chunk_selection_as_slices` to a chunk array would drop a dimension, but `out_selection` already encodes this dropped dimension because zarr-python constructs the out-array missing the dimension.
-        # So if we detect that a dimension has been dropped silently like this after converting to slices, we update to handle the dropped dimension.
-        scs_iter = iter(shape_chunk_selection)
-        scs_current = next(scs_iter, None)
-        for idx_shape, shape_chunk_from_slices in enumerate(
-            shape_chunk_selection_slices
+        # Explicit scalar selectors identify dropped axes even if an adjacent
+        # slice also has length one in a boundary chunk.
+        if not drop_axes and isinstance(chunk_selection, tuple):
+            chunk_drop_axes = tuple(
+                axis for axis, part in enumerate(chunk_selection) if is_integer(part)
+            )
+        if not chunk_drop_axes and len(shape_chunk_selection_slices) != len(
+            shape_chunk_selection
         ):
-            # Detect if this dimension has been dropped on the io_array i.e., shape_chunk_selection has been exhausted so there is an extra 1-sized dimension at the end or has a mismatch with the "full" chunk shape `shape_chunk_selection_slices`.
-            if shape_chunk_from_slices == 1 != scs_current:
-                chunk_drop_axes += (idx_shape,)
-            else:
-                scs_current = next(scs_iter, None)
+            # Legacy advanced indexers can also squeeze singletons.
+            dims = iter(shape_chunk_selection)
+            current = next(dims, None)
+            for axis, extent in enumerate(shape_chunk_selection_slices):
+                if extent == 1 != current:
+                    chunk_drop_axes += (axis,)
+                else:
+                    current = next(dims, None)
         if chunk_drop_axes:
             for axis in chunk_drop_axes:
                 io_array_shape.insert(axis, 1)
@@ -233,4 +301,12 @@ def make_chunk_info_for_rust_with_indices(
                 shape=io_array_shape,
             )
         )
-    return RustChunkInfo(chunk_info_with_indices, write_empty_chunks)
+
+    coalescing = None
+    if read_config is not None:
+        # Older zarr releases lack these per-array settings.
+        gap = getattr(read_config, "sharding_coalesce_max_gap_bytes", None)
+        limit = getattr(read_config, "sharding_coalesce_max_bytes", None)
+        if gap is not None and limit is not None:
+            coalescing = (gap, limit)
+    return RustChunkInfo(chunk_info_with_indices, write_empty_chunks, coalescing)
