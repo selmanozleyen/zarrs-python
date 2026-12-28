@@ -134,13 +134,17 @@ impl CodecPipelineImpl {
         let driver = &self.read_driver;
         let budget = Budget::new(driver.ahead);
         self.read_scope(|source, decode| {
+            // Older callers may omit array limits. Only local files have a second ceiling.
+            let (gap, mut limit) = coalescing.unwrap_or((1 << 20, 1 << 20));
+            if let (ReadSource::Sync(..), Some(local)) = (source, self.local_max_coalesced_bytes) {
+                limit = limit.min(local);
+            }
             let session = ReadSession {
                 driver,
                 source,
                 decode,
                 budget: &budget,
-                // Older Zarr releases and direct callers may omit the array limits.
-                coalescing: coalescing.unwrap_or((1 << 20, 1 << 20)),
+                coalescing: (gap, limit),
             };
             let read = driver
                 .reader

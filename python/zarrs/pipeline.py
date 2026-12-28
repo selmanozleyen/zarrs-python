@@ -79,6 +79,9 @@ def get_codec_pipeline_impl(
             uncompressed_partial_max_gap_bytes=config.get(
                 "codec_pipeline.uncompressed_partial_max_gap_bytes", mmap.PAGESIZE
             ),
+            local_max_coalesced_bytes=config.get(
+                "codec_pipeline.local_max_coalesced_bytes", 1 << 20
+            ),
             shard_index_cache_size=config.get(
                 "codec_pipeline.shard_index_cache_size", 0
             ),

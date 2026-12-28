@@ -92,10 +92,16 @@ def test_raw_gap_settings_on_open(tmp_path):
     zarr.create_array(tmp_path, shape=(8,), chunks=(4,), dtype="i4", compressors=None)
     split = "uncompressed_split_min_avg_gap_bytes"
     merge = "uncompressed_partial_max_gap_bytes"
+    cap = "local_max_coalesced_bytes"
     with patch("zarrs.pipeline.CodecPipelineImpl", wraps=CodecPipelineImpl) as init:
         zarr.open_array(tmp_path, mode="r")
         assert init.call_args.kwargs[split] == 65536
         assert init.call_args.kwargs[merge] == mmap.PAGESIZE
+        assert init.call_args.kwargs[cap] == 1 << 20
+        for limit in (0, 12345, None):
+            with zarr.config.set({f"codec_pipeline.{cap}": limit}):
+                zarr.open_array(tmp_path, mode="r")
+            assert init.call_args.kwargs[cap] == limit
         for threshold in (0, 12345):
             with zarr.config.set({f"codec_pipeline.{split}": threshold}):
                 zarr.open_array(tmp_path, mode="r")

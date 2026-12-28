@@ -46,6 +46,7 @@ use crate::utils::{PyCodecErrExt, PyErrExt as _};
 #[pyclass]
 pub(crate) struct CodecPipelineImpl {
     read_driver: read_driver::ReadDriver,
+    local_max_coalesced_bytes: Option<u64>,
     async_store: Option<zarrs::storage::AsyncReadableStorage>,
     /// Read handle, deliberately the READ-ONLY type: `set`/`erase` are not in its interface,
     /// so the only way to reach a write is `writable()`.
@@ -236,7 +237,7 @@ impl CodecPipelineImpl {
         direct_io=false,
         file_handle_cache_size=0,
         read_workers=None, decode_workers=None, read_ahead_bytes=None, kept_decode_buffer_bytes=None, shard_index_cache_size=0, uncompressed_partial_max_gap_bytes=None,
-        uncompressed_split_min_avg_gap_bytes=65536,
+        uncompressed_split_min_avg_gap_bytes=65536, local_max_coalesced_bytes=None,
     ))]
     #[new]
     #[allow(clippy::too_many_arguments)]
@@ -256,6 +257,7 @@ impl CodecPipelineImpl {
         shard_index_cache_size: usize,
         uncompressed_partial_max_gap_bytes: Option<u64>,
         uncompressed_split_min_avg_gap_bytes: u64,
+        local_max_coalesced_bytes: Option<u64>,
     ) -> PyResult<Self> {
         fork::check_process_id()?;
         store_config.direct_io(direct_io);
@@ -323,6 +325,7 @@ impl CodecPipelineImpl {
         Ok(Self {
             readable_store,
             async_store,
+            local_max_coalesced_bytes,
             read_driver: read_driver::ReadDriver::new(
                 read_workers,
                 decode_workers,

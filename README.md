@@ -95,6 +95,7 @@ Configure the stages before opening the array. Their limits are independent, so 
 | `codec_pipeline.read_ahead_bytes` | 256 MiB | Estimated in-flight encoded data per batch. A larger request can run alone. |
 | `codec_pipeline.kept_decode_buffer_bytes` | 8 MiB | Maximum scratch capacity retained per decode worker. Zero disables retention. |
 | `codec_pipeline.uncompressed_split_min_avg_gap_bytes` | 64 KiB | For local raw integer reads, split eligible increasing indices into slices only if the average number of skipped bytes between consecutive runs exceeds this value. Zero disables this extra check. |
+| `codec_pipeline.local_max_coalesced_bytes` | 1 MiB | Additional limit on merged local file reads, including gaps. Set to `None` to use only the array limit. |
 | `codec_pipeline.uncompressed_partial_max_gap_bytes` | OS page size | Additional gap limit for partial raw windows. Zero merges only touching or overlapping ranges. Set to `None` to inherit the ordinary gap. |
 | `codec_pipeline.shard_index_cache_size` | 0 | Approximate number of decoded shard indexes retained per read-only pipeline. Only enable this for immutable data. Writable pipelines always bypass this cache. |
 
@@ -102,14 +103,14 @@ For example, with 4 KiB rows, `a.oindex[[2, 3, 18, 19], :]` skips 14 rows (56 Ki
 
 When the array permits a 56 KiB gap and the combined span fits, a 16 KiB partial limit keeps those reads separate and a 64 KiB partial limit combines them. An array gap limit of zero keeps them separate in either case. The reader count does not change either limit. It can still affect the initial windows of a noncontiguous unsharded slice.
 
-For local files, the benchmark uses a fixed 1 MiB maximum for new merges, including skipped bytes. Set it before opening the array.
+Local file reads use the smaller of the array's `sharding_coalesce_max_bytes` and the pipeline's `local_max_coalesced_bytes`. With two adjacent 8 MiB chunks, the default 1 MiB local limit keeps both reads independent. A single range can exceed either limit. To let the array alone decide which ranges to merge, configure the pipeline before opening the array.
 
 ```python
-with zarr.config.set({"array.sharding_coalesce_max_bytes": 1 << 20}):
-    array = zarr.open_array(path, mode="r")
+with zarr.config.set({"codec_pipeline.local_max_coalesced_bytes": None}):
+    a = zarr.open_array(path, mode="r")
 ```
 
-Per-array settings take precedence. Zarr versions that supply a 16 MiB default keep that value unless configured otherwise. If the caller supplies no coalescing settings, the driver uses 1 MiB for both the ordinary gap and the merged size. A single range can be larger. To use only the ordinary gap for partial raw windows, set `codec_pipeline.uncompressed_partial_max_gap_bytes` to `None`.
+Remote stores use the array settings. When a caller supplies no coalescing settings, the driver uses 1 MiB for both the ordinary gap and the merged size. To use only the ordinary gap for partial raw windows, set `codec_pipeline.uncompressed_partial_max_gap_bytes` to `None`.
 
 ### Writes
 

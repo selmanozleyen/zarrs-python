@@ -43,6 +43,7 @@ class CodecPipelineImpl:
         shard_index_cache_size: builtins.int = 0,
         uncompressed_partial_max_gap_bytes: builtins.int | None = None,
         uncompressed_split_min_avg_gap_bytes: builtins.int = 65536,
+        local_max_coalesced_bytes: builtins.int | None = None,
     ) -> CodecPipelineImpl: ...
     def retrieve_chunks_and_apply_index(
         self,
