@@ -28,6 +28,29 @@ def test_read_output_conversion(tmp_path, dtype):
     np.testing.assert_array_equal(target, data[1:11].astype(dtype))
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.int32])
+@pytest.mark.parametrize("rows", [np.array([7, 2, 7, 9]), slice(2, 6)])
+def test_masked_output(tmp_path, dtype, rows):
+    data = np.arange(48, dtype=dtype).reshape(12, 4)
+    a = zarr.create_array(tmp_path, data=data, chunks=(4, 4))
+    target = np.ma.masked_all((4, 4), dtype=dtype)
+    result = a.get_orthogonal_selection((rows, slice(None)), out=NDBuffer(target))
+    for values in (target, result):
+        assert not np.ma.getmaskarray(values).any()
+        np.testing.assert_array_equal(np.ma.getdata(values), data[rows])
+
+
+def test_strict_masked_output(tmp_path):
+    from zarrs.pipeline import UnsupportedBufferError
+
+    with zarr.config.set({"codec_pipeline.strict": True}):
+        a = zarr.create_array(tmp_path, data=np.arange(4), chunks=(4,))
+        target = np.ma.masked_all(2, dtype=a.dtype)
+        with pytest.raises(UnsupportedBufferError):
+            a.get_orthogonal_selection([1, 3], out=NDBuffer(target))
+        assert np.ma.getmaskarray(target).all()
+
+
 @pytest.mark.parametrize("selection", [slice(1, 4), np.array([1, 3])])
 async def test_cancelled_read_waits_for_output(monkeypatch, tmp_path, selection):
     import asyncio

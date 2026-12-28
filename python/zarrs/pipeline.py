@@ -230,7 +230,12 @@ class ZarrsCodecPipeline(CodecPipeline):
             if self.impl is None:
                 raise UnsupportedMetadataError()
             output = out.as_ndarray_like()
-            if not isinstance(output, np.ndarray) or not output.flags.c_contiguous:
+            # A byte write cannot update a MaskedArray's separate mask.
+            if (
+                not isinstance(output, np.ndarray)
+                or not output.flags.c_contiguous
+                or isinstance(output, np.ma.MaskedArray)
+            ):
                 raise UnsupportedBufferError()
             # NumPy can index a transposed view. Rust materializes the entire
             # transposed chunk before gathering even a few rows.
