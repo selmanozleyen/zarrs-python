@@ -129,13 +129,11 @@ impl Projection {
         )
     }
 
-    // Only expand sorted vectors of contiguous slabs when the average
-    // skipped interval exceeds the gap we would merge back into the read.
+    // Decide how to represent the selection before coalescing physical reads.
     pub(super) fn sparse_slices(
         &self,
         inner: &[u64],
         size: usize,
-        gap: u64,
         min_avg_gap: u64,
     ) -> Option<Vec<Self>> {
         let (index, _) = self.indexed.as_ref()?;
@@ -153,11 +151,9 @@ impl Projection {
         // Each trailing tile gets a projection. Measure the holes in one tile.
         let stride = inner[axis + 1..].iter().product::<u64>() * size as u64;
         let skipped_bytes = skipped.checked_mul(stride)?;
-        // A zero merge gap must not turn a flat gather into a larger
-        // allocation of descriptors than the bytes it would avoid.
-        let gap = gap.max(size_of::<Self>() as u64);
-        // Cheap density check across all adjacent indices, including neighbors.
-        if count < 2 || skipped_bytes <= gap.saturating_mul(count - 1) {
+        // Bound descriptor overhead even when the split threshold is zero.
+        let descriptor_size = size_of::<Self>() as u64;
+        if count < 2 || skipped_bytes <= descriptor_size.saturating_mul(count - 1) {
             return None;
         }
         // Only a discontinuity creates another slice. Count actual gaps
@@ -461,35 +457,44 @@ mod tests {
         let part = project(vec![2, 3, 80], None);
         let full = &[4, 100, 1024];
         // The same outer rows span just one element in each column tile.
-        assert!(part.sparse_slices(&[4, 100, 1], 4, 16384, 0).is_none());
-        let runs = part.sparse_slices(full, 4, 16384, 0).unwrap();
+        assert!(part.sparse_slices(&[4, 100, 1], 4, 0).is_none());
+        let runs = part.sparse_slices(full, 4, 0).unwrap();
         assert_eq!(runs.len(), 2);
         assert!(runs.iter().all(Projection::is_slice));
         assert_eq!(runs[0].source.to_ranges(), [2..3, 2..4, 0..1024]);
         assert_eq!(runs[0].output.to_ranges(), [3..4, 7..9, 0..1024]);
         assert_eq!(runs[1].source.to_ranges(), [2..3, 80..81, 0..1024]);
         assert_eq!(runs[1].output.to_ranges(), [3..4, 9..10, 0..1024]);
-        assert!(part.sparse_slices(full, 4, u64::MAX, 0).is_none());
+        assert!(part.sparse_slices(full, 4, u64::MAX).is_none());
         // Two adjacent pairs separated by 96 KiB of unselected values.
         // Count the one gap, even though there are three adjacent pairs of indices.
         let pairs = project(vec![2, 3, 28, 29], None);
-        let runs = pairs.sparse_slices(full, 4, 16384, 65536).unwrap();
+        let runs = pairs.sparse_slices(full, 4, 65536).unwrap();
         assert_eq!(runs.len(), 2);
-        assert!(pairs.sparse_slices(full, 4, 16384, 98304).is_none());
-        assert!(pairs.sparse_slices(full, 4, 32768, 0).is_none());
+        assert!(pairs.sparse_slices(full, 4, 98304).is_none());
+        // Longer runs do not dilute the 96 KiB gap across neighboring indices.
+        let longer = project(vec![2, 3, 4, 5, 30, 31, 32, 33], None);
+        assert_eq!(longer.sparse_slices(full, 4, 64 << 10).unwrap().len(), 2);
+        // The same 56 KiB hole can produce one vector or two slices.
+        let gap56 = project(vec![2, 3, 18, 19], None);
+        assert!(gap56.sparse_slices(full, 4, 64 << 10).is_none());
+        assert_eq!(gap56.sparse_slices(full, 4, 16 << 10).unwrap().len(), 2);
+        // A single missing 4-byte value cannot pay for a descriptor.
+        assert!(
+            project(vec![2, 4], None)
+                .sparse_slices(&[4, 100, 1], 4, 0)
+                .is_none()
+        );
         // Unequal gaps of 32 and 96 KiB average exactly 64 KiB.
         let uneven = project(vec![2, 11, 36], None);
-        assert!(uneven.sparse_slices(full, 4, 16384, 65536).is_none());
-        assert_eq!(
-            uneven.sparse_slices(full, 4, 16384, 65535).unwrap().len(),
-            3
-        );
-        for v in [vec![2, 2, 80], vec![2, 80, 3], vec![2, 4, 6]] {
-            assert!(project(v, None).sparse_slices(full, 4, 16384, 0).is_none());
+        assert!(uneven.sparse_slices(full, 4, 65536).is_none());
+        assert_eq!(uneven.sparse_slices(full, 4, 65535).unwrap().len(), 3);
+        for v in [vec![2, 2, 80], vec![2, 80, 3]] {
+            assert!(project(v, None).sparse_slices(full, 4, 0).is_none());
         }
         assert!(
             project(vec![2, 3, 80], Some(vec![0, 2, 1]))
-                .sparse_slices(full, 4, 16384, 0)
+                .sparse_slices(full, 4, 0)
                 .is_none()
         );
     }

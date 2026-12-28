@@ -83,8 +83,6 @@ impl ChunkReader {
         if partial && matches!(session.source, super::ReadSource::Sync(..)) {
             selection.split_sparse_indices(
                 shard.map_or(&shape, |s| s.subchunk_shape()),
-                self.partial_raw_gap
-                    .unwrap_or(session.coalescing_limits().0),
                 self.split_min_avg_gap,
             );
         }

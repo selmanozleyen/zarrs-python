@@ -98,7 +98,9 @@ Configure the stages before opening the array. Their limits are independent, so 
 | `codec_pipeline.uncompressed_partial_max_gap_bytes` | OS page size | Maximum gap in bytes to merge for partial raw windows. Zero merges only touching or overlapping ranges. Set to `None` to inherit the ordinary gap. |
 | `codec_pipeline.shard_index_cache_size` | 0 | Approximate number of decoded shard indexes retained per read-only pipeline. Only enable this for immutable data. Writable pipelines always bypass this cache. |
 
-For example, with 4 KiB rows, `a.oindex[[2, 3, 28, 29], :]` skips 24 rows (96 KiB) between two runs. That gap clears the default 64 KiB split threshold. The driver also checks that the vector is sparse enough to justify creating slice descriptors. Once it has slices, it applies the partial merge limit to each gap separately. Ordinary slices and compressed chunks bypass the integer split check.
+For example, with 4 KiB rows, `a.oindex[[2, 3, 18, 19], :]` skips 14 rows (56 KiB) between two runs. The default 64 KiB split threshold keeps the vector. A 16 KiB threshold produces two slices. The split check requires strictly increasing indices and enough skipped bytes to cover the descriptor cost. Ordinary slices and compressed chunks bypass it.
+
+The partial merge limit affects only the resulting reads. With one reader and enough space under the coalesced size limit, a 16 KiB merge limit keeps those two reads separate and a 64 KiB limit combines them. Parallel readers can lower the effective size limit to distribute work.
 
 ### Writes
 
