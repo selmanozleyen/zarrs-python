@@ -224,6 +224,11 @@ impl Destination<'_> {
         };
         Ok(Some(ArrayBytesTarget::Fixed(self.out.view(subset)?)))
     }
+    pub(super) fn contiguous_slice(&self) -> bool {
+        matches!(self.parts.as_slice(), [part] if part.is_slice()
+            && part.is_whole_slice() && part.output_is_contiguous(self.out.shape))
+    }
+
     pub(super) fn slices_only(&self) -> bool {
         self.parts.iter().all(Projection::is_slice)
     }

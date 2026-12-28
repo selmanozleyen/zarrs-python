@@ -101,7 +101,7 @@ impl ChunkReader {
                 selection.partition_slice(session.driver.readers);
             }
             let mut windows = selection.raw_windows();
-            if windows.len() > 1 {
+            if windows.len() > 1 || session.direct_reader().is_some() {
                 let parts = windows.collect::<Result<Vec<_>>>()?;
                 return shards::Group {
                     reader: self.clone(),

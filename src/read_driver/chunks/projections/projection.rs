@@ -196,6 +196,12 @@ impl Projection {
         self.source == self.inner
     }
 
+    pub(super) fn output_is_contiguous(&self, shape: &[u64]) -> bool {
+        self.output
+            .contiguous_linearised_indices(shape)
+            .is_ok_and(|runs| runs.len() == 1)
+    }
+
     pub(super) fn raw_read_window(parts: &[Self], subchunk: bool) -> Option<ArraySubset> {
         // Split index vectors still use the original shard coordinates.
         if subchunk && parts.iter().any(|part| part.indexed.is_some()) {

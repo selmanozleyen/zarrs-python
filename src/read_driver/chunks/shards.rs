@@ -1,6 +1,6 @@
 //! Fetch a shard once when fully covered, otherwise read its index and
 //! coalesce just the selected inner chunks. Both paths share the same consumers.
-use super::super::{ReadBlock, run_on_worker};
+use super::super::{ReadBlock, ReadSource, run_on_worker};
 use super::{ChunkReader, ChunkShape, ComputeResources, Destination, ReadSession, Result, WHOLE};
 use futures::{TryStreamExt, stream};
 use rayon::prelude::*;
@@ -9,6 +9,7 @@ use zarrs::array::{
     chunk_grid::RegularBoundedChunkGrid,
     codec::array_to_bytes::sharding::{DecodedShardIndex, ShardingCodecBound},
 };
+use zarrs::storage::{ReadIntoBuffers, read_into::DirectReader};
 use zarrs::storage::{StoreKey, byte_range::ByteRange};
 
 use std::ops::Range;
@@ -103,7 +104,11 @@ impl Group {
             return Ok(());
         }
         let partial = session.source.supports_get_partial();
-        let whole = !partial || (all && inner.values().all(Destination::needs_full_chunk));
+        let direct = raw
+            && session.direct_reader().is_some()
+            && inner.values().all(Destination::contiguous_slice);
+        let whole =
+            !partial || (!direct && all && inner.values().all(Destination::needs_full_chunk));
         // A whole read also supplies the index. On subsequent local reads,
         // cached offsets let the readers fetch inner chunks concurrently.
         let cacheable = !whole || (partial && session.parallel_reads());
@@ -193,6 +198,62 @@ impl Group {
     }
 }
 
+impl<'s, 'env> ReadSession<'s, 'env> {
+    pub(super) fn direct_reader(self) -> Option<(&'env dyn DirectReader, &'s rayon::Scope<'env>)> {
+        let ReadSource::Sync(store, scope) = self.source else {
+            return None;
+        };
+        Some((store.as_direct_reader()?, scope))
+    }
+}
+
+impl Read<Destination<'_>> {
+    fn direct(
+        &mut self,
+        store: &dyn DirectReader,
+        key: &StoreKey,
+        expected: Option<u64>,
+    ) -> Result<()> {
+        let mut views = Vec::with_capacity(self.parts.len());
+        let mut gaps = Vec::with_capacity(self.parts.len());
+        let mut end = self.range.start;
+        for (range, dest) in &mut self.parts {
+            let Some(zarrs::array::ArrayBytesTarget::Fixed(view)) = dest.decode_target()? else {
+                return Err("invalid direct target".into());
+            };
+            if view.contiguous_bytes_len() as u64 != range.end - range.start {
+                return Err("unexpected direct read length".into());
+            }
+            views.push(view);
+            gaps.push(usize::try_from(range.start - end).map_err(|_| "gap too large")?);
+            end = range.end;
+        }
+        let mut buffers = Vec::with_capacity(views.len());
+        for view in &mut views {
+            // SAFETY: views form a validated disjoint partition. A successful direct
+            // read must fill every buffer. A missing chunk uses the fill value below.
+            buffers.push(unsafe { view.as_mut_slice() }.ok_or("non-contiguous output")?);
+        }
+        // Only gaps already approved by the coalescer occur here.
+        let mut output =
+            ReadIntoBuffers::with_gaps(&mut buffers, &gaps).with_max_read_gap(usize::MAX);
+        if let Some(size) = store.read_into(key, self.range.start, &mut output)? {
+            if !output.is_full() || expected.is_some_and(|n| n != size) {
+                return Err("incorrect direct read length".into());
+            }
+        } else {
+            if expected.is_none() {
+                return Err("shard vanished during read".into());
+            }
+            drop(views);
+            for (_, unit) in self.parts.drain(..) {
+                unit.consume_decoded_chunk(None)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Group {
     pub(super) reader: ChunkReader,
     pub(super) shape: ChunkShape,
@@ -231,26 +292,46 @@ impl Group {
         let reads = interleave_reads(reads, session.driver.readers);
         let group = Arc::new(self);
         stream::iter(reads.map(Ok))
-            .try_for_each_concurrent(session.max_in_flight(), |Read { range, parts }| {
-                let request = ByteRange::new(range.clone());
+            .try_for_each_concurrent(session.max_in_flight(), |mut read| {
                 let key = &key;
                 let group = Arc::clone(&group);
-                session.read_and_consume(key, request, 0, raw, move |block| {
-                    let Some(block) = block else {
-                        if raw_object_size.is_none() {
-                            return Err("shard vanished during read".into());
-                        }
-                        return parts
-                            .into_iter()
-                            .try_for_each(|(_, unit)| unit.consume_decoded_chunk(None));
-                    };
-                    if let Some(size) = raw_object_size
-                        && block.size.is_some_and(|n| n != size)
+                async move {
+                    if raw
+                        && let Some((store, scope)) = session.direct_reader()
+                        && read.parts.iter().all(|(_, d)| d.contiguous_slice())
+                        && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
                     {
-                        return Err("unexpected raw chunk size".into());
+                        let key = key.clone();
+                        let n = usize::try_from(read.range.end - read.range.start)
+                            .map_err(|_| "range too large")?;
+                        let permit = session.budget.reserve_bytes(n).await;
+                        return run_on_worker(scope, move || {
+                            let _permit = permit;
+                            read.direct(store, &key, raw_object_size)
+                        })
+                        .await;
                     }
-                    group.decode_subchunks(&block, range.start, parts, raw)
-                })
+                    let Read { range, parts } = read;
+                    let request = ByteRange::new(range.clone());
+                    session
+                        .read_and_consume(key, request, 0, raw, move |block| {
+                            let Some(block) = block else {
+                                if raw_object_size.is_none() {
+                                    return Err("shard vanished during read".into());
+                                }
+                                return parts
+                                    .into_iter()
+                                    .try_for_each(|(_, unit)| unit.consume_decoded_chunk(None));
+                            };
+                            if let Some(size) = raw_object_size
+                                && block.size.is_some_and(|n| n != size)
+                            {
+                                return Err("unexpected raw chunk size".into());
+                            }
+                            group.decode_subchunks(&block, range.start, parts, raw)
+                        })
+                        .await
+                }
             })
             .await
     }
