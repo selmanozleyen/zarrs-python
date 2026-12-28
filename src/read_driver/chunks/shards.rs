@@ -383,7 +383,7 @@ fn coalesce_byte_ranges<S>(
     for (range, part) in parts {
         let is_partial = partial.is_some_and(|(len, _)| range.end - range.start < len);
         let max_gap = match partial {
-            Some((_, raw_gap)) if tail_partial || is_partial => raw_gap,
+            Some((_, raw_gap)) if tail_partial || is_partial => gap.min(raw_gap),
             _ => gap,
         };
         if let Some(last) = reads.last_mut()
@@ -443,6 +443,19 @@ mod tests {
         assert_eq!(merge(vec![0..4, 6..14, 18..26], 26), [0..26]);
         assert_eq!(merge(vec![0..4, 6..10], 9), [0..4, 6..10]);
         assert_eq!(merge(vec![0..4, 6..10], 10), [0..10]);
+    }
+
+    #[test]
+    fn partial_windows_cannot_exceed_the_array_gap() {
+        let merge = |gap, raw_gap: Option<u64>| {
+            let parts = vec![(0..8, ()), (10..14, ()), (16..24, ())];
+            coalesce_byte_ranges(parts, gap, 24, raw_gap.map(|n| (8, n))).len()
+        };
+        assert_eq!(merge(0, Some(4)), 3);
+        assert_eq!(merge(1, Some(4)), 3);
+        assert_eq!(merge(2, Some(4)), 1);
+        assert_eq!(merge(4, Some(1)), 3);
+        assert_eq!(merge(2, None), 1);
     }
 
     #[test]

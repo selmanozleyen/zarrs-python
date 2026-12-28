@@ -84,7 +84,7 @@ After initializing the pipeline, start child processes with `spawn` or `forkserv
 
 ### Slice and indexed reads
 
-Ordinary slices and supported orthogonal reads with one integer vector use separate read and decode workers. Repeated and unordered source indices are allowed. The fast path needs a single vector with slices on the other axes. Older zarr releases may expand the selection into multiple arrays, which can require Python fallback. Workers can share a fetched inner chunk across multiple output positions. For local reads that need no decoding, the driver bounds the requested bytes within each inner chunk for both slices and integer vectors. Sparse increasing vectors of full rows can split into separate slices before coalescing. A narrow selection can therefore touch every inner chunk while reading only a few rows. Compressed reads still fetch complete encoded inner chunks. Complete inner chunks use the array's `sharding_coalesce_max_gap_bytes` setting. If either side of a gap is a partial raw window, the pipeline uses `uncompressed_partial_max_gap_bytes` instead. This also applies to multiple windows in an unsharded chunk. The array's `sharding_coalesce_max_bytes` still limits the merged request size.
+Ordinary slices and supported orthogonal reads with one integer vector use separate read and decode workers. Repeated and unordered source indices are allowed. The fast path needs a single vector with slices on the other axes. Older zarr releases may expand the selection into multiple arrays, which can require Python fallback. Workers can share a fetched inner chunk across multiple output positions. For local reads that need no decoding, the driver bounds the requested bytes within each inner chunk for both slices and integer vectors. Sparse increasing vectors of full rows can split into separate slices before coalescing. A narrow selection can therefore touch every inner chunk while reading only a few rows. Compressed reads still fetch complete encoded inner chunks. The array's `sharding_coalesce_max_gap_bytes` limits every merge. If either side is a partial raw window, the pipeline takes the smaller of this limit and `uncompressed_partial_max_gap_bytes` when set. This also applies to multiple windows in an unsharded chunk. The array's `sharding_coalesce_max_bytes` still limits the merged request size.
 
 Configure the stages before opening the array. Their limits are independent, so one reader and one decoder can run simultaneously even when `threading.max_workers` is one.
 
@@ -95,12 +95,12 @@ Configure the stages before opening the array. Their limits are independent, so 
 | `codec_pipeline.read_ahead_bytes` | 256 MiB | Estimated in-flight encoded data per batch. A larger request can run alone. |
 | `codec_pipeline.kept_decode_buffer_bytes` | 8 MiB | Maximum scratch capacity retained per decode worker. Zero disables retention. |
 | `codec_pipeline.uncompressed_split_min_avg_gap_bytes` | 64 KiB | For local raw integer reads, split eligible increasing indices into slices only if the average number of skipped bytes between consecutive runs exceeds this value. Zero disables this extra check. |
-| `codec_pipeline.uncompressed_partial_max_gap_bytes` | OS page size | Maximum gap in bytes to merge for partial raw windows. Zero merges only touching or overlapping ranges. Set to `None` to inherit the ordinary gap. |
+| `codec_pipeline.uncompressed_partial_max_gap_bytes` | OS page size | Additional gap limit for partial raw windows. Zero merges only touching or overlapping ranges. Set to `None` to inherit the ordinary gap. |
 | `codec_pipeline.shard_index_cache_size` | 0 | Approximate number of decoded shard indexes retained per read-only pipeline. Only enable this for immutable data. Writable pipelines always bypass this cache. |
 
 For example, with 4 KiB rows, `a.oindex[[2, 3, 18, 19], :]` skips 14 rows (56 KiB) between two runs. The default 64 KiB split threshold keeps the vector. A 16 KiB threshold produces two slices. The split check requires strictly increasing indices and enough skipped bytes to cover the descriptor cost. Ordinary slices and compressed chunks bypass it.
 
-With enough space under the merged size limit, a 16 KiB partial gap keeps those reads separate and a 64 KiB gap combines them. The reader count does not change either limit. It can still affect the initial windows of a noncontiguous unsharded slice.
+When the array permits a 56 KiB gap and the combined span fits, a 16 KiB partial limit keeps those reads separate and a 64 KiB partial limit combines them. An array gap limit of zero keeps them separate in either case. The reader count does not change either limit. It can still affect the initial windows of a noncontiguous unsharded slice.
 
 For local files, the benchmark uses a fixed 1 MiB maximum for new merges, including skipped bytes. Set it before opening the array.
 
@@ -109,7 +109,7 @@ with zarr.config.set({"array.sharding_coalesce_max_bytes": 1 << 20}):
     array = zarr.open_array(path, mode="r")
 ```
 
-Per-array settings take precedence. Zarr versions that supply a 16 MiB default keep that value unless configured otherwise. If the caller supplies no coalescing settings, the driver uses 1 MiB for both the ordinary gap and the merged size. A single range can be larger. To apply the ordinary gap to partial raw windows as well, set `codec_pipeline.uncompressed_partial_max_gap_bytes` to `None`.
+Per-array settings take precedence. Zarr versions that supply a 16 MiB default keep that value unless configured otherwise. If the caller supplies no coalescing settings, the driver uses 1 MiB for both the ordinary gap and the merged size. A single range can be larger. To use only the ordinary gap for partial raw windows, set `codec_pipeline.uncompressed_partial_max_gap_bytes` to `None`.
 
 ### Writes
 
