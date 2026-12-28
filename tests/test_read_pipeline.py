@@ -106,3 +106,27 @@ def test_raw_gap_settings_on_open(tmp_path):
                 zarr.open_array(tmp_path, mode="r")
             assert init.call_args.kwargs[merge] == gap
             assert init.call_args.kwargs[split] == 65536
+
+
+@pytest.mark.parametrize("key", [(1, slice(None)), (slice(None), 1), (1, slice(3, 5))])
+def test_broadcast_scalar_with_dropped_axis(tmp_path, key):
+    expected = np.arange(64, dtype=np.int32).reshape(8, 8)
+    a = zarr.create_array(tmp_path, data=expected, chunks=(4, 4))
+    a[key] = 42
+    expected[key] = 42
+    np.testing.assert_array_equal(a[:], expected)
+    assert a[1, 1] == expected[1, 1]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        ([1, 1, 1], [0, 1, 4]),
+        ([1, 1, 1], [1, 1, 1], [4, 0, 1]),
+    ],
+)
+def test_vindex_inconsistent_chunk_outputs(tmp_path, key):
+    shape = (5,) * len(key)
+    expected = np.arange(5 ** len(key), dtype=np.int32).reshape(shape)
+    a = zarr.create_array(tmp_path, data=expected, chunks=(3,) * len(key))
+    np.testing.assert_array_equal(a.vindex[key], expected[key])

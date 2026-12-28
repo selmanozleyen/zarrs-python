@@ -217,6 +217,7 @@ def make_chunk_info_for_rust_with_indices(
     write_empty_chunks: bool = True
     read_config = None
     has_index = False
+    first_shape = None
     for (
         byte_getter,
         chunk_spec,
@@ -288,10 +289,18 @@ def make_chunk_info_for_rust_with_indices(
                     chunk_drop_axes += (axis,)
                 else:
                     current = next(dims, None)
-        if chunk_drop_axes:
+        # A scalar write broadcasts from shape (). Only restore axes on buffers.
+        if chunk_drop_axes and (indexed_reads or not is_constant):
             for axis in chunk_drop_axes:
                 io_array_shape.insert(axis, 1)
                 out_selection_expanded.insert(axis, slice(0, 1))
+        if indexed_reads:
+            if len(out_selection_expanded) != len(io_array_shape):
+                raise UnsupportedVIndexingError("inconsistent output rank")
+            if first_shape is None:
+                first_shape = io_array_shape
+            elif first_shape != io_array_shape:
+                raise UnsupportedVIndexingError("inconsistent output dimensions")
         chunk_info_with_indices.append(
             ChunkItem(
                 key=byte_getter.path,
