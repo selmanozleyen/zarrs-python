@@ -100,7 +100,7 @@ Configure the stages before opening the array. Their limits are independent, so 
 
 For example, with 4 KiB rows, `a.oindex[[2, 3, 18, 19], :]` skips 14 rows (56 KiB) between two runs. The default 64 KiB split threshold keeps the vector. A 16 KiB threshold produces two slices. The split check requires strictly increasing indices and enough skipped bytes to cover the descriptor cost. Ordinary slices and compressed chunks bypass it.
 
-The partial merge limit affects only the resulting reads. With one reader and enough space under the coalesced size limit, a 16 KiB merge limit keeps those two reads separate and a 64 KiB limit combines them. Parallel readers can lower the effective size limit to distribute work.
+The partial merge limit affects only the resulting reads. With one reader and enough space under the coalesced size limit, a 16 KiB merge limit keeps those two reads separate and a 64 KiB limit combines them. The configured coalesced size limit stays the same for any reader count.
 
 ### Writes
 

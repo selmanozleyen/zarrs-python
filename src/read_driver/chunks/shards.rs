@@ -193,7 +193,7 @@ impl Group {
             })
             .await;
         }
-        self.read_coalesced_ranges(session, key, present, None, raw, cached.is_some())
+        self.read_coalesced_ranges(session, key, present, None, raw)
             .await
     }
 }
@@ -267,7 +267,6 @@ impl Group {
         present: Vec<(Range<u64>, Destination<'env>)>,
         raw_object_size: Option<u64>,
         raw: bool,
-        cached: bool,
     ) -> Result<()> {
         let (gap, limit) = session.coalescing_limits();
         let partial = if raw && let Some(max_gap) = self.reader.partial_raw_gap {
@@ -275,18 +274,6 @@ impl Group {
             Some((len as u64, max_gap))
         } else {
             None
-        };
-        // Leave independent work for each blocking reader.
-        let limit = if session.parallel_reads()
-            && present.len() > 1
-            && (cached || present.iter().all(|(_, unit)| unit.slices_only()))
-        {
-            let bytes = present.iter().fold(0u64, |sum, (range, _)| {
-                sum.saturating_add(range.end - range.start)
-            });
-            limit.min(bytes.div_ceil(session.driver.readers as u64))
-        } else {
-            limit
         };
         let mut reads = coalesce_byte_ranges(present, gap, limit, partial);
         // A direct read needs no per-range handoff to a decoder. When the

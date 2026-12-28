@@ -112,7 +112,7 @@ impl ChunkReader {
                     shape,
                     compute,
                 }
-                .read_coalesced_ranges(session, key, parts, Some(estimate as u64), raw, false)
+                .read_coalesced_ranges(session, key, parts, Some(estimate as u64), raw)
                 .await;
             }
             let (bytes, part) = windows.next().ok_or("missing projection")??;
