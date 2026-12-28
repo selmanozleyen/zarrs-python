@@ -104,11 +104,12 @@ impl Group {
             return Ok(());
         }
         let partial = session.source.supports_get_partial();
+        let local = matches!(session.source, ReadSource::Sync(..));
+        let full = |unit: &Destination<'_>| unit.needs_full_chunk(raw && local);
         let direct = raw
             && session.direct_reader().is_some()
             && inner.values().all(Destination::contiguous_slice);
-        let whole =
-            !partial || (!direct && all && inner.values().all(Destination::needs_full_chunk));
+        let whole = !partial || (all && !direct && inner.values().all(full));
         // A whole read also supplies the index. On subsequent local reads,
         // cached offsets let the readers fetch inner chunks concurrently.
         let cacheable = !whole || (partial && session.parallel_reads());
@@ -155,8 +156,7 @@ impl Group {
             .await?;
             (&*loaded.insert(index), whole_block)
         };
-        let codec = &self.reader.codec;
-        let encoded_size = codec.encoded_representation(&self.shape)?;
+        let encoded_size = self.reader.codec.encoded_representation(&self.shape)?;
         let mut present = Vec::new();
         let mut missing = Vec::new();
         for (coord, unit) in inner {
@@ -164,7 +164,7 @@ impl Group {
                 missing.push(unit);
                 continue;
             };
-            if raw && whole_block.is_none() {
+            if raw && whole_block.is_none() && (local || unit.slices_only()) {
                 for part in unit.raw_windows() {
                     let (window, dest) = part?;
                     if window.end > bounds.end - bounds.start {

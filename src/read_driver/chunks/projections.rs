@@ -126,7 +126,6 @@ struct Output<'a> {
 pub(super) struct Destination<'a> {
     out: Output<'a>,
     parts: Vec<Projection>,
-    subchunk: bool,
 }
 impl<'a> Output<'a> {
     fn view(&self, subset: ArraySubset) -> Result<ArrayBytesFixedDisjointView<'a>> {
@@ -185,7 +184,6 @@ impl ChunkReader {
                     Destination {
                         out,
                         parts: vec![part],
-                        subchunk: false,
                     },
                 ));
             }
@@ -207,7 +205,6 @@ impl Destination<'_> {
                     .or_insert_with(|| Self {
                         out: self.out,
                         parts: Vec::new(),
-                        subchunk: true,
                     })
                     .parts
                     .push(part);
@@ -232,7 +229,14 @@ impl Destination<'_> {
     pub(super) fn slices_only(&self) -> bool {
         self.parts.iter().all(Projection::is_slice)
     }
-    pub(super) fn needs_full_chunk(&self) -> bool {
+    fn separate_windows(&self) -> bool {
+        self.parts.len() > 1 && self.slices_only()
+    }
+    pub(super) fn needs_full_chunk(&self, local_raw: bool) -> bool {
+        if local_raw && !self.separate_windows() {
+            return Projection::raw_read_window(&self.parts) == self.parts[0].inner;
+        }
+        // Encoded and remote indexed reads keep fetching whole inner chunks.
         !self.slices_only() || self.parts.iter().all(Projection::is_whole_slice)
     }
     pub(super) fn split_sparse_indices(&mut self, gap: u64) {
@@ -258,11 +262,10 @@ impl Destination<'_> {
         self,
     ) -> impl ExactSizeIterator<Item = Result<(std::ops::Range<u64>, Self)>> {
         use itertools::Either;
-        let windows = if self.parts.len() > 1 && self.slices_only() {
+        let windows = if self.separate_windows() {
             Either::Left(self.parts.into_iter().map(move |part| Self {
                 out: self.out,
                 parts: vec![part],
-                subchunk: self.subchunk,
             }))
         } else {
             Either::Right(std::iter::once(self))
@@ -271,12 +274,11 @@ impl Destination<'_> {
             let first = dest.parts.first().ok_or("missing projection")?;
             let dims = first.inner.shape();
             let size = dest.out.size as u64;
-            let Some(window) = Projection::raw_read_window(&dest.parts, dest.subchunk) else {
-                return Ok((0..first.inner.num_elements() * size, dest));
-            };
+            let window = Projection::raw_read_window(&dest.parts);
+            let local = window.relative_to(first.inner.start())?;
             // raw_read_window spans complete trailing dimensions. The full
             // chunk byte count has already been checked before planning.
-            let start = zarrs::array::ravel_indices(window.start(), dims)
+            let start = zarrs::array::ravel_indices(local.start(), dims)
                 .ok_or("invalid raw window")?
                 * size;
             let range = start..start + window.num_elements() * size;

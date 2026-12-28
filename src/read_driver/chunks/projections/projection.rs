@@ -74,10 +74,7 @@ impl Projection {
                 let output = source
                     .relative_to(self.source.start())?
                     .offset(self.output.start())?;
-                // Window requests from P use coordinates local to the inner chunk.
-                let source = source.relative_to(inner.start())?;
-                let local = ArraySubset::new_with_shape(inner.shape());
-                add(coord, Self::new(None, local, source, output));
+                add(coord, Self::new(None, inner, source, output));
             }
             return Ok(());
         };
@@ -202,25 +199,32 @@ impl Projection {
             .is_ok_and(|runs| runs.len() == 1)
     }
 
-    pub(super) fn raw_read_window(parts: &[Self], subchunk: bool) -> Option<ArraySubset> {
-        // Split index vectors still use the original shard coordinates.
-        if subchunk && parts.iter().any(|part| part.indexed.is_some()) {
-            return None;
-        }
-        let first = parts.first()?;
+    // Keep absolute coordinates for gathering. Only the file offset is chunk-local.
+    pub(super) fn raw_read_window(parts: &[Self]) -> ArraySubset {
+        let first = &parts[0];
         let mut trailing = false;
         let ranges = first.inner.shape().iter().enumerate().map(|(axis, &len)| {
+            let origin = first.inner.start()[axis];
+            let end = origin + len;
             if trailing {
-                return 0..len;
+                return origin..end;
             }
             let bounds = |part: &Self| {
-                if let Some((index, _)) = &part.indexed
+                if let Some((index, rows)) = &part.indexed
                     && index.axis == axis
                 {
-                    return index.bounds.clone();
+                    let rows = Self::row_positions(rows);
+                    if rows.len() == index.indices.len() {
+                        return index.bounds.clone();
+                    }
+                    // A shard group can contain repeated or unordered positions.
+                    return rows.fold(end..origin, |bounds, p| {
+                        let i = index.indices[p];
+                        bounds.start.min(i)..bounds.end.max(i + 1)
+                    });
                 }
                 let start = part.source.start()[axis];
-                start..start + part.source.shape()[axis]
+                start.max(origin)..(start + part.source.shape()[axis]).min(end)
             };
             let mut range = bounds(first);
             for part in &parts[1..] {
@@ -231,7 +235,7 @@ impl Projection {
             trailing = range.end - range.start > 1;
             range
         });
-        Some(ArraySubset::from(ranges))
+        ArraySubset::from(ranges)
     }
 
     pub(super) fn whole_chunk_destination(&self) -> Option<ArraySubset> {
@@ -372,6 +376,51 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharded_windows_use_only_the_positions_in_each_chunk() {
+        let shape = vec![4u64.try_into().unwrap(), 8u64.try_into().unwrap()];
+        let grid = RegularBoundedChunkGrid::new(vec![8, 8], shape.clone()).unwrap();
+        let indices = Indexed {
+            axis: 0,
+            indices: Arc::new(vec![6, 1, 5, 6]),
+            bounds: 1..7,
+            positions: None,
+        };
+        let full = ArraySubset::new_with_shape(vec![8, 8]);
+        let indexed = Projection::new(
+            Some(Arc::new(indices)),
+            full.clone(),
+            full.clone(),
+            ArraySubset::new_with_shape(vec![4, 8]),
+        );
+        let slice = Projection::new(
+            None,
+            full,
+            ArraySubset::new_with_ranges(&[4..5, 0..8]),
+            ArraySubset::new_with_ranges(&[4..5, 0..8]),
+        );
+        let mut parts = Vec::new();
+        for projection in [indexed, slice] {
+            projection
+                .split_by_subchunk(&grid, &shape, |coord, part| {
+                    if coord[0] == 1 {
+                        parts.push(part);
+                    }
+                })
+                .unwrap();
+        }
+        let window = Projection::raw_read_window(&parts[..1]);
+        assert_eq!(window.to_ranges(), [5..7, 0..8]);
+        assert_eq!(
+            window.relative_to(parts[0].inner.start()).unwrap().start(),
+            &[1, 0]
+        );
+        assert_eq!(
+            Projection::raw_read_window(&parts).to_ranges(),
+            [4..7, 0..8]
+        );
+    }
 
     #[test]
     fn sparse_intervals_preserve_offsets_and_run_lengths() {
