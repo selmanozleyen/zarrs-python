@@ -94,8 +94,11 @@ Configure the stages before opening the array. Their limits are independent, so 
 | `codec_pipeline.decode_workers` | Thread count | Decode and output workers |
 | `codec_pipeline.read_ahead_bytes` | 256 MiB | Estimated in-flight encoded data per batch. A larger request can run alone. |
 | `codec_pipeline.kept_decode_buffer_bytes` | 8 MiB | Maximum scratch capacity retained per decode worker. Zero disables retention. |
+| `codec_pipeline.uncompressed_split_min_avg_gap_bytes` | 64 KiB | For local raw integer reads, split eligible increasing indices into slices only if the average number of skipped bytes between consecutive runs exceeds this value. Zero disables this extra check. |
 | `codec_pipeline.uncompressed_partial_max_gap_bytes` | OS page size | Maximum gap in bytes to merge for partial raw windows. Zero merges only touching or overlapping ranges. Set to `None` to inherit the ordinary gap. |
 | `codec_pipeline.shard_index_cache_size` | 0 | Approximate number of decoded shard indexes retained per read-only pipeline. Only enable this for immutable data. Writable pipelines always bypass this cache. |
+
+For example, with 4 KiB rows, `a.oindex[[2, 3, 28, 29], :]` skips 24 rows (96 KiB) between two runs. That gap clears the default 64 KiB split threshold. The driver also checks that the vector is sparse enough to justify creating slice descriptors. Once it has slices, it applies the partial merge limit to each gap separately. Ordinary slices and compressed chunks bypass the integer split check.
 
 ### Writes
 

@@ -73,6 +73,9 @@ def get_codec_pipeline_impl(
                 "codec_pipeline.chunk_concurrent_maximum", None
             ),
             num_threads=config.get("threading.max_workers", None),
+            uncompressed_split_min_avg_gap_bytes=config.get(
+                "codec_pipeline.uncompressed_split_min_avg_gap_bytes", 64 * 1024
+            ),
             uncompressed_partial_max_gap_bytes=config.get(
                 "codec_pipeline.uncompressed_partial_max_gap_bytes", mmap.PAGESIZE
             ),

@@ -239,10 +239,14 @@ impl Destination<'_> {
         // Encoded and remote indexed reads keep fetching whole inner chunks.
         !self.slices_only() || self.parts.iter().all(Projection::is_whole_slice)
     }
-    pub(super) fn split_sparse_indices(&mut self, inner: &ChunkShape, gap: u64) {
+    pub(super) fn split_sparse_indices(&mut self, inner: &ChunkShape, gap: u64, min_avg_gap: u64) {
         if let [part] = self.parts.as_slice()
-            && let Some(parts) =
-                part.sparse_slices(bytemuck::must_cast_slice(inner), self.out.size, gap)
+            && let Some(parts) = part.sparse_slices(
+                bytemuck::must_cast_slice(inner),
+                self.out.size,
+                gap,
+                min_avg_gap,
+            )
         {
             self.parts = parts;
         }

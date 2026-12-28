@@ -236,6 +236,7 @@ impl CodecPipelineImpl {
         direct_io=false,
         file_handle_cache_size=0,
         read_workers=None, decode_workers=None, read_ahead_bytes=None, kept_decode_buffer_bytes=None, shard_index_cache_size=0, uncompressed_partial_max_gap_bytes=None,
+        uncompressed_split_min_avg_gap_bytes=65536,
     ))]
     #[new]
     #[allow(clippy::too_many_arguments)]
@@ -254,6 +255,7 @@ impl CodecPipelineImpl {
         kept_decode_buffer_bytes: Option<usize>,
         shard_index_cache_size: usize,
         uncompressed_partial_max_gap_bytes: Option<u64>,
+        uncompressed_split_min_avg_gap_bytes: u64,
     ) -> PyResult<Self> {
         fork::check_process_id()?;
         store_config.direct_io(direct_io);
@@ -311,6 +313,7 @@ impl CodecPipelineImpl {
             codec_options,
             kept_decode_buffer_bytes.unwrap_or(8 << 20),
             uncompressed_partial_max_gap_bytes,
+            uncompressed_split_min_avg_gap_bytes,
             if store_config.read_only {
                 shard_index_cache_size
             } else {

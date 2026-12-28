@@ -20,6 +20,7 @@ pub(crate) struct ChunkReader {
     options: CodecOptions,
     keep: usize,
     partial_raw_gap: Option<u64>,
+    split_min_avg_gap: u64,
     indexes: Option<Arc<shards::IndexCache>>,
 }
 
@@ -29,6 +30,7 @@ impl ChunkReader {
         options: CodecOptions,
         keep: usize,
         partial_raw_gap: Option<u64>,
+        split_min_avg_gap: u64,
         capacity: usize,
     ) -> Self {
         let indexes = (capacity > 0 && shards::sharding_codec(&codec).is_some())
@@ -38,6 +40,7 @@ impl ChunkReader {
             options,
             keep,
             partial_raw_gap,
+            split_min_avg_gap,
             indexes,
         }
     }
@@ -82,6 +85,7 @@ impl ChunkReader {
                 shard.map_or(&shape, |s| s.subchunk_shape()),
                 self.partial_raw_gap
                     .unwrap_or(session.coalescing_limits().0),
+                self.split_min_avg_gap,
             );
         }
         if let Some(shard) = shard {
