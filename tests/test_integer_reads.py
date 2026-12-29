@@ -5,6 +5,28 @@ import pytest
 import zarr
 
 
+@pytest.mark.parametrize("sharded", [False, True])
+def test_sparse_raw_rows_in_request_order(tmp_path, sharded):
+    data = np.arange(2_000_000, dtype=np.uint16).reshape(-1, 2)
+    with zarr.config.set({"codec_pipeline.strict": True}):
+        a = zarr.create_array(
+            tmp_path,
+            data=data,
+            chunks=(250_000, 2) if sharded else data.shape,
+            shards=data.shape if sharded else None,
+            compressors=None,
+        )
+        for rows in (
+            [999_999, 0, 500_000],
+            [999_999, 500_000, 0],
+            [2, 2, 999_999],
+            [999_999, 2, 3, 2],
+            [249_999, 2, 3, 2],
+            [749_999, 750_000, 249_999, 250_000, 250_001],
+        ):
+            np.testing.assert_array_equal(a.oindex[rows, :], data[rows, :])
+
+
 @pytest.mark.parametrize("shards", [None, (12, 12)])
 @pytest.mark.parametrize("compressors", [None, [zarr.codecs.ZstdCodec()]])
 @pytest.mark.parametrize("axis", [0, 1])
