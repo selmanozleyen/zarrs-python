@@ -7,7 +7,7 @@ if test -e zarrs-all || test -e zstores; then
     echo "Expected a fresh parent directory without zarrs-all or zstores" >&2
     exit 1
 fi
-git clone --single-branch --branch experiment/safe-positions "${ZARRS_SOURCE:?set ZARRS_SOURCE to the local zarrs repository}" zarrs-all
+git clone --single-branch --branch plan/accepted-total-scratch "${ZARRS_SOURCE:-https://github.com/selmanozleyen/zarrs.git}" zarrs-all
 git -C zarrs-all checkout --detach d5eb17fab7ff01b858bf7512d46dfd95cb2c2ebd
 mkdir zstores
 cd zstores
