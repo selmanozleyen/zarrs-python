@@ -17,6 +17,7 @@ from zarr.storage import ObjectStore
 if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
+    from typing import Literal
 
 
 @pytest.fixture
@@ -115,3 +116,39 @@ def test_remote_wide_column(
         np.testing.assert_array_equal(a[:, 1:2], data[:, 1:2])
     index = [2 * 16 + 4] if sharded else []
     assert lengths == index + [1] * 4
+
+
+@pytest.mark.parametrize("index_location", ["start", "end"])
+@pytest.mark.parametrize("cache_size", [0, 8])
+@pytest.mark.filterwarnings("ignore:Successfully reconstructed a store:RuntimeWarning")
+def test_remote_shard_requests(
+    served_dir: tuple[Path, str, list[int]],
+    index_location: Literal["start", "end"],
+    cache_size: int,
+) -> None:
+    path, url, lengths = served_dir
+    data = np.arange(64, dtype="u1")
+    zarr.create_array(
+        path,
+        data=data,
+        chunks=(16,),
+        shards={"shape": data.shape, "index_location": index_location},
+        compressors=None,
+    )
+    store = HTTPStore.from_url(url, client_options={"allow_http": True})
+    with zarr.config.set(
+        {
+            "codec_pipeline.strict": True,
+            "codec_pipeline.shard_index_cache_size": cache_size,
+        }
+    ):
+        a = zarr.open_array(ObjectStore(store, read_only=True), mode="r")
+        # Four index entries plus checksum. A whole remote shard needs one GET.
+        index_bytes = 4 * 16 + 4
+        np.testing.assert_array_equal(a[:], data)
+        assert lengths == [index_bytes + data.nbytes]
+        for attempt in range(2):
+            lengths.clear()
+            np.testing.assert_array_equal(a[:8], data[:8])
+            index = [] if cache_size and attempt else [index_bytes]
+            assert lengths == [*index, 8]

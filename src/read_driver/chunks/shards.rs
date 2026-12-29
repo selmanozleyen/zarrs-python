@@ -1,5 +1,5 @@
-//! Fetch a shard once when fully covered, otherwise read its index and
-//! coalesce just the selected inner chunks. Both paths share the same consumers.
+//! Plan local shard payloads from the index, including on the first read.
+//! Remote stores can serve a fully covered shard in a single request.
 use super::super::{ReadBlock, ReadSource, run_on_worker};
 use super::{ChunkReader, ChunkShape, ComputeResources, Destination, ReadSession, Result, WHOLE};
 use futures::{TryStreamExt, stream};
@@ -40,34 +40,30 @@ impl Group {
             self.shape.clone(),
         )?;
         let split = || selection.split_by_subchunk(&grid, &self.shape);
-        let partial = session.source.supports_get_partial();
-        let direct = raw && session.read_into_storage().is_some();
-        // Delay expansion until the first fetch confirms the shard exists.
-        // Batches and vectors can require grouping to establish coverage.
+        let local = matches!(session.source, ReadSource::Sync(..));
+        // A local cache miss should fetch only the index. On remote stores
+        // avoid an extra round trip if the request needs the entire shard.
         let mut planned = None;
-        let whole = if !partial {
+        let whole = if !session.source.supports_get_partial() {
             true
-        } else if let Some(whole) = selection.whole_shard_for_slice(&self.shape, direct)? {
+        } else if local {
+            false
+        } else if let Some(whole) = selection.single_slice_covers_shard() {
             whole
         } else {
             let inner = split()?;
             if inner.is_empty() {
                 return Ok(());
             }
-            let local_raw = raw && matches!(session.source, ReadSource::Sync(..));
             let whole = inner.len() as u64 == grid.grid_shape().iter().product::<u64>()
-                && !(direct && inner.values().all(Destination::contiguous_slice))
-                && inner.values().all(|unit| unit.needs_full_chunk(local_raw));
+                && inner.values().all(Destination::needs_full_remote_chunk);
             planned = Some(inner);
             whole
         };
-        // A whole read also supplies the index. On subsequent local reads,
-        // cached offsets let the readers fetch inner chunks concurrently.
-        let cacheable = !whole || (partial && session.parallel_reads());
         // Acquire the load slot before reserving any I/O budget. Dropping
         // the guard on cancellation, a missing shard or an error permits retry.
         let (key, shape, cached, guard) =
-            if let Some(cache) = self.reader.indexes.as_ref().filter(|_| cacheable) {
+            if let Some(cache) = self.reader.indexes.as_ref().filter(|_| !whole) {
                 let id = (key, shape);
                 match cache.get_value_or_guard_async(&id).await {
                     Ok(hit) => (id.0, id.1, Some(hit), None),
@@ -114,7 +110,7 @@ impl Group {
             Some(inner) => inner,
             None => split()?,
         };
-        let local = matches!(session.source, ReadSource::Sync(..));
+        let direct = raw && session.read_into_storage().is_some();
         let encoded_size = self.reader.codec.encoded_representation(&self.shape)?;
         let mut split_slices = Vec::new();
         let mut present = Vec::new();

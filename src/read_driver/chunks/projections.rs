@@ -192,28 +192,15 @@ impl ChunkReader {
     }
 }
 impl<'env> Destination<'env> {
-    // A single rectangle covers a shard only if it spans every axis. For a
-    // complete rectangle each inner chunk has the same output strides.
-    pub(super) fn whole_shard_for_slice(
-        &self,
-        inner: &ChunkShape,
-        direct: bool,
-    ) -> Result<Option<bool>> {
-        let [part] = self.parts.as_slice() else {
-            return Ok(None);
-        };
-        if !part.is_slice() {
-            return Ok(None);
+    pub(super) fn single_slice_covers_shard(&self) -> Option<bool> {
+        match self.parts.as_slice() {
+            [part] if part.is_slice() => Some(part.is_whole_slice()),
+            _ => None,
         }
-        if !part.is_whole_slice() {
-            return Ok(Some(false));
-        }
-        let contiguous = direct
-            && ArraySubset::new_with_shape(bytemuck::must_cast_slice::<_, u64>(inner))
-                .contiguous_linearised_indices(self.out.shape)?
-                .len()
-                == 1;
-        Ok(Some(!contiguous))
+    }
+
+    pub(super) fn needs_full_remote_chunk(&self) -> bool {
+        !self.slices_only() || self.parts.iter().all(Projection::is_whole_slice)
     }
 
     pub(super) fn split_by_subchunk(
@@ -255,13 +242,6 @@ impl<'env> Destination<'env> {
     }
     fn separate_windows(&self) -> bool {
         self.parts.len() > 1 && self.slices_only()
-    }
-    pub(super) fn needs_full_chunk(&self, local_raw: bool) -> bool {
-        if local_raw && !self.separate_windows() {
-            return Projection::raw_read_window(&self.parts) == self.parts[0].inner;
-        }
-        // Encoded and remote indexed reads keep fetching whole inner chunks.
-        !self.slices_only() || self.parts.iter().all(Projection::is_whole_slice)
     }
     pub(super) fn split_sparse_indices(&mut self, inner: &ChunkShape, min_avg_gap: u64) {
         if let [part] = self.parts.as_slice()

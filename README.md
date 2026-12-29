@@ -99,6 +99,8 @@ Configure the stages before opening the array. Their limits are independent, so 
 | `codec_pipeline.local_uncompressed_partial_max_gap_bytes` | OS page size | Additional gap limit for partial raw windows on local files only. Zero merges only touching or overlapping ranges. Set to `None` to inherit the ordinary gap. |
 | `codec_pipeline.shard_index_cache_size` | 0 | Approximate number of decoded shard indexes retained per read-only pipeline. Only enable this for immutable data. Writable pipelines always bypass this cache. |
 
+For local shards, the reader fetches the index on a cache miss, then schedules the selected payload ranges. A full shard can require multiple file opens when the file handle cache is disabled. Keep the shard stable during a read because replacing it between the index and payload requests can invalidate the offsets. Remote stores can fetch a fully covered shard in a single request.
+
 For a single local raw slice, the driver checks the bytes skipped between rows before widening the read. A gap above the effective limit keeps the rows separate. For example, reading one uint8 column of a 64 × 1,048,576 chunk with a 16 KiB gap limit requests 64 individual bytes. The OS may load larger pages. A column of a 2,048-wide int32 chunk skips only 8,188 bytes per row, so the driver can group rows into larger windows.
 
 The scratch limit applies across all decode workers, regardless of `decode_workers`. Memory is allocated on demand. A worker takes a buffer out of the cache before decoding and returns it only if its capacity fits the remaining budget. Active decodes, encoded reads and output arrays use additional memory. Pipelines with different limits use separate caches. The cache is released when its last pipeline closes.

@@ -222,10 +222,6 @@ async fn run_on_worker<'env, T: Send + 'env>(
 }
 
 impl<'env> ReadSession<'_, 'env> {
-    fn parallel_reads(self) -> bool {
-        matches!(self.source, ReadSource::Sync(..)) && self.driver.readers > 1
-    }
-
     fn max_in_flight(self) -> usize {
         self.driver.readers + self.driver.decoders
     }
