@@ -55,7 +55,8 @@ impl Group {
                 return Ok(());
             }
             let local_raw = raw && matches!(session.source, ReadSource::Sync(..));
-            let whole = inner.len() as u64 == grid.grid_shape().iter().product::<u64>()
+            let whole = self.sparse.is_none()
+                && inner.len() as u64 == grid.grid_shape().iter().product::<u64>()
                 && !(direct && inner.values().all(Destination::contiguous_slice))
                 && inner.values().all(|unit| unit.needs_full_chunk(local_raw));
             planned = Some(inner);
@@ -242,6 +243,7 @@ impl Read<Destination<'_>> {
 
 #[derive(Clone)]
 pub(super) struct Group {
+    pub(super) sparse: Option<u64>,
     pub(super) reader: ChunkReader,
     pub(super) shape: ChunkShape,
     pub(super) compute: ComputeResources,
@@ -258,6 +260,26 @@ impl Group {
         // A shard may already be complete after wide reads and missing fills.
         if present.is_empty() {
             return Ok(());
+        }
+        if let Some(stride) = self.sparse {
+            // Share the planning allowance across active keys. Sorting is
+            // bounded too, unlike collecting the entire iterator up front.
+            let capacity = (session.driver.ahead
+                / session.max_in_flight()
+                / size_of::<(Range<u64>, Destination<'_>)>())
+            .max(session.max_in_flight());
+            let mut runs = present.iter().flat_map(|(window, dest)| {
+                dest.sparse_windows(window.start, stride, session.driver.ahead)
+            });
+            loop {
+                let batch: Vec<_> = runs.by_ref().take(capacity).collect();
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                self.clone()
+                    .read_batch(session, key.clone(), batch, raw_object_size, raw)
+                    .await?;
+            }
         }
         // A rectangle may have large internal gaps even when neighbouring
         // rectangles overlap. Split each independently before merging offsets.

@@ -86,14 +86,17 @@ impl ChunkReader {
         };
         let partial = raw && session.source.supports_get_partial();
         // Preserve the single-request policy for native async stores.
-        if partial && matches!(session.source, super::ReadSource::Sync(..)) {
-            selection.split_sparse_indices(
+        let sparse = if partial && matches!(session.source, super::ReadSource::Sync(..)) {
+            selection.sparse_row_bytes(
                 shard.map_or(&shape, |s| s.subchunk_shape()),
                 self.split_min_avg_gap,
-            );
-        }
+            )
+        } else {
+            None
+        };
         if let Some(shard) = shard {
             return shards::Group {
+                sparse,
                 reader: Self {
                     codec: Arc::clone(shard.inner_codecs()),
                     ..self.clone()
@@ -121,12 +124,14 @@ impl ChunkReader {
             let split_remote = matches!(session.source, super::ReadSource::Async(..))
                 && selection.should_split_slice_at_gaps(session.coalescing.0);
             let mut windows = selection.raw_read_windows();
-            if windows.len() > 1
+            if sparse.is_some()
+                || windows.len() > 1
                 || split_remote
                 || (session.read_into_storage().is_some() && direct)
             {
                 let parts = windows.collect::<Result<Vec<_>>>()?;
                 return shards::Group {
+                    sparse,
                     reader: self.clone(),
                     shape,
                     compute,

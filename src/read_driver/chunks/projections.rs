@@ -254,24 +254,53 @@ impl<'env> Destination<'env> {
         self.parts.iter().all(Projection::is_slice)
     }
     fn separate_windows(&self) -> bool {
-        self.parts.len() > 1 && self.parts.iter().all(Projection::independent_window)
+        self.parts.len() > 1 && self.slices_only()
     }
     pub(super) fn needs_full_chunk(&self, local_raw: bool) -> bool {
         if local_raw && !self.separate_windows() {
             return Projection::raw_read_window(&self.parts) == self.parts[0].inner;
         }
         // Encoded and remote indexed reads keep fetching whole inner chunks.
-        (!local_raw && !self.slices_only()) || self.parts.iter().all(Projection::is_whole_slice)
+        !self.slices_only() || self.parts.iter().all(Projection::is_whole_slice)
     }
-    pub(super) fn split_sparse_indices(&mut self, inner: &ChunkShape, min_avg_gap: u64) {
-        if let [part] = self.parts.as_slice()
-            && let Some(parts) =
-                part.sparse_slices(bytemuck::must_cast_slice(inner), self.out.size, min_avg_gap)
-        {
-            self.parts = parts;
-        }
+    pub(super) fn sparse_row_bytes(&self, inner: &ChunkShape, gap: u64) -> Option<u64> {
+        let [part] = self.parts.as_slice() else {
+            return None;
+        };
+        part.sparse_row_bytes(bytemuck::must_cast_slice(inner), self.out.size, gap)
     }
 
+    pub(super) fn sparse_windows(
+        &self,
+        offset: u64,
+        row_bytes: u64,
+        ahead: usize,
+    ) -> impl Iterator<Item = (std::ops::Range<u64>, Self)> + '_ {
+        let part = &self.parts[0];
+        let axis = part.index_axis();
+        let max_rows = (ahead as u64 / row_bytes).max(1);
+        let full = part.inner.shape()[axis];
+        if full <= max_rows && !part.useful_split() {
+            return itertools::Either::Left(std::iter::once((
+                offset..offset + full * row_bytes,
+                Self {
+                    out: self.out,
+                    parts: self.parts.clone(),
+                },
+            )));
+        }
+        itertools::Either::Right(part.source_runs(max_rows).map(move |run| {
+            let start = offset + (run.inner.start()[axis] - part.inner.start()[axis]) * row_bytes;
+            let end = start + run.inner.shape()[axis] * row_bytes;
+            (
+                start..end,
+                Self {
+                    out: self.out,
+                    parts: vec![run],
+                },
+            )
+        }))
+    }
     pub(super) fn should_split_slice_at_gaps(&self, max_gap: u64) -> bool {
         matches!(self.parts.as_slice(), [part] if part.is_slice() && part.gap_split_axis(self.out.size, max_gap).is_some())
     }
@@ -359,7 +388,7 @@ impl<'env> Destination<'env> {
         }
     }
 
-    // Slices and planned source runs own windows. Unsplit vectors share a window.
+    // A raw slice can have its own range. Indexed destinations share a single window.
     pub(super) fn raw_read_windows(
         self,
     ) -> impl ExactSizeIterator<Item = Result<(std::ops::Range<u64>, Self)>> {
@@ -386,7 +415,6 @@ impl<'env> Destination<'env> {
             let range = start..start + window.num_elements() * size;
             for part in &mut dest.parts {
                 part.inner = window.clone();
-                part.resolve_output();
             }
             Ok((range, dest))
         })
