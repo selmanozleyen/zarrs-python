@@ -341,9 +341,11 @@ impl Group {
                     if raw_object_size.is_none() {
                         return Err("shard vanished during read".into());
                     }
+                    // Keep the fill work on the same bounded readers as present ranges.
                     return reads
-                        .into_iter()
-                        .flat_map(|read| read.parts)
+                        .into_par_iter()
+                        .with_min_len(width)
+                        .flat_map_iter(|read| read.parts)
                         .try_for_each(|(_, unit)| unit.consume_decoded_chunk(None));
                 };
                 if raw_object_size.is_some_and(|size| size != file.size()) {
