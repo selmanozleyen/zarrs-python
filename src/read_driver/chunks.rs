@@ -7,6 +7,7 @@ use super::{ReadSession, Result};
 use futures::{TryStreamExt, stream};
 use scratch::DecodeScratch;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use zarrs::array::{
     ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayCodecTraits, ArraySubset,
     ArrayToBytesCodecDecodeIntoExt as _, ArrayToBytesCodecTraits as _, ChunkShape, CodecChainBound,
@@ -54,11 +55,20 @@ impl ChunkReader {
     ) -> Result<()> {
         let compute =
             ComputeResources::new((session.driver.decoders / requests.len().max(1)).max(1));
-        stream::iter(requests.into_iter().map(Ok))
+        let jobs = requests.len();
+        let active = &session.driver.active;
+        let session = ReadSession {
+            jobs,
+            others: active.fetch_add(jobs, Ordering::Relaxed),
+            ..session
+        };
+        let read = stream::iter(requests.into_iter().map(Ok))
             .try_for_each_concurrent(session.max_in_flight(), |(key, shape, selection)| {
                 self.read_chunk(session, key, shape, selection, compute.clone())
             })
-            .await
+            .await;
+        active.fetch_sub(jobs, Ordering::Relaxed);
+        read
     }
 
     fn effective_raw_gap(&self, general: u64) -> u64 {
@@ -145,8 +155,10 @@ impl ChunkReader {
             (WHOLE, selection)
         };
         let reader = self.clone();
+        // Copying a whole raw chunk moves as many bytes as reading it.
+        let on_reader = raw && range != WHOLE;
         session
-            .read_and_consume(&key, range, estimate, raw, move |block| {
+            .read_and_consume(&key, range, estimate, on_reader, move |block| {
                 let Some(block) = block else {
                     return selection.consume_decoded_chunk(None);
                 };

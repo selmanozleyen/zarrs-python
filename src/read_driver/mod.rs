@@ -10,6 +10,7 @@ use zarrs::storage::{Bytes, StoreKey, SyncReadableStorage, byte_range::ByteRange
 use futures::StreamExt;
 use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
 use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -78,6 +79,8 @@ pub(crate) struct ReadDriver {
     ahead: usize,
     reader: ChunkReader,
     pools: OnceLock<Pools>,
+    // Jobs of the calls in progress. A stale value only picks the slower of two correct paths.
+    active: AtomicUsize,
 }
 
 struct Pools {
@@ -101,6 +104,7 @@ impl ReadDriver {
             ahead,
             reader,
             pools: OnceLock::new(),
+            active: AtomicUsize::new(0),
         }
     }
 
@@ -144,6 +148,8 @@ impl CodecPipelineImpl {
                 decode,
                 budget: &budget,
                 coalescing: (gap, limit),
+                jobs: usize::MAX,
+                others: 0,
             };
             let read = driver
                 .reader
@@ -207,6 +213,10 @@ struct ReadSession<'s, 'env> {
     decode: &'s Scope<'env>,
     budget: &'env Budget,
     coalescing: (u64, u64),
+    // Independent reads of this call, each followed by one decode or copy,
+    // and the jobs of other calls when this one started.
+    jobs: usize,
+    others: usize,
 }
 
 async fn run_on_worker<'env, T: Send + 'env>(
@@ -222,6 +232,10 @@ async fn run_on_worker<'env, T: Send + 'env>(
 }
 
 impl<'env> ReadSession<'_, 'env> {
+    fn has_free_decoders(self) -> bool {
+        self.jobs.saturating_add(self.others) <= self.driver.decoders
+    }
+
     fn max_in_flight(self) -> usize {
         self.driver.readers + self.driver.decoders
     }
@@ -234,17 +248,19 @@ impl<'env> ReadSession<'_, 'env> {
         self.fetch_map(key, range, estimate, Ok).await
     }
 
-    // A blocking reader can consume passthrough bytes while it owns the block.
+    // Handing a block to a decoder pays off only if its reader has another read
+    // to start. Finish on the reader if a decoder is available for every job, or
+    // if the caller asks for it because consuming costs less than reading.
     // Keep callbacks off the executor that polls native storage futures.
     async fn read_and_consume(
         self,
         key: &StoreKey,
         range: ByteRange,
         estimate: usize,
-        passthrough: bool,
+        on_reader: bool,
         consume: impl FnOnce(Option<ReadBlock<'env>>) -> Result<()> + Send + 'env,
     ) -> Result<()> {
-        if passthrough && matches!(self.source, ReadSource::Sync(..)) {
+        if (on_reader || self.has_free_decoders()) && matches!(self.source, ReadSource::Sync(..)) {
             self.fetch_map(key, range, estimate, consume).await
         } else {
             let block = self.fetch_range(key, range, estimate).await?;
@@ -281,6 +297,10 @@ impl<'env> ReadSession<'_, 'env> {
         };
         match self.source {
             ReadSource::Sync(store, read, _) => {
+                // A sole job has nothing to overlap with, so the calling thread runs it.
+                if self.jobs == 1 && self.has_free_decoders() {
+                    return finish(read_range(store, key, range)?);
+                }
                 let key = key.clone();
                 run_on_worker(read, move || finish(read_range(store, &key, range)?)).await
             }

@@ -308,6 +308,15 @@ impl Group {
             })
             .await;
         }
+        // A read of several inner chunks decodes them in parallel on the decode pool.
+        let jobs = if wide.is_empty() && reads.iter().all(|read| read.parts.len() == 1) {
+            session.jobs.saturating_mul(reads.len())
+        } else {
+            usize::MAX
+        };
+        let session = ReadSession { jobs, ..session };
+        // Copying whole raw chunks moves as many bytes as reading them.
+        let chunk_len = super::chunk_byte_len(&self.shape, self.reader.element_size()?)? as u64;
         let reads = interleave_reads(reads, session.driver.readers);
         let split = wide.into_iter().flat_map(|(window, dest)| {
             dest.split_slice_windows(gap).map(move |part| {
@@ -325,7 +334,8 @@ impl Group {
                 let request = ByteRange::new(range.clone());
                 let key = &key;
                 let group = Arc::clone(&group);
-                session.read_and_consume(key, request, 0, raw, move |block| {
+                let on_reader = raw && parts.iter().any(|(r, _)| r.end - r.start != chunk_len);
+                session.read_and_consume(key, request, 0, on_reader, move |block| {
                     let Some(block) = block else {
                         if raw_object_size.is_none() {
                             return Err("shard vanished during read".into());
