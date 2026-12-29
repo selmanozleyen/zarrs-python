@@ -1,10 +1,12 @@
 //! Fixed-size reads for one codec pipeline.
 mod projections;
 use projections::Destination;
+mod scratch;
 mod shards;
 use super::{ReadSession, Result};
 use futures::{TryStreamExt, stream};
-use std::{cell::RefCell, sync::Arc};
+use scratch::DecodeScratch;
+use std::sync::Arc;
 use zarrs::array::{
     ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayCodecTraits, ArraySubset,
     ArrayToBytesCodecDecodeIntoExt as _, ArrayToBytesCodecTraits as _, ChunkShape, CodecChainBound,
@@ -18,7 +20,7 @@ const WHOLE: ByteRange = ByteRange::FromStart(0, None);
 pub(crate) struct ChunkReader {
     codec: Arc<CodecChainBound>,
     options: CodecOptions,
-    keep: usize,
+    scratch: Arc<DecodeScratch>,
     partial_raw_gap: Option<u64>,
     split_min_avg_gap: u64,
     indexes: Option<Arc<shards::IndexCache>>,
@@ -38,7 +40,7 @@ impl ChunkReader {
         Self {
             codec,
             options,
-            keep,
+            scratch: DecodeScratch::shared(keep),
             partial_raw_gap,
             split_min_avg_gap,
             indexes,
@@ -192,11 +194,7 @@ impl ChunkReader {
                 compute,
             );
         }
-        // Take the vector out before entering a nested codec or a user callback.
-        // Reentrant Rayon work must never alias the current worker's buffer.
-        thread_local! {static SCRATCH: RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};}
-        let mut buffer = SCRATCH.take();
-        buffer.reserve_exact(len);
+        let mut buffer = self.scratch.take(len);
         let dims = bytemuck::must_cast_slice::<_, u64>(shape);
         let spare = &mut buffer.spare_capacity_mut()[..len];
         // SAFETY: this worker owns the entire contiguous scratch allocation.
@@ -221,10 +219,7 @@ impl ChunkReader {
             buffer.set_len(len);
         }
         let result = selection.consume_decoded_chunk(Some(&buffer));
-        buffer.clear();
-        if buffer.capacity() <= self.keep {
-            SCRATCH.set(buffer);
-        }
+        self.scratch.recycle(buffer);
         result
     }
 }

@@ -313,7 +313,7 @@ impl CodecPipelineImpl {
         let reader = read_driver::ChunkReader::new(
             Arc::clone(&codec_chain),
             codec_options,
-            kept_decode_buffer_bytes.unwrap_or(8 << 20),
+            kept_decode_buffer_bytes.unwrap_or(512 << 20),
             uncompressed_partial_max_gap_bytes,
             uncompressed_split_min_avg_gap_bytes,
             if store_config.read_only {

@@ -93,13 +93,15 @@ Configure the stages before opening the array. Their limits are independent, so 
 | `codec_pipeline.read_workers` | Smaller of the thread count and chunk maximum | Blocking reader threads or outstanding async requests |
 | `codec_pipeline.decode_workers` | Thread count | Decode and output workers |
 | `codec_pipeline.read_ahead_bytes` | 256 MiB | Estimated in-flight encoded data per batch. A larger request can run alone. |
-| `codec_pipeline.kept_decode_buffer_bytes` | 8 MiB | Maximum scratch capacity retained per decode worker. Zero disables retention. |
+| `codec_pipeline.kept_decode_buffer_bytes` | 512 MiB | Total capacity of idle decode buffers shared by live pipelines with this setting in one process. Zero disables retention. |
 | `codec_pipeline.uncompressed_split_min_avg_gap_bytes` | 64 KiB | For local raw integer reads, split eligible increasing indices into slices only if the average number of skipped bytes between consecutive runs exceeds this value. Zero disables this extra check. |
 | `codec_pipeline.local_max_coalesced_bytes` | 1 MiB | Additional limit on merged local file reads, including gaps. Set to `None` to use only the array limit. |
 | `codec_pipeline.uncompressed_partial_max_gap_bytes` | OS page size | Additional gap limit for partial raw windows. Zero merges only touching or overlapping ranges. Set to `None` to inherit the ordinary gap. |
 | `codec_pipeline.shard_index_cache_size` | 0 | Approximate number of decoded shard indexes retained per read-only pipeline. Only enable this for immutable data. Writable pipelines always bypass this cache. |
 
 For a single local raw slice, the driver checks the bytes skipped between rows before widening the read. A gap above the effective limit keeps the rows separate. For example, reading one uint8 column of a 64 × 1,048,576 chunk with a 16 KiB gap limit requests 64 individual bytes. The OS may load larger pages. A column of a 2,048-wide int32 chunk skips only 8,188 bytes per row, so the driver can group rows into larger windows.
+
+The scratch limit applies across all decode workers, regardless of `decode_workers`. Memory is allocated on demand. A worker takes a buffer out of the cache before decoding and returns it only if its capacity fits the remaining budget. Active decodes, encoded reads and output arrays use additional memory. Pipelines with different limits use separate caches. The cache is released when its last pipeline closes.
 
 For example, with 4 KiB rows, `a.oindex[[2, 3, 18, 19], :]` skips 14 rows (56 KiB) between two runs. The default 64 KiB split threshold keeps the vector. A 16 KiB threshold produces two slices. The split check requires strictly increasing indices and enough skipped bytes to cover the descriptor cost. Ordinary slices and compressed chunks bypass it.
 
