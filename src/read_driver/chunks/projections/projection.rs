@@ -165,9 +165,7 @@ impl Projection {
             .iter()
             .try_fold(size as u64, |n, &d| n.checked_mul(d))?;
         let skipped_bytes = gap_elements.checked_mul(stride)?;
-        // Bound descriptor overhead even when the split threshold is zero.
-        let descriptor_size = size_of::<Self>() as u64;
-        if count < 2 || skipped_bytes <= descriptor_size.saturating_mul(count - 1) {
+        if count < 2 || skipped_bytes == 0 {
             return None;
         }
         // At most count - 1 boundaries. Equality still needs the exact count.
@@ -701,6 +699,35 @@ mod tests {
     }
 
     #[test]
+    fn long_runs_split_only_above_the_average_gap_threshold() {
+        let project = |gap: u64| {
+            let end = 2048 + gap;
+            let index = Indexed {
+                axis: 0,
+                bounds: 0..end,
+                indices: Arc::new((0..1024).chain(1024 + gap..end).collect()),
+                reverse: false,
+                positions: None,
+            };
+            let full = ArraySubset::new_with_shape(vec![end]);
+            Projection::new(
+                Some(Arc::new(index)),
+                full.clone(),
+                full,
+                ArraySubset::new_with_shape(vec![2048]),
+            )
+        };
+        let gap = 16384; // 64 KiB of four-byte elements.
+        let split = |n| project(n).sparse_slices(&[2048 + n], 4, 64 << 10);
+        assert!(split(gap).is_none());
+        let runs = split(gap + 1).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].source.to_ranges(), [0..1024]);
+        assert_eq!(runs[1].source.to_ranges(), [17409..18433]);
+        assert_eq!(runs[1].output.to_ranges(), [1024..2048]);
+    }
+
+    #[test]
     fn sparse_intervals_preserve_offsets_and_run_lengths() {
         let project = |values: Vec<u64>, positions: Option<Vec<u64>>| {
             let count = values.len() as u64;
@@ -721,7 +748,7 @@ mod tests {
         let part = project(vec![2, 3, 80], None);
         let full = &[4, 100, 1024];
         // The same outer rows span just one element in each column tile.
-        assert!(part.sparse_slices(&[4, 100, 1], 4, 0).is_none());
+        assert_eq!(part.sparse_slices(&[4, 100, 1], 4, 0).unwrap().len(), 2);
         let runs = part.sparse_slices(full, 4, 0).unwrap();
 
         assert_eq!(runs.len(), 2);
@@ -744,12 +771,14 @@ mod tests {
         let gap56 = project(vec![2, 3, 18, 19], None);
         assert!(gap56.sparse_slices(full, 4, 64 << 10).is_none());
         assert_eq!(gap56.sparse_slices(full, 4, 16 << 10).unwrap().len(), 2);
-        // A single missing 4-byte value cannot pay for a descriptor.
-        assert!(
-            project(vec![2, 4], None)
-                .sparse_slices(&[4, 100, 1], 4, 0)
-                .is_none()
-        );
+        // A four-byte gap splits only below the configured threshold.
+        let small = project(vec![2, 4], None);
+        let tile = &[4, 100, 1];
+        assert_eq!(small.sparse_slices(tile, 4, 0).unwrap().len(), 2);
+        assert!(small.sparse_slices(tile, 4, 4).is_none());
+        for v in [vec![2], vec![2, 3], vec![2, 2]] {
+            assert!(project(v, None).sparse_slices(tile, 4, 0).is_none());
+        }
         // Unequal gaps of 32 and 96 KiB average exactly 64 KiB.
         let uneven = project(vec![2, 11, 36], None);
         assert!(uneven.sparse_slices(full, 4, 65536).is_none());

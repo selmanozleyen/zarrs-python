@@ -582,6 +582,22 @@ fn coalesce_ordered<S, T: Default>(
 mod tests {
     use super::*;
     #[test]
+    fn slices_and_ordered_rows_merge_the_same_partial_ranges() {
+        let spans = [0..4, 8..12, 16..20];
+        for (gap, limit) in [(3, 20), (4, 12), (4, 20)] {
+            let slices = spans.clone().map(|r| (r, ()));
+            let reads = coalesce_byte_ranges(slices.into(), 8, limit, Some((64, gap)));
+            let mut rows = spans.clone().into_iter().zip((0..).map(|i| i..i + 1));
+            let merged = ordered_batch(&mut rows, spans.len(), gap, limit);
+            assert!(
+                merged
+                    .map(|(r, _)| r)
+                    .eq(reads.into_iter().map(|r| r.range))
+            );
+        }
+    }
+
+    #[test]
     fn ordered_coalescing_stops_at_the_logical_run_budget() {
         let input = [0..64, 128..192, 256..320, 384..448, 640000..640064];
         let mut runs = input.into_iter().zip((7..).map(|i| i..i + 1));
