@@ -9,7 +9,7 @@ use zarrs::array::{
     chunk_grid::RegularBoundedChunkGrid,
     codec::array_to_bytes::sharding::{DecodedShardIndex, ShardingCodecBound},
 };
-use zarrs::storage::{ReadIntoBuffers, read_into::ReadIntoStorage};
+use zarrs::filesystem::{FilesystemReadHandle, FilesystemReader};
 use zarrs::storage::{StoreKey, byte_range::ByteRange};
 
 use std::ops::Range;
@@ -204,19 +204,16 @@ impl<'s, 'env> ReadSession<'s, 'env> {
 
     pub(super) fn read_into_storage(
         self,
-    ) -> Option<(&'env dyn ReadIntoStorage, &'s rayon::Scope<'env>)> {
-        let ReadSource::Sync(store, scope) = self.source else {
+    ) -> Option<(&'env FilesystemReader, &'s rayon::Scope<'env>)> {
+        let ReadSource::Sync(_, scope, Some(reader)) = self.source else {
             return None;
         };
-        Some((store.as_read_into_storage()?, scope))
+        Some((reader, scope))
     }
 }
 
 impl Read<Destination<'_>> {
-    fn read_into_output(
-        &mut self,
-        file: &dyn zarrs::storage::read_into::ReadIntoHandle,
-    ) -> Result<()> {
+    fn read_into_output(&mut self, file: &FilesystemReadHandle) -> Result<()> {
         let mut views = Vec::with_capacity(self.parts.len());
         let mut gaps = Vec::with_capacity(self.parts.len());
         let mut end = self.range.start;
@@ -238,12 +235,7 @@ impl Read<Destination<'_>> {
             buffers.push(unsafe { view.as_mut_slice() }.ok_or("non-contiguous output")?);
         }
         // Only gaps already approved by the coalescer occur here.
-        let mut output =
-            ReadIntoBuffers::with_gaps(&mut buffers, &gaps).with_max_read_gap(usize::MAX);
-        file.read_into(self.range.start, &mut output)?;
-        if !output.is_full() {
-            return Err("incorrect direct read length".into());
-        }
+        file.read_exact_vectored_at(self.range.start, &mut buffers, &gaps)?;
         Ok(())
     }
 }

@@ -1,5 +1,5 @@
 //! Scoped storage reads and independent decoding for a Python output buffer.
-use crate::{ChunkItem, CodecPipelineImpl};
+use crate::{ChunkItem, CodecPipelineImpl, store::ReadBackend};
 use std::mem::MaybeUninit;
 use zarrs::array::CodecError;
 use zarrs::storage::storage_adapter::async_to_sync::AsyncToSyncBlockOn;
@@ -161,33 +161,41 @@ impl CodecPipelineImpl {
         &'env self,
         run: impl FnOnce(ReadSource<'_, 'env>, &Scope<'env>) -> Result<()>,
     ) -> Result<()> {
-        let pools = self.read_driver.pools(self.async_store.is_none())?;
-        pools.decode.in_place_scope(|decode| {
-            if let Some(store) = &self.async_store {
-                run(ReadSource::Async(store, &pools.requests), decode)
-            } else {
-                pools
+        let pools = self
+            .read_driver
+            .pools(matches!(self.read_backend, ReadBackend::Local(_)))?;
+        pools
+            .decode
+            .in_place_scope(|decode| match &self.read_backend {
+                ReadBackend::Async(store) => run(ReadSource::Async(store, &pools.requests), decode),
+                ReadBackend::Local(reader) => pools
                     .read
                     .as_ref()
                     .ok_or("missing reader pool")?
                     .in_place_scope(|read| {
-                        run(ReadSource::Sync(&self.readable_store, read), decode)
-                    })
-            }
-        })
+                        run(
+                            ReadSource::Sync(&self.readable_store, read, reader.as_ref()),
+                            decode,
+                        )
+                    }),
+            })
     }
 }
 
 #[derive(Clone, Copy)]
 enum ReadSource<'a, 'env> {
-    Sync(&'env SyncReadableStorage, &'a Scope<'env>),
+    Sync(
+        &'env SyncReadableStorage,
+        &'a Scope<'env>,
+        Option<&'env zarrs::filesystem::FilesystemReader>,
+    ),
     Async(&'a AsyncReadableStorage, &'a Semaphore),
 }
 
 impl ReadSource<'_, '_> {
     fn supports_get_partial(self) -> bool {
         match self {
-            Self::Sync(store, _) => store.supports_get_partial(),
+            Self::Sync(store, ..) => store.supports_get_partial(),
             Self::Async(store, _) => store.supports_get_partial(),
         }
     }
@@ -277,7 +285,7 @@ impl<'env> ReadSession<'_, 'env> {
             }))
         };
         match self.source {
-            ReadSource::Sync(store, read) => {
+            ReadSource::Sync(store, read, _) => {
                 let key = key.clone();
                 run_on_worker(read, move || finish(read_range(store, &key, range)?)).await
             }

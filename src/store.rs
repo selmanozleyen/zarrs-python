@@ -112,21 +112,25 @@ impl pyo3_stub_gen::PyStubType for StoreConfig {
     }
 }
 
+pub(crate) enum ReadBackend {
+    Local(Option<zarrs::filesystem::FilesystemReader>),
+    Async(AsyncReadableStorage),
+}
+
 impl StoreConfig {
     // Use the same client for native async reads and the synchronous write adapter.
-    pub fn open(
-        &self,
-    ) -> PyResult<(
-        SyncReadableWritableListableStorage,
-        Option<AsyncReadableStorage>,
-    )> {
+    pub fn open(&self) -> PyResult<(SyncReadableWritableListableStorage, ReadBackend)> {
         let remote: AsyncReadableWritableListableStorage = match &self.kind {
-            StoreKind::Filesystem(config) => return Ok((config.try_into()?, None)),
+            StoreKind::Filesystem(config) => {
+                let store = Arc::new(config.open()?);
+                let reader = store.positioned_reader();
+                return Ok((store, ReadBackend::Local(reader)));
+            }
             StoreKind::Http(config) => config.open()?,
             StoreKind::ObStore(config) => config.open(),
         };
         let reader = remote.clone().readable();
         let adapter = Arc::new(AsyncToSyncStorageAdapter::new(remote, tokio_block_on()));
-        Ok((adapter, Some(reader)))
+        Ok((adapter, ReadBackend::Async(reader)))
     }
 }

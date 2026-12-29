@@ -7,8 +7,8 @@ if test -e zarrs-all || test -e zstores; then
     echo "Expected a fresh parent directory without zarrs-all or zstores" >&2
     exit 1
 fi
-git clone --single-branch --branch integration/group-positions "${ZARRS_SOURCE:?set ZARRS_SOURCE to the local zarrs repository}" zarrs-all
-git -C zarrs-all checkout --detach 7e89bf58dc770e92c8e791ba041786c741401aa8
+git clone --single-branch --branch experiment/safe-positions "${ZARRS_SOURCE:?set ZARRS_SOURCE to the local zarrs repository}" zarrs-all
+git -C zarrs-all checkout --detach d5eb17fab7ff01b858bf7512d46dfd95cb2c2ebd
 mkdir zstores
 cd zstores
 fetch_crate() {

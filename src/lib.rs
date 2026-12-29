@@ -47,7 +47,7 @@ use crate::utils::{PyCodecErrExt, PyErrExt as _};
 pub(crate) struct CodecPipelineImpl {
     read_driver: read_driver::ReadDriver,
     local_max_coalesced_bytes: Option<u64>,
-    async_store: Option<zarrs::storage::AsyncReadableStorage>,
+    read_backend: store::ReadBackend,
     /// Read handle, deliberately the READ-ONLY type: `set`/`erase` are not in its interface,
     /// so the only way to reach a write is `writable()`.
     pub(crate) readable_store: SyncReadableStorage,
@@ -282,7 +282,7 @@ impl CodecPipelineImpl {
             chunk_concurrent_maximum.unwrap_or(rayon::current_num_threads());
         let num_threads = num_threads.unwrap_or(rayon::current_num_threads());
 
-        let (store, async_store) = store_config.open().map_py_err::<PyTypeError>()?;
+        let (store, read_backend) = store_config.open().map_py_err::<PyTypeError>()?;
         let writable_store = (!store_config.read_only).then(|| store.clone());
         let readable_store: SyncReadableStorage = store.readable();
 
@@ -324,7 +324,7 @@ impl CodecPipelineImpl {
         );
         Ok(Self {
             readable_store,
-            async_store,
+            read_backend,
             local_max_coalesced_bytes,
             read_driver: read_driver::ReadDriver::new(
                 read_workers,

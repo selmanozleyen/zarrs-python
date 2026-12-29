@@ -282,7 +282,7 @@ impl<'env> Destination<'env> {
 
     pub(super) fn read_runs_into(
         self,
-        file: &dyn zarrs::storage::read_into::ReadIntoHandle,
+        file: &zarrs::filesystem::FilesystemReadHandle,
         chunk_offset: u64,
     ) -> Result<()> {
         use rayon::prelude::*;
@@ -307,12 +307,7 @@ impl<'env> Destination<'env> {
                             runs.iter().nth(position / run_bytes).ok_or("invalid run")?;
                         let offset =
                             chunk_offset + index * size as u64 + (position % run_bytes) as u64;
-                        let mut dst = [dst];
-                        let mut output = zarrs::storage::ReadIntoBuffers::new(&mut dst);
-                        file.read_into(offset, &mut output)?;
-                        if !output.is_full() {
-                            return Err("incomplete raw slice".into());
-                        }
+                        file.read_exact_vectored_at(offset, &mut [dst], &[])?;
                         Ok(())
                     },
                 )?;
