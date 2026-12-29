@@ -5,7 +5,7 @@ use super::{ChunkReader, ChunkShape, ComputeResources, Destination, ReadSession,
 use futures::{TryStreamExt, stream};
 use rayon::prelude::*;
 use zarrs::array::{
-    ArrayToBytesCodecTraits, BytesRepresentation, ChunkGridTraits,
+    ArrayToBytesCodecTraits, ChunkGridTraits,
     chunk_grid::RegularBoundedChunkGrid,
     codec::array_to_bytes::sharding::{DecodedShardIndex, ShardingCodecBound},
 };
@@ -15,73 +15,14 @@ use zarrs::storage::{StoreKey, byte_range::ByteRange};
 use std::ops::Range;
 use std::sync::Arc;
 
-pub(super) type IndexCache = quick_cache::sync::Cache<(StoreKey, ChunkShape), Arc<ShardIndex>>;
-
-// The index cache belongs to one read-only store on CodecPipelineImpl.
-pub(super) struct ShardIndex {
-    offsets: DecodedShardIndex,
-    payload: Range<u64>,
-}
-
-impl ShardIndex {
-    fn subchunk_range(
-        &self,
-        coord: &[u64],
-        encoded: &BytesRepresentation,
-    ) -> Result<Option<Range<u64>>> {
-        let Some(range) = self.offsets.subchunk_byte_range(coord)? else {
-            return Ok(None);
-        };
-        let bounds = range
-            .checked_range(self.payload.end)
-            .filter(|r| r.start >= self.payload.start)
-            .ok_or("subchunk outside shard payload")?;
-        if let BytesRepresentation::FixedSize(expected) = encoded
-            && bounds.end - bounds.start != *expected
-        {
-            return Err("invalid encoded inner chunk size".into());
-        }
-        Ok(Some(bounds))
-    }
-}
+pub(super) type IndexCache =
+    quick_cache::sync::Cache<(StoreKey, ChunkShape), Arc<DecodedShardIndex>>;
 
 pub(super) fn sharding_codec(codec: &super::CodecChainBound) -> Option<&ShardingCodecBound> {
     if !codec.array_to_array_codecs().is_empty() || !codec.bytes_to_bytes_codecs().is_empty() {
         return None;
     }
     codec.array_to_bytes_codec().as_any().downcast_ref()
-}
-
-fn decode_index<'a>(
-    block: ReadBlock<'a>,
-    whole: bool,
-    index_range: ByteRange,
-    shard: &ShardingCodecBound,
-    shape: &ChunkShape,
-    options: zarrs::array::CodecOptions,
-    resources: &ComputeResources,
-) -> Result<(ShardIndex, Option<ReadBlock<'a>>)> {
-    let data = if whole {
-        index_range
-            .checked_range_usize(block.bytes.len())
-            .ok_or("truncated shard")?
-    } else {
-        0..block.bytes.len()
-    };
-    let payload = match index_range {
-        ByteRange::Suffix(n) => {
-            0..block
-                .size
-                .and_then(|size| size.checked_sub(n))
-                .ok_or("missing or truncated shard")?
-        }
-        ByteRange::FromStart(0, Some(n)) => n..block.size.unwrap_or(u64::MAX),
-        ByteRange::FromStart(..) => return Err("invalid index range".into()),
-    };
-    // Keep the reservation with the backing allocation even when another
-    // request fails and this future is dropped before decoding finishes.
-    let offsets = shard.decode_index_bytes(shape, &block.bytes[data], &options, resources)?;
-    Ok((ShardIndex { offsets, payload }, whole.then_some(block)))
 }
 
 impl Group {
@@ -153,15 +94,18 @@ impl Group {
             let resources = self.compute.clone();
             let shard = shard.clone();
             let (index, whole_block) = run_on_worker(session.decode, move || {
-                decode_index(
-                    block,
-                    whole,
-                    index_range,
-                    &shard,
-                    &shape,
-                    options,
-                    &resources,
-                )
+                // Keep the reservation with the backing allocation until decoding finishes.
+                let bytes = if whole {
+                    let range = index_range
+                        .checked_range_usize(block.bytes.len())
+                        .ok_or("truncated shard")?;
+                    &block.bytes[range]
+                } else {
+                    &block.bytes[..]
+                };
+                let index =
+                    shard.decode_index_bytes(&shape, bytes, block.size, &options, &resources)?;
+                Ok((index, whole.then_some(block)))
             })
             .await?;
             (&*loaded.insert(index), whole_block)
@@ -176,7 +120,7 @@ impl Group {
         let mut present = Vec::new();
         let mut missing = Vec::new();
         for (coord, unit) in inner {
-            let Some(bounds) = index.subchunk_range(&coord, &encoded_size)? else {
+            let Some(bounds) = index.subchunk_range(&coord, encoded_size)? else {
                 missing.push(unit);
                 continue;
             };

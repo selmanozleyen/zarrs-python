@@ -7,8 +7,8 @@ if test -e zarrs-all || test -e zstores; then
     echo "Expected a fresh parent directory without zarrs-all or zstores" >&2
     exit 1
 fi
-git clone --single-branch --branch integration/python-direct-read https://github.com/selmanozleyen/zarrs.git zarrs-all
-git -C zarrs-all checkout --detach 1413e28a60f73531063022329012ba8bb7f839c4
+git clone --single-branch --branch integration/consolidate-index "${ZARRS_SOURCE:?set ZARRS_SOURCE to the local zarrs repository}" zarrs-all
+git -C zarrs-all checkout --detach f318f06facf443a124cdc4eecae6e7fc9f4ce7c2
 mkdir zstores
 cd zstores
 fetch_crate() {
