@@ -254,14 +254,14 @@ impl<'env> Destination<'env> {
         self.parts.iter().all(Projection::is_slice)
     }
     fn separate_windows(&self) -> bool {
-        self.parts.len() > 1 && self.slices_only()
+        self.parts.len() > 1 && self.parts.iter().all(Projection::independent_window)
     }
     pub(super) fn needs_full_chunk(&self, local_raw: bool) -> bool {
         if local_raw && !self.separate_windows() {
             return Projection::raw_read_window(&self.parts) == self.parts[0].inner;
         }
         // Encoded and remote indexed reads keep fetching whole inner chunks.
-        !self.slices_only() || self.parts.iter().all(Projection::is_whole_slice)
+        (!local_raw && !self.slices_only()) || self.parts.iter().all(Projection::is_whole_slice)
     }
     pub(super) fn split_sparse_indices(&mut self, inner: &ChunkShape, min_avg_gap: u64) {
         if let [part] = self.parts.as_slice()
@@ -359,7 +359,7 @@ impl<'env> Destination<'env> {
         }
     }
 
-    // A raw slice can have its own range. Indexed destinations share a single window.
+    // Slices and planned source runs own windows. Unsplit vectors share a window.
     pub(super) fn raw_read_windows(
         self,
     ) -> impl ExactSizeIterator<Item = Result<(std::ops::Range<u64>, Self)>> {
@@ -386,6 +386,7 @@ impl<'env> Destination<'env> {
             let range = start..start + window.num_elements() * size;
             for part in &mut dest.parts {
                 part.inner = window.clone();
+                part.resolve_output();
             }
             Ok((range, dest))
         })

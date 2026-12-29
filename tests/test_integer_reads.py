@@ -536,3 +536,47 @@ def test_output_view_must_alias_original(tmp_path):
     with pytest.raises(ValueError, match="share the contiguous output"):
         a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index([item], out)
     assert (out == -1).all()
+
+
+@pytest.mark.parametrize("compressors", [None, [zarr.codecs.ZstdCodec()]])
+@pytest.mark.parametrize("tiles", [False, True])
+def test_source_runs_keep_mapping_positions(tmp_path, compressors, tiles):
+    from zarrs._internal import ChunkItem
+
+    data = np.arange(64 * 2048, dtype=np.int32).reshape(64, 2048)
+    data[8:16, 1024:] = -1
+    zarr.create_array(
+        tmp_path,
+        data=data,
+        chunks=(8, 1024) if tiles else data.shape,
+        shards=data.shape if tiles else None,
+        compressors=compressors,
+        fill_value=-1,
+    )
+    a = zarr.open_array(tmp_path, mode="r")
+    read = a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index
+    for rows in ([2, 3, 28, 29], [7, 8, 9, 60, 61], [2, 2, 61], [29, 28, 3, 2]):
+        src = np.array(rows)
+        dest = np.arange(len(src))
+        for pos in (dest, dest[::-1], np.roll(dest, 1), np.argsort(dest % 2)):
+            out = np.empty((len(src), data.shape[1]), dtype=data.dtype)
+            item = ChunkItem(
+                "c/0/0", [src, slice(None)], data.shape, [pos, slice(None)], out.shape
+            )
+            read([item], out, (0, 4096))
+            np.testing.assert_array_equal(out[pos], data[src])
+
+    # The second source run starts at position two, relative to a nonzero origin.
+    out = np.empty((6, data.shape[1]), dtype=data.dtype)
+    items = [
+        ChunkItem(
+            "c/0/0",
+            [np.array(rows), slice(None)],
+            data.shape,
+            [target, slice(None)],
+            out.shape,
+        )
+        for rows, target in [([2, 3], slice(0, 2)), ([7, 8, 60, 61], slice(2, 6))]
+    ]
+    read(items, out, (0, 4096))
+    np.testing.assert_array_equal(out, data[[2, 3, 7, 8, 60, 61]])

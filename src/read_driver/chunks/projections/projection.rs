@@ -15,7 +15,15 @@ pub(super) struct Projection {
     pub(super) source: ArraySubset,
     pub(super) output: ArraySubset,
     pub(super) inner: ArraySubset,
-    indexed: Option<(Arc<Indexed>, OrthogonalIndex)>,
+    indexed: Option<(Arc<Indexed>, Rows)>,
+}
+
+// Both variants refer to the original mapping. Only a source run owns
+// an independent raw window. A vector can span the very same positions.
+#[derive(Debug)]
+enum Rows {
+    Vector(OrthogonalIndex),
+    Run(std::ops::Range<u64>),
 }
 
 // These are positions in the validated Rust vector, including after splitting.
@@ -25,6 +33,10 @@ fn row_position(p: u64) -> usize {
 
 impl Indexed {
     fn output_position(&self, output: &ArraySubset, p: usize) -> u64 {
+        if self.reverse {
+            // The complete reverse permutation was verified by indexed_axis.
+            return output.start()[self.axis] + (output.shape()[self.axis] - 1 - p as u64);
+        }
         self.positions
             .as_ref()
             .map_or_else(|| output.start()[self.axis] + p as u64, |v| v[p])
@@ -43,16 +55,18 @@ impl Projection {
             output,
             indexed: index.map(|index| {
                 let rows = OrthogonalIndex::Range(0..index.indices.len() as u64);
-                (index, rows)
+                (index, Rows::Vector(rows))
             }),
             inner,
         }
     }
 
-    fn row_positions(rows: &OrthogonalIndex) -> impl ExactSizeIterator<Item = usize> + Clone + '_ {
+    fn row_positions(rows: &Rows) -> impl ExactSizeIterator<Item = usize> + Clone + '_ {
         match rows {
-            OrthogonalIndex::Range(r) => Either::Left(row_position(r.start)..row_position(r.end)),
-            OrthogonalIndex::Indices(positions) => {
+            Rows::Run(r) | Rows::Vector(OrthogonalIndex::Range(r)) => {
+                Either::Left(row_position(r.start)..row_position(r.end))
+            }
+            Rows::Vector(OrthogonalIndex::Indices(positions)) => {
                 Either::Right(positions.iter().map(row_position))
             }
         }
@@ -67,14 +81,29 @@ impl Projection {
         let touched = grid
             .chunks_in_array_subset(&self.source)?
             .ok_or("invalid shard selection")?;
-        let Some((index, _)) = &self.indexed else {
+        let Some((index, Rows::Vector(_))) = &self.indexed else {
             for coord in touched.indices() {
                 let inner = grid.subset(&coord)?.ok_or("invalid inner chunk")?;
                 let source = inner.overlap(&self.source)?;
                 let output = source
                     .relative_to(self.source.start())?
                     .offset(self.output.start())?;
-                add(coord, Self::new(None, inner, source, output));
+                let mut part = Self::new(None, inner, source, output);
+                if let Some((index, Rows::Run(rows))) = &self.indexed {
+                    let axis = index.axis;
+                    let delta = part.source.start()[axis] - self.source.start()[axis];
+                    let start = rows.start.checked_add(delta).ok_or("invalid run start")?;
+                    let end = start
+                        .checked_add(part.source.shape()[axis])
+                        .filter(|&end| end <= rows.end)
+                        .ok_or("invalid run end")?;
+                    // Only the sliced axes have new output origins.
+                    let mut ranges = part.output.to_ranges();
+                    ranges[axis] = self.output.to_ranges()[axis].clone();
+                    part.output = ArraySubset::new_with_ranges(&ranges);
+                    part.indexed = Some((Arc::clone(index), Rows::Run(start..end)));
+                }
+                add(coord, part);
             }
             return Ok(());
         };
@@ -95,7 +124,7 @@ impl Projection {
                     coord,
                     Self {
                         inner,
-                        indexed: Some((Arc::clone(index), rows.clone())),
+                        indexed: Some((Arc::clone(index), Rows::Vector(rows.clone()))),
                         source: self.source.clone(),
                         output: self.output.clone(),
                     },
@@ -107,6 +136,29 @@ impl Projection {
 
     pub(super) fn is_slice(&self) -> bool {
         self.indexed.is_none()
+    }
+
+    pub(super) fn independent_window(&self) -> bool {
+        !matches!(self.indexed, Some((_, Rows::Vector(_))))
+    }
+
+    // Only after choosing the byte window can a run become a plain slice.
+    pub(super) fn resolve_output(&mut self) {
+        let Some((index, Rows::Run(rows))) = &self.indexed else {
+            return;
+        };
+        let first = index.output_position(&self.output, row_position(rows.start));
+        if (index.reverse || index.positions.is_some())
+            && !rows.clone().enumerate().all(|(i, p)| {
+                index.output_position(&self.output, row_position(p)) == first + i as u64
+            })
+        {
+            return;
+        }
+        let mut ranges = self.output.to_ranges();
+        ranges[index.axis] = first..first + (rows.end - rows.start);
+        self.output = ArraySubset::new_with_ranges(&ranges);
+        self.indexed = None;
     }
 
     // Slice a contiguous interval on one axis. Source coordinates are absolute
@@ -139,8 +191,7 @@ impl Projection {
         let (index, _) = self.indexed.as_ref()?;
         let axis = index.axis;
         let shape = self.source.shape();
-        if index.positions.is_some()
-            || shape[..axis].iter().any(|&n| n != 1)
+        if shape[..axis].iter().any(|&n| n != 1)
             || shape[axis + 1..] != self.inner.shape()[axis + 1..]
         {
             return None;
@@ -149,25 +200,24 @@ impl Projection {
         let count = indices.len() as u64;
         let gap_elements = (index.bounds.end - index.bounds.start).checked_sub(count)?;
         // Each trailing tile gets a projection. Measure the holes in one tile.
-        let stride = inner[axis + 1..].iter().product::<u64>() * size as u64;
+        let stride = inner[axis + 1..]
+            .iter()
+            .try_fold(size as u64, |n, &d| n.checked_mul(d))?;
         let skipped_bytes = gap_elements.checked_mul(stride)?;
         // Bound descriptor overhead even when the split threshold is zero.
         let descriptor_size = size_of::<Self>() as u64;
         if count < 2 || skipped_bytes <= descriptor_size.saturating_mul(count - 1) {
             return None;
         }
-        // Only a discontinuity creates another slice. Count actual gaps
-        // while checking strict order, before allocating any slices.
-        let mut gaps = 0;
-        for pair in indices.windows(2) {
-            let distance = pair[1].checked_sub(pair[0])?;
-            if distance == 0 {
+        // At most count - 1 boundaries. Equality still needs the exact count.
+        if skipped_bytes <= min_avg_gap.saturating_mul(count - 1) {
+            let breaks = indices
+                .windows(2)
+                .filter(|p| p[1].checked_sub(p[0]) != Some(1))
+                .count() as u64;
+            if skipped_bytes <= min_avg_gap.saturating_mul(breaks) {
                 return None;
             }
-            gaps += u64::from(distance > 1);
-        }
-        if skipped_bytes <= min_avg_gap.saturating_mul(gaps) {
-            return None;
         }
         let mut position = 0;
         Some(
@@ -175,7 +225,14 @@ impl Projection {
                 .chunk_by(|a, b| *b == *a + 1)
                 .map(|run| {
                     let len = run.len() as u64;
-                    let part = self.interval(axis, run[0], position, len);
+                    let mut ranges = self.source.to_ranges();
+                    ranges[axis] = run[0]..run[0] + len;
+                    let part = Self {
+                        source: ArraySubset::new_with_ranges(&ranges),
+                        inner: self.inner.clone(),
+                        output: self.output.clone(),
+                        indexed: Some((Arc::clone(index), Rows::Run(position..position + len))),
+                    };
                     position += len;
                     part
                 })
@@ -247,7 +304,7 @@ impl Projection {
                 return origin..end;
             }
             let bounds = |part: &Self| {
-                if let Some((index, rows)) = &part.indexed
+                if let Some((index, rows @ Rows::Vector(_))) = &part.indexed
                     && index.axis == axis
                 {
                     let rows = Self::row_positions(rows);
@@ -358,18 +415,26 @@ impl Projection {
             && width == size
             && points.shape()[axis + 1..].iter().all(|&n| n == 1)
             && index.positions.is_none()
-            && let OrthogonalIndex::Range(rows) = rows
+            && let Rows::Vector(OrthogonalIndex::Range(rows)) | Rows::Run(rows) = rows
         {
             let start = self.output.start()[axis];
-            output_ranges[axis] = start + rows.start..start + rows.end;
+            output_ranges[axis] = if index.reverse {
+                let end = start + self.output.shape()[axis];
+                end - rows.end..end - rows.start
+            } else {
+                start + rows.start..start + rows.end
+            };
             let subset = ArraySubset::new_with_ranges(&output_ranges);
             let mut view = out.view(subset)?;
             let indices = &index.indices[row_position(rows.start)..row_position(rows.end)];
             let base = inner.start()[axis];
             let positions = |offset: u64| {
-                indices
-                    .iter()
-                    .map(move |&i| offset + (i - base) * src_stride)
+                let values = if index.reverse {
+                    Either::Left(indices.iter().rev())
+                } else {
+                    Either::Right(indices.iter())
+                };
+                values.map(move |&i| offset + (i - base) * src_stride)
             };
             return match src.iter().exactly_one() {
                 Ok(offset) => view.gather_elements_from_slice(positions(offset), bytes),
@@ -455,6 +520,7 @@ mod tests {
             axis: 0,
             indices: Arc::new(vec![6, 1, 5, 6]),
             bounds: 1..7,
+            reverse: false,
             positions: None,
         };
         let full = ArraySubset::new_with_shape(vec![8, 8]);
@@ -500,6 +566,7 @@ mod tests {
                 axis: 1,
                 bounds: *values.iter().min().unwrap()..*values.iter().max().unwrap() + 1,
                 indices: Arc::new(values),
+                reverse: false,
                 positions,
             };
             Projection::new(
@@ -513,7 +580,10 @@ mod tests {
         let full = &[4, 100, 1024];
         // The same outer rows span just one element in each column tile.
         assert!(part.sparse_slices(&[4, 100, 1], 4, 0).is_none());
-        let runs = part.sparse_slices(full, 4, 0).unwrap();
+        let mut runs = part.sparse_slices(full, 4, 0).unwrap();
+        for part in &mut runs {
+            part.resolve_output();
+        }
         assert_eq!(runs.len(), 2);
         assert!(runs.iter().all(Projection::is_slice));
         assert_eq!(runs[0].source.to_ranges(), [2..3, 2..4, 0..1024]);
@@ -545,12 +615,12 @@ mod tests {
         assert!(uneven.sparse_slices(full, 4, 65536).is_none());
         assert_eq!(uneven.sparse_slices(full, 4, 65535).unwrap().len(), 3);
         for v in [vec![2, 2, 80], vec![2, 80, 3]] {
-            assert!(project(v, None).sparse_slices(full, 4, 0).is_none());
+            assert_eq!(project(v, None).sparse_slices(full, 4, 0).unwrap().len(), 3);
         }
         assert!(
             project(vec![2, 3, 80], Some(vec![0, 2, 1]))
                 .sparse_slices(full, 4, 0)
-                .is_none()
+                .is_some()
         );
     }
 }

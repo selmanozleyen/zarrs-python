@@ -11,7 +11,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use zarrs::{array::ArraySubset, storage::StoreKey};
 
 use crate::utils::PyErrExt;
-use itertools::{Either, process_results};
+use itertools::process_results;
 use std::sync::Arc;
 
 fn to_nonzero_u64_vec(v: Vec<u64>) -> PyResult<Vec<NonZeroU64>> {
@@ -38,6 +38,7 @@ pub(crate) struct Indexed {
     pub axis: usize,
     pub indices: Arc<Vec<u64>>,
     pub bounds: std::ops::Range<u64>,
+    pub reverse: bool,
     pub positions: Option<Vec<u64>>,
 }
 
@@ -169,11 +170,6 @@ fn indexed_axis(
     let positions = positions.map(|v| v.as_array().iter().map(coordinate).collect::<Vec<_>>());
     let view = indices.as_array();
     let values = view.iter().map(coordinate);
-    let values = if reverse {
-        Either::Left(values.rev())
-    } else {
-        Either::Right(values)
-    };
     let (mut first, mut last) = (limit, 0);
     let indices = values
         .inspect(|&i| {
@@ -196,6 +192,7 @@ fn indexed_axis(
         axis,
         indices: Arc::new(indices),
         bounds: first..last + 1,
+        reverse,
         positions,
     })
 }
