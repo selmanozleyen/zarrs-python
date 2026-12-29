@@ -273,7 +273,41 @@ impl<'env> Destination<'env> {
     }
 
     pub(super) fn should_split_slice_at_gaps(&self, max_gap: u64) -> bool {
-        matches!(self.parts.as_slice(), [part] if part.is_slice() && part.should_split_slice_at_gaps(self.out.size,max_gap))
+        matches!(self.parts.as_slice(), [part] if part.is_slice() && part.gap_split_axis(self.out.size, max_gap).is_some())
+    }
+
+    // Only the in-flight requests need output projections. Keep the trailing
+    // axes intact, including small gaps within a plane.
+    pub(super) fn split_slice_windows(
+        self,
+        max_gap: u64,
+    ) -> impl Iterator<Item = Result<(std::ops::Range<u64>, Self)>> {
+        let part = &self.parts[0];
+        let prefix = part
+            .gap_split_axis(self.out.size, max_gap)
+            .map_or(0, |axis| axis + 1);
+        let starts = ArraySubset::new_with_shape(&part.source.shape()[..prefix]).indices();
+        starts.into_iter().flat_map(move |offset| {
+            let part = &self.parts[0];
+            let cut = |subset: &ArraySubset| {
+                ArraySubset::from(subset.start().iter().enumerate().map(|(i, &start)| {
+                    let at = start + offset.get(i).copied().unwrap_or(0);
+                    let len = if i < prefix { 1 } else { subset.shape()[i] };
+                    at..at + len
+                }))
+            };
+            let slice = Projection::new(
+                None,
+                part.inner.clone(),
+                cut(&part.source),
+                cut(&part.output),
+            );
+            Self {
+                out: self.out,
+                parts: vec![slice],
+            }
+            .raw_read_windows()
+        })
     }
 
     pub(super) fn selected_bytes(&self) -> usize {

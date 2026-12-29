@@ -114,7 +114,7 @@ with zarr.config.set({"codec_pipeline.local_max_coalesced_bytes": None}):
     a = zarr.open_array(path, mode="r")
 ```
 
-Remote stores use the array settings. When a caller supplies no coalescing settings, the driver uses 1 MiB for both the ordinary gap and the merged size. To use only the ordinary gap for local partial raw windows, set `codec_pipeline.local_uncompressed_partial_max_gap_bytes` to `None`.
+Remote stores with range support use the array's `sharding_coalesce_max_gap_bytes` for uncompressed slices, including slices inside shards. The driver splits a window where the gap exceeds that limit. For example, `a[:, :1]` on a 64 × 4,194,304 byte array with 4 MiB rows and a 1 MiB gap limit requests 64 individual bytes. Nearby rows can share a request. Compressed reads still fetch whole encoded chunks. Callers without array coalescing settings get 1 MiB for both the gap and the merged size.
 
 ### Writes
 

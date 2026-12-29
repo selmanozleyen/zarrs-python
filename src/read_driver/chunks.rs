@@ -118,8 +118,13 @@ impl ChunkReader {
                 selection.partition_slice_across_readers(session.driver.readers);
             }
             let direct = selection.slices_only();
+            let split_remote = matches!(session.source, super::ReadSource::Async(..))
+                && selection.should_split_slice_at_gaps(session.coalescing.0);
             let mut windows = selection.raw_read_windows();
-            if windows.len() > 1 || (session.read_into_storage().is_some() && direct) {
+            if windows.len() > 1
+                || split_remote
+                || (session.read_into_storage().is_some() && direct)
+            {
                 let parts = windows.collect::<Result<Vec<_>>>()?;
                 return shards::Group {
                     reader: self.clone(),

@@ -183,18 +183,26 @@ impl Projection {
         )
     }
 
-    pub(super) fn should_split_slice_at_gaps(&self, size: usize, max_gap: u64) -> bool {
-        let shape = self.source.shape();
-        let Some(axis) = shape.iter().position(|&n| n > 1) else {
-            return false;
-        };
-        let gap_elements = self.inner.shape()[axis + 1..]
+    // Work outwards in C order. Once a gap exceeds the limit, all outer
+    // transitions are at least as large. Keep the smaller inner gaps together.
+    pub(super) fn gap_split_axis(&self, size: usize, max_gap: u64) -> Option<usize> {
+        let mut stride = size as u64;
+        let mut gap = 0;
+        for (axis, (&width, &selected)) in self
+            .inner
+            .shape()
             .iter()
-            .zip(&shape[axis + 1..])
-            .fold(0u64, |n, (&width, &selected)| {
-                n * width + (width - selected)
-            });
-        gap_elements * size as u64 > max_gap
+            .zip(self.source.shape())
+            .enumerate()
+            .rev()
+        {
+            if selected > 1 && gap > max_gap {
+                return Some(axis);
+            }
+            gap += (width - selected) * stride;
+            stride *= width;
+        }
+        None
     }
 
     pub(super) fn partition_across_readers(&self, readers: usize) -> Option<Vec<Self>> {
@@ -417,12 +425,26 @@ mod tests {
             )
         };
         let wide = make(1 << 20);
-        assert!(wide.should_split_slice_at_gaps(1, 16384));
+        assert_eq!(wide.gap_split_axis(1, 16384), Some(0));
         let ordinary = make(2048);
         let gap = 2047 * 4;
-        assert!(!ordinary.should_split_slice_at_gaps(4, gap));
-        assert!(ordinary.should_split_slice_at_gaps(4, gap - 1));
+        assert_eq!(ordinary.gap_split_axis(4, gap), None);
+        assert_eq!(ordinary.gap_split_axis(4, gap - 1), Some(0));
         assert_eq!(ordinary.partition_across_readers(8).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn small_row_gaps_stay_together_within_separated_planes() {
+        let part = Projection::new(
+            None,
+            ArraySubset::new_with_shape([4, 17, 8]),
+            ArraySubset::new_with_ranges(&[0..4, 3..5, 2..3]),
+            ArraySubset::new_with_shape([4, 2, 1]),
+        );
+        // Seven skipped elements between rows and 127 between planes.
+        assert_eq!(part.gap_split_axis(4, 27), Some(1));
+        assert_eq!(part.gap_split_axis(4, 28), Some(0));
+        assert_eq!(part.gap_split_axis(4, 508), None);
     }
 
     #[test]

@@ -250,7 +250,7 @@ impl Group {
         self,
         session: ReadSession<'_, 'env>,
         key: StoreKey,
-        present: Vec<(Range<u64>, Destination<'env>)>,
+        mut present: Vec<(Range<u64>, Destination<'env>)>,
         raw_object_size: Option<u64>,
         raw: bool,
     ) -> Result<()> {
@@ -265,6 +265,12 @@ impl Group {
         } else {
             None
         };
+        // The array gap applies to remote slices before widening a raw read.
+        // Leave ordinary ranges together for cross-chunk coalescing.
+        let mut wide = Vec::new();
+        if raw && matches!(session.source, ReadSource::Async(..)) {
+            wide.extend(present.extract_if(.., |(_, dest)| dest.should_split_slice_at_gaps(gap)));
+        }
         let mut reads = coalesce_byte_ranges(present, gap, limit, partial);
         // A direct read needs no per-range handoff to a decoder. When the
         // request fits the budget, dispatch the independent reads together.
@@ -307,8 +313,18 @@ impl Group {
             .await;
         }
         let reads = interleave_reads(reads, session.driver.readers);
+        let split = wide.into_iter().flat_map(|(window, dest)| {
+            dest.split_slice_windows(gap).map(move |part| {
+                let (local, dest) = part?;
+                let range = window.start + local.start..window.start + local.end;
+                Ok(Read {
+                    range: range.clone(),
+                    parts: vec![(range, dest)],
+                })
+            })
+        });
         let group = Arc::new(self);
-        stream::iter(reads.map(Ok))
+        stream::iter(reads.map(Ok).chain(split))
             .try_for_each_concurrent(session.max_in_flight(), |Read { range, parts }| {
                 let request = ByteRange::new(range.clone());
                 let key = &key;

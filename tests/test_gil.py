@@ -87,3 +87,31 @@ def test_remote_raw_ranges_ignore_local_gap(
         np.testing.assert_array_equal(a[:, :1], data[:, :1])
     # Four index entries plus checksum, then two bytes separated by a seven-byte gap.
     assert lengths == [4 * 16 + 4, 9]
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.filterwarnings("ignore:Successfully reconstructed a store:RuntimeWarning")
+def test_remote_wide_column(
+    served_dir: tuple[Path, str, list[int]], *, sharded: bool
+) -> None:
+    path, url, lengths = served_dir
+    width = (1 << 20) + 2
+    data = np.arange(4 * width, dtype="u1").reshape(4, width)
+    zarr.create_array(
+        path,
+        data=data,
+        chunks=(2 if sharded else 4, width),
+        shards=data.shape if sharded else None,
+        compressors=None,
+    )
+    store = HTTPStore.from_url(url, client_options={"allow_http": True})
+    with zarr.config.set(
+        {
+            "codec_pipeline.strict": True,
+            "codec_pipeline.local_uncompressed_partial_max_gap_bytes": None,
+        }
+    ):
+        a = zarr.open_array(ObjectStore(store, read_only=True), mode="r")
+        np.testing.assert_array_equal(a[:, 1:2], data[:, 1:2])
+    index = [2 * 16 + 4] if sharded else []
+    assert lengths == index + [1] * 4
