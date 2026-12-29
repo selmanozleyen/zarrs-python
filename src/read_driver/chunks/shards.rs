@@ -42,15 +42,22 @@ impl Group {
         let split = || selection.split_by_subchunk(&grid, &self.shape);
         let partial = session.source.supports_get_partial();
         let direct = raw && session.read_into_storage().is_some();
-        // For full slice coverage, fetch tiled shards in one request. Strips
-        // spanning all trailing axes can be read independently by offset.
-        let strips = direct && self.shape.iter().skip(1).eq(shape.iter().skip(1));
+        // A contiguous source tile spans every trailing dimension after
+        // its first non-singleton axis, regardless of the output layout.
+        let contiguous_tiles = direct
+            && self
+                .shape
+                .iter()
+                .zip(&shape)
+                .skip_while(|(n, _)| n.get() == 1)
+                .skip(1)
+                .all(|(n, extent)| n == extent);
         // Delay expansion until the first fetch confirms the shard exists.
         // Batches and vectors can require grouping to establish coverage.
         let mut planned = None;
         let whole = if !partial {
             true
-        } else if let Some(whole) = selection.whole_shard_for_slice(strips) {
+        } else if let Some(whole) = selection.whole_shard_for_slice(contiguous_tiles) {
             whole
         } else {
             let inner = split()?;
@@ -59,7 +66,7 @@ impl Group {
             }
             let local_raw = raw && matches!(session.source, ReadSource::Sync(..));
             let whole = inner.len() as u64 == grid.grid_shape().iter().product::<u64>()
-                && !(strips && inner.values().all(Destination::slices_only))
+                && !(contiguous_tiles && inner.values().all(Destination::slices_only))
                 && inner.values().all(|unit| unit.needs_full_chunk(local_raw));
             planned = Some(inner);
             whole

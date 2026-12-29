@@ -258,7 +258,10 @@ impl<'env> Destination<'env> {
     }
 
     pub(super) fn stride(&self) -> Option<u64> {
-        self.parts[0].stride
+        match self.parts.as_slice() {
+            [part] => part.stride,
+            _ => None,
+        }
     }
 
     pub(super) fn ordered_rows(&self) -> bool {
@@ -369,7 +372,7 @@ impl<'env> Destination<'env> {
     ) -> impl Iterator<Item = Result<(std::ops::Range<u64>, Self)>> + '_ {
         use itertools::Either;
         let part = &self.parts[0];
-        if let Some(stride) = part.stride
+        if let Some(stride) = self.stride()
             && (part.useful_split()
                 || part.inner.shape()[part.index_axis()] > (ahead as u64 / stride).max(1))
         {
@@ -493,15 +496,18 @@ impl<'env> Destination<'env> {
         if !local {
             return false;
         }
-        if self.parts.iter().any(|p| p.stride.is_some()) {
-            return true;
+        let bounds = Projection::raw_read_window(&self.parts).num_elements();
+        let mut total = 0u64;
+        for part in self.parts.iter().filter(|p| p.stride.is_none()) {
+            let window = Projection::raw_read_window(std::slice::from_ref(part));
+            // A dense request covering the bounds already supplies every
+            // sparse consumer, even across planning batches.
+            if window.num_elements() == bounds {
+                return false;
+            }
+            total = total.saturating_add(window.num_elements());
         }
-        let total = self
-            .parts
-            .iter()
-            .map(|p| Projection::raw_read_window(std::slice::from_ref(p)).num_elements())
-            .fold(0u64, u64::saturating_add);
-        total < Projection::raw_read_window(&self.parts).num_elements()
+        total < bounds
     }
 
     pub(super) fn raw_read_windows(
