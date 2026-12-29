@@ -6,9 +6,16 @@ import zarr
 
 
 @pytest.mark.parametrize("sharded", [False, True])
-def test_sparse_raw_rows_in_request_order(tmp_path, sharded):
+@pytest.mark.parametrize("merge_limit", [1 << 20, 3])
+def test_sparse_raw_rows_in_request_order(tmp_path, sharded, merge_limit):
     data = np.arange(2_000_000, dtype=np.uint16).reshape(-1, 2)
-    with zarr.config.set({"codec_pipeline.strict": True}):
+    # At a 3-byte cap, even one 4-byte row is oversized. Repeats share its buffer.
+    with zarr.config.set(
+        {
+            "codec_pipeline.strict": True,
+            "codec_pipeline.local_max_coalesced_bytes": merge_limit,
+        }
+    ):
         a = zarr.create_array(
             tmp_path,
             data=data,
