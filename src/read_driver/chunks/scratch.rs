@@ -29,12 +29,17 @@ impl DecodeScratch {
             return Vec::with_capacity(len);
         }
         // Allocation, decoding and nested codec calls happen outside the lock.
-        let mut buffer = self
-            .idle
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .pop()
-            .unwrap_or_default();
+        let mut buffer = {
+            let mut idle = self.idle.lock().unwrap_or_else(|err| err.into_inner());
+            // Prefer the smallest fit so an inner chunk leaves larger buffers available.
+            let fit = (0..idle.len())
+                .filter(|&i| idle[i].capacity() >= len)
+                .min_by_key(|&i| idle[i].capacity());
+            match fit {
+                Some(i) => idle.swap_remove(i),
+                None => idle.pop().unwrap_or_default(),
+            }
+        };
         buffer.reserve_exact(len);
         buffer
     }
@@ -80,6 +85,21 @@ mod tests {
         let weak = Arc::downgrade(&cache);
         drop((cache, other));
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn mixed_sizes_reuse_fitting_buffers_in_either_order() {
+        let cache = DecodeScratch::shared(72);
+        let large = cache.take(64);
+        let small = cache.take(8);
+        let pointer = large.as_ptr();
+        cache.recycle(large);
+        cache.recycle(small);
+        let large = cache.take(64);
+        assert_eq!(large.as_ptr(), pointer);
+        cache.recycle(large);
+        assert_eq!(cache.take(8).capacity(), 8);
+        assert_eq!(cache.take(64).as_ptr(), pointer);
     }
 
     #[test]
