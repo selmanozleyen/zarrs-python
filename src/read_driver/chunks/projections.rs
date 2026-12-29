@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, mem::MaybeUninit};
 use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::array::{
     ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayIndices, ArraySubset, ChunkShape,
-    CodecChainBound, chunk_grid::RegularBoundedChunkGrid,
+    CodecChainBound,
 };
 use zarrs::storage::StoreKey;
 
@@ -166,9 +166,7 @@ impl ChunkReader {
             {
                 continue;
             }
-            let inner =
-                ArraySubset::new_with_shape(bytemuck::must_cast_slice::<_, u64>(&item.shape));
-            let part = Projection::new(item.indexed, inner, item.source, item.output);
+            let part = Projection::new(&item);
             if let Some((key, shape, dest)) = requests.last_mut()
                 && *key == item.key
             {
@@ -191,7 +189,7 @@ impl ChunkReader {
         self.read_chunks(session, requests).await
     }
 }
-impl<'env> Destination<'env> {
+impl Destination<'_> {
     pub(super) fn single_slice_covers_shard(&self) -> Option<bool> {
         match self.parts.as_slice() {
             [part] if part.is_slice() => Some(part.is_whole_slice()),
@@ -203,14 +201,10 @@ impl<'env> Destination<'env> {
         !self.slices_only() || self.parts.iter().all(Projection::is_whole_slice)
     }
 
-    pub(super) fn split_by_subchunk(
-        &self,
-        grid: &RegularBoundedChunkGrid,
-        inner: &ChunkShape,
-    ) -> Result<BTreeMap<ArrayIndices, Self>> {
+    pub(super) fn split_by_subchunk(&self, inner: &ChunkShape) -> BTreeMap<ArrayIndices, Self> {
         let mut groups = BTreeMap::new();
         for part in &self.parts {
-            part.split_by_subchunk(grid, inner, |coord, part| {
+            part.split_by_subchunk(inner, |coord, part| {
                 groups
                     .entry(coord)
                     .or_insert_with(|| Self {
@@ -219,9 +213,9 @@ impl<'env> Destination<'env> {
                     })
                     .parts
                     .push(part);
-            })?;
+            });
         }
-        Ok(groups)
+        groups
     }
     pub(super) fn decode_target(&mut self) -> Result<Option<ArrayBytesTarget<'_>>> {
         let [part] = self.parts.as_slice() else {
@@ -243,7 +237,7 @@ impl<'env> Destination<'env> {
     fn separate_windows(&self) -> bool {
         self.parts.len() > 1 && self.slices_only()
     }
-    pub(super) fn split_sparse_indices(&mut self, inner: &ChunkShape, min_avg_gap: u64) {
+    pub(super) fn split_sparse_rows(&mut self, inner: &ChunkShape, min_avg_gap: u64) {
         if let [part] = self.parts.as_slice()
             && let Some(parts) =
                 part.sparse_slices(bytemuck::must_cast_slice(inner), self.out.size, min_avg_gap)
@@ -266,32 +260,22 @@ impl<'env> Destination<'env> {
         let prefix = part
             .gap_split_axis(self.out.size, max_gap)
             .map_or(0, |axis| axis + 1);
-        let starts = ArraySubset::new_with_shape(&part.source.shape()[..prefix]).indices();
+        let starts = ArraySubset::new_with_shape(&part.shape()[..prefix]).indices();
         starts.into_iter().flat_map(move |offset| {
-            let part = &self.parts[0];
-            let cut = |subset: &ArraySubset| {
-                ArraySubset::from(subset.start().iter().enumerate().map(|(i, &start)| {
-                    let at = start + offset.get(i).copied().unwrap_or(0);
-                    let len = if i < prefix { 1 } else { subset.shape()[i] };
-                    at..at + len
-                }))
-            };
-            let slice = Projection::new(
-                None,
-                part.inner.clone(),
-                cut(&part.source),
-                cut(&part.output),
-            );
             Self {
                 out: self.out,
-                parts: vec![slice],
+                parts: vec![self.parts[0].single_steps(&offset)],
             }
             .raw_read_windows()
         })
     }
 
     pub(super) fn selected_bytes(&self) -> usize {
-        self.parts[0].output.num_elements_usize() * self.out.size
+        self.parts
+            .iter()
+            .map(Projection::num_elements)
+            .sum::<usize>()
+            * self.out.size
     }
 
     pub(super) fn read_runs_into(
@@ -303,11 +287,11 @@ impl<'env> Destination<'env> {
         let part = &self.parts[0];
         let size = self.out.size;
         let runs = part
-            .source
+            .source()
             .relative_to(part.inner.start())?
             .contiguous_linearised_indices(part.inner.shape())?;
         let run_bytes = runs.contiguous_elements_usize() * size;
-        let mut view = self.out.view(part.output.clone())?;
+        let mut view = self.out.view(part.output().ok_or("not a slice")?)?;
         let read_bytes = run_bytes.min(view.contiguous_bytes_len());
         let mut start = 0;
         // SAFETY: disjoint output regions are split into disjoint slices. Each successful
@@ -339,7 +323,7 @@ impl<'env> Destination<'env> {
         }
     }
 
-    // A raw slice can have its own range. Indexed destinations share a single window.
+    // A raw slice can have its own range. Other destinations share a single window.
     pub(super) fn raw_read_windows(
         self,
     ) -> impl ExactSizeIterator<Item = Result<(std::ops::Range<u64>, Self)>> {

@@ -152,3 +152,22 @@ def test_remote_shard_requests(
             np.testing.assert_array_equal(a[:8], data[:8])
             index = [] if cache_size and attempt else [index_bytes]
             assert lengths == [*index, 8]
+
+
+@pytest.mark.parametrize("compressors", [None, "auto"])
+@pytest.mark.filterwarnings("ignore:Successfully reconstructed a store:RuntimeWarning")
+def test_remote_rows_in_every_chunk_need_one_request(
+    served_dir: tuple[Path, str, list[int]], compressors: str | None
+) -> None:
+    path, url, lengths = served_dir
+    data = np.arange(64, dtype="u1").reshape(16, 4)
+    zarr.create_array(
+        path, data=data, chunks=(4, 4), shards=data.shape, compressors=compressors
+    )
+    store = HTTPStore.from_url(url, client_options={"allow_http": True})
+    with zarr.config.set({"codec_pipeline.strict": True}):
+        a = zarr.open_array(ObjectStore(store, read_only=True), mode="r")
+        for rows in ([0, 5, 9, 13], [13, 0, 1, 9, 5]):
+            lengths.clear()
+            np.testing.assert_array_equal(a.oindex[np.array(rows), :], data[rows])
+            assert len(lengths) == 1

@@ -39,7 +39,7 @@ impl Group {
             bytemuck::must_cast_slice::<_, u64>(&shape).to_vec(),
             self.shape.clone(),
         )?;
-        let split = || selection.split_by_subchunk(&grid, &self.shape);
+        let split = || selection.split_by_subchunk(&self.shape);
         let local = matches!(session.source, ReadSource::Sync(..));
         // A local cache miss should fetch only the index. On remote stores
         // avoid an extra round trip if the request needs the entire shard.
@@ -51,12 +51,17 @@ impl Group {
         } else if let Some(whole) = selection.single_slice_covers_shard() {
             whole
         } else {
-            let inner = split()?;
+            let inner = split();
             if inner.is_empty() {
                 return Ok(());
             }
+            // Encoded inner chunks are fetched completely. The gap limit would
+            // also bridge everything a selection skips in a small raw chunk.
+            let chunk_len = super::chunk_byte_len(&self.shape, self.reader.element_size()?)?;
             let whole = inner.len() as u64 == grid.grid_shape().iter().product::<u64>()
-                && inner.values().all(Destination::needs_full_remote_chunk);
+                && (!raw
+                    || chunk_len as u64 <= session.coalescing.0
+                    || inner.values().all(Destination::needs_full_remote_chunk));
             planned = Some(inner);
             whole
         };
@@ -108,7 +113,7 @@ impl Group {
         };
         let inner = match planned {
             Some(inner) => inner,
-            None => split()?,
+            None => split(),
         };
         let direct = raw && session.read_into_storage().is_some();
         let encoded_size = self.reader.codec.encoded_representation(&self.shape)?;
@@ -315,8 +320,8 @@ impl Group {
             usize::MAX
         };
         let session = ReadSession { jobs, ..session };
-        // Copying whole raw chunks moves as many bytes as reading them.
-        let chunk_len = super::chunk_byte_len(&self.shape, self.reader.element_size()?)? as u64;
+        // Copying every byte of a raw chunk costs as much as reading it.
+        let chunk_len = super::chunk_byte_len(&self.shape, self.reader.element_size()?)?;
         let reads = interleave_reads(reads, session.driver.readers);
         let split = wide.into_iter().flat_map(|(window, dest)| {
             dest.split_slice_windows(gap).map(move |part| {
@@ -334,7 +339,10 @@ impl Group {
                 let request = ByteRange::new(range.clone());
                 let key = &key;
                 let group = Arc::clone(&group);
-                let on_reader = raw && parts.iter().any(|(r, _)| r.end - r.start != chunk_len);
+                let on_reader = raw
+                    && parts
+                        .iter()
+                        .any(|(_, dest)| dest.selected_bytes() < chunk_len);
                 session.read_and_consume(key, request, 0, on_reader, move |block| {
                     let Some(block) = block else {
                         if raw_object_size.is_none() {

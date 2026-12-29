@@ -97,7 +97,7 @@ impl ChunkReader {
         let partial = raw && session.source.supports_get_partial();
         // Preserve the single-request policy for native async stores.
         if partial && matches!(session.source, super::ReadSource::Sync(..)) {
-            selection.split_sparse_indices(
+            selection.split_sparse_rows(
                 shard.map_or(&shape, |s| s.subchunk_shape()),
                 self.split_min_avg_gap,
             );
@@ -155,8 +155,8 @@ impl ChunkReader {
             (WHOLE, selection)
         };
         let reader = self.clone();
-        // Copying a whole raw chunk moves as many bytes as reading it.
-        let on_reader = raw && range != WHOLE;
+        // Copying every byte of a raw chunk costs as much as reading it.
+        let on_reader = raw && selection.selected_bytes() < estimate;
         session
             .read_and_consume(&key, range, estimate, on_reader, move |block| {
                 let Some(block) = block else {
