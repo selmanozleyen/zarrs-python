@@ -236,7 +236,9 @@ impl CodecPipelineImpl {
         num_threads=None,
         direct_io=false,
         file_handle_cache_size=0,
-        read_workers=None, decode_workers=None, read_ahead_bytes=None, kept_decode_buffer_bytes=None, shard_index_cache_size=0, uncompressed_partial_max_gap_bytes=None,
+        read_workers=None, decode_workers=None,
+        read_ahead_bytes=512 << 20, kept_decode_buffer_bytes=512 << 20,
+        shard_index_cache_size=0, local_uncompressed_partial_max_gap_bytes=None,
         uncompressed_split_min_avg_gap_bytes=65536, local_max_coalesced_bytes=None,
     ))]
     #[new]
@@ -252,14 +254,25 @@ impl CodecPipelineImpl {
         file_handle_cache_size: usize,
         read_workers: Option<usize>,
         decode_workers: Option<usize>,
-        read_ahead_bytes: Option<usize>,
-        kept_decode_buffer_bytes: Option<usize>,
+        read_ahead_bytes: usize,
+        kept_decode_buffer_bytes: usize,
         shard_index_cache_size: usize,
-        uncompressed_partial_max_gap_bytes: Option<u64>,
+        local_uncompressed_partial_max_gap_bytes: Option<u64>,
         uncompressed_split_min_avg_gap_bytes: u64,
         local_max_coalesced_bytes: Option<u64>,
     ) -> PyResult<Self> {
         fork::check_process_id()?;
+        for (name, value) in [
+            ("read_workers", read_workers),
+            ("decode_workers", decode_workers),
+            ("read_ahead_bytes", Some(read_ahead_bytes)),
+        ] {
+            if value == Some(0) {
+                return Err(PyValueError::new_err(format!(
+                    "codec_pipeline.{name} must be positive"
+                )));
+            }
+        }
         store_config.direct_io(direct_io);
         store_config.file_handle_cache_size(file_handle_cache_size);
         let metadata = serde_json::from_str(array_metadata).map_py_err::<PyTypeError>()?;
@@ -313,8 +326,11 @@ impl CodecPipelineImpl {
         let reader = read_driver::ChunkReader::new(
             Arc::clone(&codec_chain),
             codec_options,
-            kept_decode_buffer_bytes.unwrap_or(512 << 20),
-            uncompressed_partial_max_gap_bytes,
+            kept_decode_buffer_bytes,
+            match read_backend {
+                store::ReadBackend::Local(_) => local_uncompressed_partial_max_gap_bytes,
+                store::ReadBackend::Async(_) => None,
+            },
             uncompressed_split_min_avg_gap_bytes,
             if store_config.read_only {
                 shard_index_cache_size

@@ -20,9 +20,17 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
-def served_dir(tmp_path: Path) -> Generator[tuple[Path, str]]:
+def served_dir(tmp_path: Path) -> Generator[tuple[Path, str, list[int]]]:
     """Serve a directory from a thread of this process, so that each response needs the GIL."""
+    lengths = []
+
+    async def record(request: web.Request, response: web.StreamResponse) -> None:
+        if request.method == "GET" and request.path.startswith("/c/"):
+            assert response.content_length is not None
+            lengths.append(response.content_length)
+
     app = web.Application()
+    app.on_response_prepare.append(record)
     app.router.add_static("/", tmp_path)
     runner = web.AppRunner(app)
 
@@ -35,7 +43,7 @@ def served_dir(tmp_path: Path) -> Generator[tuple[Path, str]]:
     thread = Thread(target=loop.run_forever, daemon=True)
     thread.start()
     port = asyncio.run_coroutine_threadsafe(start(), loop).result()
-    yield tmp_path, f"http://127.0.0.1:{port}"
+    yield tmp_path, f"http://127.0.0.1:{port}", lengths
     asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result()
     loop.call_soon_threadsafe(loop.stop)
     thread.join()
@@ -43,8 +51,10 @@ def served_dir(tmp_path: Path) -> Generator[tuple[Path, str]]:
 
 
 @pytest.mark.filterwarnings("ignore:Successfully reconstructed a store:RuntimeWarning")
-def test_partial_shard_read_releases_gil(served_dir: tuple[Path, str]) -> None:
-    path, url = served_dir
+def test_partial_shard_read_releases_gil(
+    served_dir: tuple[Path, str, list[int]],
+) -> None:
+    path, url, _ = served_dir
     data = np.arange(64).reshape(8, 8)
     zarr.create_array(path, data=data, shards=(8, 2), chunks=(1, 1))
 
@@ -57,3 +67,23 @@ def test_partial_shard_read_releases_gil(served_dir: tuple[Path, str]) -> None:
     with zarr.config.set({"codec_pipeline.strict": True}):
         arr = zarr.open_array(ObjectStore(http_store, read_only=True), mode="r")
     np.testing.assert_array_equal(arr[:1], data[:1])
+
+
+@pytest.mark.filterwarnings("ignore:Successfully reconstructed a store:RuntimeWarning")
+def test_remote_raw_ranges_ignore_local_gap(
+    served_dir: tuple[Path, str, list[int]],
+) -> None:
+    path, url, lengths = served_dir
+    data = np.arange(16, dtype="u1").reshape(2, 8)
+    zarr.create_array(path, data=data, shards=(4, 8), chunks=(1, 8), compressors=None)
+    store = HTTPStore.from_url(url, client_options={"allow_http": True})
+    with zarr.config.set(
+        {
+            "codec_pipeline.strict": True,
+            "codec_pipeline.local_uncompressed_partial_max_gap_bytes": 0,
+        }
+    ):
+        a = zarr.open_array(ObjectStore(store, read_only=True), mode="r")
+        np.testing.assert_array_equal(a[:, :1], data[:, :1])
+    # Four index entries plus checksum, then two bytes separated by a seven-byte gap.
+    assert lengths == [4 * 16 + 4, 9]

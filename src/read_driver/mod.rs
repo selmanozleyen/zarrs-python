@@ -90,16 +90,15 @@ impl ReadDriver {
     pub(crate) fn new(
         readers: Option<usize>,
         decoders: Option<usize>,
-        ahead: Option<usize>,
+        ahead: usize,
         reader: ChunkReader,
         threads: usize,
         chunk_maximum: usize,
     ) -> Self {
-        let width = |v: Option<usize>, default| v.filter(|n| *n > 0).unwrap_or(default);
         Self {
-            readers: width(readers, threads.min(chunk_maximum).max(1)),
-            decoders: width(decoders, threads.max(1)),
-            ahead: width(ahead, 512 << 20),
+            readers: readers.unwrap_or(threads.min(chunk_maximum).max(1)),
+            decoders: decoders.unwrap_or(threads.max(1)),
+            ahead,
             reader,
             pools: OnceLock::new(),
         }

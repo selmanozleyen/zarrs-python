@@ -38,10 +38,10 @@ class CodecPipelineImpl:
         file_handle_cache_size: builtins.int = 0,
         read_workers: builtins.int | None = None,
         decode_workers: builtins.int | None = None,
-        read_ahead_bytes: builtins.int | None = None,
-        kept_decode_buffer_bytes: builtins.int | None = None,
+        read_ahead_bytes: builtins.int = 536870912,
+        kept_decode_buffer_bytes: builtins.int = 536870912,
         shard_index_cache_size: builtins.int = 0,
-        uncompressed_partial_max_gap_bytes: builtins.int | None = None,
+        local_uncompressed_partial_max_gap_bytes: builtins.int | None = None,
         uncompressed_split_min_avg_gap_bytes: builtins.int = 65536,
         local_max_coalesced_bytes: builtins.int | None = None,
     ) -> CodecPipelineImpl: ...

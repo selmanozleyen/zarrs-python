@@ -152,7 +152,19 @@ def test_dropped_axis_at_chunk_boundary(tmp_path, key):
     np.testing.assert_array_equal(a[key], data[key])
 
 
-def test_raw_gap_settings_on_open(tmp_path):
+@pytest.mark.parametrize(
+    "setting", ["read_workers", "decode_workers", "read_ahead_bytes"]
+)
+def test_zero_read_limit_raises_on_open(tmp_path, setting):
+    zarr.create_array(tmp_path, shape=(8,), chunks=(4,), dtype="i4")
+    with (
+        zarr.config.set({f"codec_pipeline.{setting}": 0}),
+        pytest.raises(ValueError, match=setting),
+    ):
+        zarr.open_array(tmp_path, mode="r")
+
+
+def test_read_settings_on_open(tmp_path):
     import mmap
     from unittest.mock import patch
 
@@ -160,10 +172,17 @@ def test_raw_gap_settings_on_open(tmp_path):
 
     zarr.create_array(tmp_path, shape=(8,), chunks=(4,), dtype="i4", compressors=None)
     split = "uncompressed_split_min_avg_gap_bytes"
-    merge = "uncompressed_partial_max_gap_bytes"
+    merge = "local_uncompressed_partial_max_gap_bytes"
     cap = "local_max_coalesced_bytes"
     with patch("zarrs.pipeline.CodecPipelineImpl", wraps=CodecPipelineImpl) as init:
         zarr.open_array(tmp_path, mode="r")
+        assert init.call_args.kwargs["read_workers"] is None
+        assert init.call_args.kwargs["decode_workers"] is None
+        assert init.call_args.kwargs["read_ahead_bytes"] == 512 << 20
+        assert init.call_args.kwargs["kept_decode_buffer_bytes"] == 512 << 20
+        with zarr.config.set({"codec_pipeline.kept_decode_buffer_bytes": 0}):
+            zarr.open_array(tmp_path, mode="r")
+        assert init.call_args.kwargs["kept_decode_buffer_bytes"] == 0
         assert init.call_args.kwargs[split] == 65536
         assert init.call_args.kwargs[merge] == mmap.PAGESIZE
         assert init.call_args.kwargs[cap] == 1 << 20
@@ -258,7 +277,7 @@ def test_wide_slices_3d(tmp_path, chunks, sharded):
     )
     with zarr.config.set(
         {
-            "codec_pipeline.uncompressed_partial_max_gap_bytes": 0,
+            "codec_pipeline.local_uncompressed_partial_max_gap_bytes": 0,
             "codec_pipeline.read_ahead_bytes": 8,
             "codec_pipeline.strict": True,
         }

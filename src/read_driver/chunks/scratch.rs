@@ -99,7 +99,8 @@ mod tests {
         assert_eq!(large.as_ptr(), pointer);
         cache.recycle(large);
         assert_eq!(cache.take(8).capacity(), 8);
-        assert_eq!(cache.take(64).as_ptr(), pointer);
+        let reused = cache.take(64);
+        assert_eq!(reused.as_ptr(), pointer);
     }
 
     #[test]

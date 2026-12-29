@@ -8,7 +8,7 @@ if test -e zarrs-all || test -e zstores; then
     exit 1
 fi
 git clone --single-branch --branch plan/accepted-total-scratch "${ZARRS_SOURCE:-https://github.com/selmanozleyen/zarrs.git}" zarrs-all
-git -C zarrs-all checkout --detach d5eb17fab7ff01b858bf7512d46dfd95cb2c2ebd
+git -C zarrs-all checkout --detach b7bef5998cd49b645b46935e8255a20f057fba08
 mkdir zstores
 cd zstores
 fetch_crate() {

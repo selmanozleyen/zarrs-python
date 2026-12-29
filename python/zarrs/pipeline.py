@@ -77,8 +77,8 @@ def get_codec_pipeline_impl(
             uncompressed_split_min_avg_gap_bytes=config.get(
                 "codec_pipeline.uncompressed_split_min_avg_gap_bytes", 64 * 1024
             ),
-            uncompressed_partial_max_gap_bytes=config.get(
-                "codec_pipeline.uncompressed_partial_max_gap_bytes", mmap.PAGESIZE
+            local_uncompressed_partial_max_gap_bytes=config.get(
+                "codec_pipeline.local_uncompressed_partial_max_gap_bytes", mmap.PAGESIZE
             ),
             local_max_coalesced_bytes=config.get(
                 "codec_pipeline.local_max_coalesced_bytes", 1 << 20
@@ -88,9 +88,9 @@ def get_codec_pipeline_impl(
             ),
             read_workers=config.get("codec_pipeline.read_workers", None),
             decode_workers=config.get("codec_pipeline.decode_workers", None),
-            read_ahead_bytes=config.get("codec_pipeline.read_ahead_bytes", None),
+            read_ahead_bytes=config.get("codec_pipeline.read_ahead_bytes", 512 << 20),
             kept_decode_buffer_bytes=config.get(
-                "codec_pipeline.kept_decode_buffer_bytes", None
+                "codec_pipeline.kept_decode_buffer_bytes", 512 << 20
             ),
             direct_io=config.get("codec_pipeline.direct_io", False),
             file_handle_cache_size=config.get(
