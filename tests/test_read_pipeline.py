@@ -307,3 +307,42 @@ def test_big_endian_slices(tmp_path, sharded):
         a = zarr.open_array(tmp_path, mode="r")
         for key in (np.s_[13, 26], np.s_[3:12, 14:29], np.s_[15:26, 10:11]):
             np.testing.assert_array_equal(a[key], data[key])
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_batched_gapped_columns(tmp_path, sharded):
+    from zarrs._internal import ChunkItem
+
+    data = np.arange(64 * 16384, dtype="i4").reshape(64, 16384)
+    zarr.create_array(
+        tmp_path,
+        data=data,
+        chunks=(16, 16384) if sharded else data.shape,
+        shards=data.shape if sharded else None,
+        compressors=None,
+    )
+    with zarr.config.set({"codec_pipeline.local_uncompressed_partial_max_gap_bytes": 0}):
+        read = zarr.open_array(tmp_path, mode="r")._async_array.codec_pipeline.impl
+    for slices in (
+        [(0, 4, 0), (4, 8, 0)],
+        [(0, 32, 0), (0, 32, 1)],
+        [(0, 32, 4), (0, 32, 4)],
+        [(4, 27, 4), (1, 2, 0)],
+    ):
+        expected = np.concatenate([data[i:j, k : k + 1] for i, j, k in slices])
+        out = np.empty_like(expected)
+        items = []
+        start = 0
+        for i, j, k in slices:
+            items.append(
+                ChunkItem(
+                    "c/0/0",
+                    [slice(i, j), slice(k, k + 1)],
+                    data.shape,
+                    [slice(start, start + j - i), slice(None)],
+                    out.shape,
+                )
+            )
+            start += j - i
+        read.retrieve_chunks_and_apply_index(items, out, (1 << 20, 1 << 20))
+        np.testing.assert_array_equal(out, expected)

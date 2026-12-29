@@ -240,6 +240,7 @@ impl Read<Destination<'_>> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Group {
     pub(super) reader: ChunkReader,
     pub(super) shape: ChunkShape,
@@ -250,7 +251,7 @@ impl Group {
         self,
         session: ReadSession<'_, 'env>,
         key: StoreKey,
-        mut present: Vec<(Range<u64>, Destination<'env>)>,
+        present: Vec<(Range<u64>, Destination<'env>)>,
         raw_object_size: Option<u64>,
         raw: bool,
     ) -> Result<()> {
@@ -258,6 +259,54 @@ impl Group {
         if present.is_empty() {
             return Ok(());
         }
+        // A rectangle may have large internal gaps even when neighbouring
+        // rectangles overlap. Split each independently before merging offsets.
+        let gap = self.reader.effective_raw_gap(session.coalescing.0);
+        if raw
+            && present
+                .iter()
+                .any(|(_, dest)| dest.should_split_slice_at_gaps(gap))
+        {
+            use itertools::{Either, Itertools};
+            let streams = present.into_iter().map(|(window, dest)| {
+                if !dest.should_split_slice_at_gaps(gap) {
+                    return Either::Left(std::iter::once(Ok((window, dest))));
+                }
+                Either::Right(dest.split_slice_windows(gap).map(move |part| {
+                    let (local, dest) = part?;
+                    Ok((window.start + local.start..window.start + local.end, dest))
+                }))
+            });
+            // One cursor per input window. Bound expanded descriptors by the
+            // existing pipeline capacity, even for millions of selected rows.
+            let mut rows = streams.kmerge_by(|a, b| {
+                a.as_ref().map_or(0, |(r, _)| r.start) < b.as_ref().map_or(0, |(r, _)| r.start)
+            });
+            loop {
+                let batch = rows
+                    .by_ref()
+                    .take(session.max_in_flight())
+                    .collect::<Result<Vec<_>>>()?;
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                self.clone()
+                    .read_batch(session, key.clone(), batch, raw_object_size, raw)
+                    .await?;
+            }
+        }
+        self.read_batch(session, key, present, raw_object_size, raw)
+            .await
+    }
+
+    async fn read_batch<'env>(
+        self,
+        session: ReadSession<'_, 'env>,
+        key: StoreKey,
+        present: Vec<(Range<u64>, Destination<'env>)>,
+        raw_object_size: Option<u64>,
+        raw: bool,
+    ) -> Result<()> {
         let (gap, limit) = session.coalescing;
         let partial = if raw && let Some(max_gap) = self.reader.partial_raw_gap {
             let len = super::chunk_byte_len(&self.shape, self.reader.element_size()?)?;
@@ -265,12 +314,6 @@ impl Group {
         } else {
             None
         };
-        // The array gap applies to remote slices before widening a raw read.
-        // Leave ordinary ranges together for cross-chunk coalescing.
-        let mut wide = Vec::new();
-        if raw && matches!(session.source, ReadSource::Async(..)) {
-            wide.extend(present.extract_if(.., |(_, dest)| dest.should_split_slice_at_gaps(gap)));
-        }
         let mut reads = coalesce_byte_ranges(present, gap, limit, partial);
         // A direct read needs no per-range handoff to a decoder. When the
         // request fits the budget, dispatch the independent reads together.
@@ -313,18 +356,8 @@ impl Group {
             .await;
         }
         let reads = interleave_reads(reads, session.driver.readers);
-        let split = wide.into_iter().flat_map(|(window, dest)| {
-            dest.split_slice_windows(gap).map(move |part| {
-                let (local, dest) = part?;
-                let range = window.start + local.start..window.start + local.end;
-                Ok(Read {
-                    range: range.clone(),
-                    parts: vec![(range, dest)],
-                })
-            })
-        });
         let group = Arc::new(self);
-        stream::iter(reads.map(Ok).chain(split))
+        stream::iter(reads.map(Ok))
             .try_for_each_concurrent(session.max_in_flight(), |Read { range, parts }| {
                 let request = ByteRange::new(range.clone());
                 let key = &key;
