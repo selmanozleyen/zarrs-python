@@ -620,6 +620,28 @@ def test_gapped_runs_into_packed_rows(tmp_path, limit, sharded):
             np.testing.assert_array_equal(out, expected)
 
 
+def test_fragmented_reads_at_iovec_limit(tmp_path):
+    data = np.arange(65536, dtype=np.int32)
+    zarr.create_array(tmp_path, data=data, chunks=data.shape, compressors=None)
+    with zarr.config.set(
+        {
+            "codec_pipeline.strict": True,
+            "codec_pipeline.uncompressed_split_min_avg_gap_bytes": 0,
+        }
+    ):
+        a = zarr.open_array(tmp_path, mode="r")
+        for rows in (
+            # Each selected value costs one slot and each internal gap another.
+            np.arange(512) * 2,
+            np.arange(513) * 2,
+            # Reversed output costs one slot per value. The distant run
+            # stays direct while the 1,025-value read uses a buffer.
+            np.r_[0:1024, 40000:40032][::-1].copy(),
+            np.r_[0:1025, 40000:40032][::-1].copy(),
+        ):
+            np.testing.assert_array_equal(a.oindex[rows], data[rows])
+
+
 @pytest.mark.parametrize("ahead", [128, 192, 1024, 1 << 20])
 def test_packed_rows_across_batch_boundaries(tmp_path, ahead):
     from zarrs._internal import ChunkItem
@@ -637,7 +659,7 @@ def test_packed_rows_across_batch_boundaries(tmp_path, ahead):
     ):
         a = zarr.open_array(tmp_path, mode="r")
         read = a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index
-        # The long selection crosses two vectored batches in one packed read.
+        # The long selection exceeds the iovec limit when merged into one read.
         for rows, limit in (
             (np.array([0, 2, 4, 6, 10000]), 448),
             (np.array([0, 10000, 2]), 256),
