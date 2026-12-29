@@ -59,7 +59,7 @@ impl ChunkReader {
             .await
     }
 
-    fn raw_gap(&self, general: u64) -> u64 {
+    fn effective_raw_gap(&self, general: u64) -> u64 {
         general.min(self.partial_raw_gap.unwrap_or(u64::MAX))
     }
 
@@ -105,18 +105,19 @@ impl ChunkReader {
         let estimate = chunk_byte_len(&shape, self.element_size()?)?;
         let (range, selection) = if partial {
             if matches!(session.source, super::ReadSource::Sync(..)) {
-                if session.direct_reader().is_some()
-                    && selection.wide_slice(self.raw_gap(session.coalescing.0))
+                if session.read_into_storage().is_some()
+                    && selection
+                        .should_split_slice_at_gaps(self.effective_raw_gap(session.coalescing.0))
                 {
                     return session
-                        .read_wide(key, Some(estimate as u64), vec![(0, selection)])
+                        .read_slice_runs(key, Some(estimate as u64), vec![(0, selection)])
                         .await;
                 }
-                selection.partition_slice(session.driver.readers);
+                selection.partition_slice_across_readers(session.driver.readers);
             }
             let direct = selection.slices_only();
-            let mut windows = selection.raw_windows();
-            if windows.len() > 1 || (session.direct_reader().is_some() && direct) {
+            let mut windows = selection.raw_read_windows();
+            if windows.len() > 1 || (session.read_into_storage().is_some() && direct) {
                 let parts = windows.collect::<Result<Vec<_>>>()?;
                 return shards::Group {
                     reader: self.clone(),

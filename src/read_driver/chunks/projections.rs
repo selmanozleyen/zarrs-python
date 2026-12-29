@@ -272,18 +272,18 @@ impl<'env> Destination<'env> {
         }
     }
 
-    pub(super) fn wide_slice(&self, max_gap: u64) -> bool {
-        matches!(self.parts.as_slice(), [part] if part.is_slice() && part.wide_slice(self.out.size,max_gap))
+    pub(super) fn should_split_slice_at_gaps(&self, max_gap: u64) -> bool {
+        matches!(self.parts.as_slice(), [part] if part.is_slice() && part.should_split_slice_at_gaps(self.out.size,max_gap))
     }
 
-    pub(super) fn wide_bytes(&self) -> usize {
+    pub(super) fn selected_bytes(&self) -> usize {
         self.parts[0].output.num_elements_usize() * self.out.size
     }
 
-    pub(super) fn read_wide(
+    pub(super) fn read_runs_into(
         self,
-        file: &dyn zarrs::storage::read_into::DirectReadHandle,
-        base: u64,
+        file: &dyn zarrs::storage::read_into::ReadIntoHandle,
+        chunk_offset: u64,
     ) -> Result<()> {
         use rayon::prelude::*;
         let part = &self.parts[0];
@@ -292,19 +292,21 @@ impl<'env> Destination<'env> {
             .source
             .relative_to(part.inner.start())?
             .contiguous_linearised_indices(part.inner.shape())?;
-        let run = runs.contiguous_elements_usize() * size;
+        let run_bytes = runs.contiguous_elements_usize() * size;
         let mut view = self.out.view(part.output.clone())?;
-        let width = run.min(view.contiguous_bytes_len());
+        let read_bytes = run_bytes.min(view.contiguous_bytes_len());
         let mut start = 0;
         // SAFETY: disjoint output regions are split into disjoint slices. Each successful
         // read fills its entire slice. Failure prevents the output from being published.
         unsafe {
             view.for_each_region_mut(|region| -> Result<()> {
-                region.par_chunks_mut(width).enumerate().try_for_each(
+                region.par_chunks_mut(read_bytes).enumerate().try_for_each(
                     |(i, dst)| -> Result<()> {
-                        let position = start + i * width;
-                        let (index, _) = runs.iter().nth(position / run).ok_or("invalid run")?;
-                        let offset = base + index * size as u64 + (position % run) as u64;
+                        let position = start + i * read_bytes;
+                        let (index, _) =
+                            runs.iter().nth(position / run_bytes).ok_or("invalid run")?;
+                        let offset =
+                            chunk_offset + index * size as u64 + (position % run_bytes) as u64;
                         let mut dst = [dst];
                         let mut output = zarrs::storage::ReadIntoBuffers::new(&mut dst);
                         file.read_into(offset, &mut output)?;
@@ -320,16 +322,16 @@ impl<'env> Destination<'env> {
         }
     }
 
-    pub(super) fn partition_slice(&mut self, readers: usize) {
+    pub(super) fn partition_slice_across_readers(&mut self, readers: usize) {
         if let [part] = self.parts.as_slice()
-            && let Some(parts) = part.partition(readers)
+            && let Some(parts) = part.partition_across_readers(readers)
         {
             self.parts = parts;
         }
     }
 
     // A raw slice can have its own range. Indexed destinations share a single window.
-    pub(super) fn raw_windows(
+    pub(super) fn raw_read_windows(
         self,
     ) -> impl ExactSizeIterator<Item = Result<(std::ops::Range<u64>, Self)>> {
         use itertools::Either;

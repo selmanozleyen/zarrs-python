@@ -9,7 +9,7 @@ use zarrs::array::{
     chunk_grid::RegularBoundedChunkGrid,
     codec::array_to_bytes::sharding::{DecodedShardIndex, ShardingCodecBound},
 };
-use zarrs::storage::{ReadIntoBuffers, read_into::DirectReader};
+use zarrs::storage::{ReadIntoBuffers, read_into::ReadIntoStorage};
 use zarrs::storage::{StoreKey, byte_range::ByteRange};
 
 use std::ops::Range;
@@ -41,7 +41,7 @@ impl Group {
         )?;
         let split = || selection.split_by_subchunk(&grid, &self.shape);
         let partial = session.source.supports_get_partial();
-        let direct = raw && session.direct_reader().is_some();
+        let direct = raw && session.read_into_storage().is_some();
         // Delay expansion until the first fetch confirms the shard exists.
         // Batches and vectors can require grouping to establish coverage.
         let mut planned = None;
@@ -116,7 +116,7 @@ impl Group {
         };
         let local = matches!(session.source, ReadSource::Sync(..));
         let encoded_size = self.reader.codec.encoded_representation(&self.shape)?;
-        let mut wide = Vec::new();
+        let mut split_slices = Vec::new();
         let mut present = Vec::new();
         let mut missing = Vec::new();
         for (coord, unit) in inner {
@@ -125,11 +125,15 @@ impl Group {
                 continue;
             };
             if raw && whole_block.is_none() && (local || unit.slices_only()) {
-                if direct && unit.wide_slice(self.reader.raw_gap(session.coalescing.0)) {
-                    wide.push((bounds.start, unit));
+                if direct
+                    && unit.should_split_slice_at_gaps(
+                        self.reader.effective_raw_gap(session.coalescing.0),
+                    )
+                {
+                    split_slices.push((bounds.start, unit));
                     continue;
                 }
-                for part in unit.raw_windows() {
+                for part in unit.raw_read_windows() {
                     let (window, dest) = part?;
                     if window.end > bounds.end - bounds.start {
                         return Err("raw window outside inner chunk".into());
@@ -157,8 +161,10 @@ impl Group {
             })
             .await;
         }
-        if !wide.is_empty() {
-            session.read_wide(key.clone(), None, wide).await?;
+        if !split_slices.is_empty() {
+            session
+                .read_slice_runs(key.clone(), None, split_slices)
+                .await?;
         }
         self.read_coalesced_ranges(session, key, present, None, raw)
             .await
@@ -166,15 +172,15 @@ impl Group {
 }
 
 impl<'s, 'env> ReadSession<'s, 'env> {
-    pub(super) async fn read_wide(
+    pub(super) async fn read_slice_runs(
         self,
         key: StoreKey,
         size: Option<u64>,
-        units: Vec<(u64, Destination<'env>)>,
+        chunk_slices: Vec<(u64, Destination<'env>)>,
     ) -> Result<()> {
-        let (store, scope) = self.direct_reader().ok_or("missing direct reader")?;
+        let (store, scope) = self.read_into_storage().ok_or("missing direct reader")?;
         // Wide slices go straight into the result. No encoded buffer or per-row plan.
-        let bytes = units.iter().map(|(_, d)| d.wide_bytes()).sum();
+        let bytes = chunk_slices.iter().map(|(_, d)| d.selected_bytes()).sum();
         let permit = self.budget.reserve_bytes(bytes).await;
         run_on_worker(scope, move || {
             let _permit = permit;
@@ -182,30 +188,35 @@ impl<'s, 'env> ReadSession<'s, 'env> {
                 if size.is_none() {
                     return Err("shard vanished during read".into());
                 }
-                return units
+                return chunk_slices
                     .into_iter()
                     .try_for_each(|(_, d)| d.consume_decoded_chunk(None));
             };
             if size.is_some_and(|s| s != file.size()) {
                 return Err("unexpected raw chunk size".into());
             }
-            units
+            chunk_slices
                 .into_par_iter()
-                .try_for_each(|(offset, d)| d.read_wide(file.as_ref(), offset))
+                .try_for_each(|(offset, d)| d.read_runs_into(file.as_ref(), offset))
         })
         .await
     }
 
-    pub(super) fn direct_reader(self) -> Option<(&'env dyn DirectReader, &'s rayon::Scope<'env>)> {
+    pub(super) fn read_into_storage(
+        self,
+    ) -> Option<(&'env dyn ReadIntoStorage, &'s rayon::Scope<'env>)> {
         let ReadSource::Sync(store, scope) = self.source else {
             return None;
         };
-        Some((store.as_direct_reader()?, scope))
+        Some((store.as_read_into_storage()?, scope))
     }
 }
 
 impl Read<Destination<'_>> {
-    fn direct(&mut self, file: &dyn zarrs::storage::read_into::DirectReadHandle) -> Result<()> {
+    fn read_into_output(
+        &mut self,
+        file: &dyn zarrs::storage::read_into::ReadIntoHandle,
+    ) -> Result<()> {
         let mut views = Vec::with_capacity(self.parts.len());
         let mut gaps = Vec::with_capacity(self.parts.len());
         let mut end = self.range.start;
@@ -266,7 +277,7 @@ impl Group {
         // A direct read needs no per-range handoff to a decoder. When the
         // request fits the budget, dispatch the independent reads together.
         if raw
-            && let Some((store, scope)) = session.direct_reader()
+            && let Some((store, scope)) = session.read_into_storage()
             && let Some(bytes) = reads.iter().try_fold(0usize, |n, read| {
                 n.checked_add(usize::try_from(read.range.end - read.range.start).ok()?)
             })
@@ -276,7 +287,7 @@ impl Group {
                     && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
             })
         {
-            let width = reads.len().div_ceil(session.driver.readers).max(1);
+            let reads_per_group = reads.len().div_ceil(session.driver.readers).max(1);
             let permit = session.budget.reserve_bytes(bytes).await;
             return run_on_worker(scope, move || {
                 let _permit = permit;
@@ -288,7 +299,7 @@ impl Group {
                     // Keep the fill work on the same bounded readers as present ranges.
                     return reads
                         .into_par_iter()
-                        .with_min_len(width)
+                        .with_min_len(reads_per_group)
                         .flat_map_iter(|read| read.parts)
                         .try_for_each(|(_, unit)| unit.consume_decoded_chunk(None));
                 };
@@ -296,9 +307,9 @@ impl Group {
                     return Err("unexpected raw chunk size".into());
                 }
                 // Keep neighbouring file offsets together on each blocking reader.
-                reads.par_chunks_mut(width).try_for_each(|work| {
+                reads.par_chunks_mut(reads_per_group).try_for_each(|work| {
                     work.iter_mut()
-                        .try_for_each(|read| read.direct(file.as_ref()))
+                        .try_for_each(|read| read.read_into_output(file.as_ref()))
                 })
             })
             .await;
@@ -333,12 +344,13 @@ impl Group {
         &self,
         block: &ReadBlock<'_>,
         start: u64,
-        units: Vec<(Range<u64>, Destination<'_>)>,
+        chunk_slices: Vec<(Range<u64>, Destination<'_>)>,
         raw: bool,
     ) -> Result<()> {
-        let resources =
-            ComputeResources::new((self.compute.compute_target() / units.len().max(1)).max(1));
-        units.into_par_iter().try_for_each(|(range, unit)| {
+        let resources = ComputeResources::new(
+            (self.compute.compute_target() / chunk_slices.len().max(1)).max(1),
+        );
+        chunk_slices.into_par_iter().try_for_each(|(range, unit)| {
             // The index validated these ranges before grouping. Each read
             // covers its members and fetch verifies the exact returned length.
             let bounds = usize::try_from(range.start - start).map_err(|_| "invalid offset")?

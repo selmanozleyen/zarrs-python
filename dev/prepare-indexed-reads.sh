@@ -8,7 +8,7 @@ if test -e zarrs-all || test -e zstores; then
     exit 1
 fi
 git clone --single-branch --branch integration/consolidate-index "${ZARRS_SOURCE:?set ZARRS_SOURCE to the local zarrs repository}" zarrs-all
-git -C zarrs-all checkout --detach f318f06facf443a124cdc4eecae6e7fc9f4ce7c2
+git -C zarrs-all checkout --detach 90aee26a3c207cfa58b46ac6112f6c5f568f5618
 mkdir zstores
 cd zstores
 fetch_crate() {

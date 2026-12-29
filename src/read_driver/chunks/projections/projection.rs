@@ -147,10 +147,10 @@ impl Projection {
         }
         let indices = &index.indices;
         let count = indices.len() as u64;
-        let skipped = (index.bounds.end - index.bounds.start).checked_sub(count)?;
+        let gap_elements = (index.bounds.end - index.bounds.start).checked_sub(count)?;
         // Each trailing tile gets a projection. Measure the holes in one tile.
         let stride = inner[axis + 1..].iter().product::<u64>() * size as u64;
-        let skipped_bytes = skipped.checked_mul(stride)?;
+        let skipped_bytes = gap_elements.checked_mul(stride)?;
         // Bound descriptor overhead even when the split threshold is zero.
         let descriptor_size = size_of::<Self>() as u64;
         if count < 2 || skipped_bytes <= descriptor_size.saturating_mul(count - 1) {
@@ -183,21 +183,21 @@ impl Projection {
         )
     }
 
-    pub(super) fn wide_slice(&self, size: usize, max_gap: u64) -> bool {
+    pub(super) fn should_split_slice_at_gaps(&self, size: usize, max_gap: u64) -> bool {
         let shape = self.source.shape();
         let Some(axis) = shape.iter().position(|&n| n > 1) else {
             return false;
         };
-        let skipped = self.inner.shape()[axis + 1..]
+        let gap_elements = self.inner.shape()[axis + 1..]
             .iter()
             .zip(&shape[axis + 1..])
             .fold(0u64, |n, (&width, &selected)| {
                 n * width + (width - selected)
             });
-        skipped * size as u64 > max_gap
+        gap_elements * size as u64 > max_gap
     }
 
-    pub(super) fn partition(&self, readers: usize) -> Option<Vec<Self>> {
+    pub(super) fn partition_across_readers(&self, readers: usize) -> Option<Vec<Self>> {
         if !self.is_slice() || readers == 1 {
             return None;
         }
@@ -417,12 +417,12 @@ mod tests {
             )
         };
         let wide = make(1 << 20);
-        assert!(wide.wide_slice(1, 16384));
+        assert!(wide.should_split_slice_at_gaps(1, 16384));
         let ordinary = make(2048);
         let gap = 2047 * 4;
-        assert!(!ordinary.wide_slice(4, gap));
-        assert!(ordinary.wide_slice(4, gap - 1));
-        assert_eq!(ordinary.partition(8).unwrap().len(), 8);
+        assert!(!ordinary.should_split_slice_at_gaps(4, gap));
+        assert!(ordinary.should_split_slice_at_gaps(4, gap - 1));
+        assert_eq!(ordinary.partition_across_readers(8).unwrap().len(), 8);
     }
 
     #[test]
