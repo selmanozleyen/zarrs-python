@@ -620,7 +620,7 @@ def test_gapped_runs_into_packed_rows(tmp_path, limit, sharded):
             np.testing.assert_array_equal(out, expected)
 
 
-@pytest.mark.parametrize("ahead", [192, 1024, 1 << 20])
+@pytest.mark.parametrize("ahead", [128, 192, 1024, 1 << 20])
 def test_packed_rows_across_batch_boundaries(tmp_path, ahead):
     from zarrs._internal import ChunkItem
 
@@ -649,3 +649,30 @@ def test_packed_rows_across_batch_boundaries(tmp_path, ahead):
             )
             read([item], out, (64, limit))
             np.testing.assert_array_equal(out, data[rows])
+
+
+@pytest.mark.parametrize("ahead", [512 << 10, 2 << 20])
+@pytest.mark.parametrize("missing", [False, True])
+def test_gapped_planes_across_read_ahead(tmp_path, ahead, missing):
+    shape = (256, 1024, 1)
+    data = np.arange(np.prod(shape), dtype=np.int32).reshape(shape)
+    if missing:
+        zarr.create_array(
+            tmp_path,
+            shape=shape,
+            chunks=shape,
+            dtype=data.dtype,
+            compressors=None,
+            fill_value=42,
+        )
+        data.fill(42)
+    else:
+        zarr.create_array(tmp_path, data=data, chunks=shape, compressors=None)
+    # The first two runs merge into 804 KiB. Only the larger budget
+    # permits direct output, so the smaller one exercises buffered copying.
+    rows = np.r_[0:100, 101:201, 255]
+    with zarr.config.set(
+        {"codec_pipeline.strict": True, "codec_pipeline.read_ahead_bytes": ahead}
+    ):
+        a = zarr.open_array(tmp_path, mode="r")
+        np.testing.assert_array_equal(a.oindex[rows, :, :], data[rows])

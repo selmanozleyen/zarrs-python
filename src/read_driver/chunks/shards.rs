@@ -222,10 +222,25 @@ enum ReadMode {
     Encoded,
     Raw,
     // Source ranges were merged in order into a contiguous output mapping.
-    PackedRows,
+    PackedRows(u64),
 }
 
-impl Read<Destination<'_>> {
+impl<'env> Read<Destination<'env>> {
+    // When a direct write is unavailable, restore the original
+    // contiguous copies and fills without changing the physical read range.
+    fn into_parts(self, mode: ReadMode) -> Vec<(Range<u64>, Destination<'env>)> {
+        if let ReadMode::PackedRows(stride) = mode
+            && let [(range, dest)] = self.parts.as_slice()
+            && !dest.slices_only()
+        {
+            return dest
+                .sparse_windows(range.start, stride, usize::MAX)
+                .map(|(range, rows)| (range, dest.project_rows(rows)))
+                .collect();
+        }
+        self.parts
+    }
+
     fn read_into_output(&mut self, file: &FilesystemReadHandle) -> Result<()> {
         for parts in self.parts.chunks_mut(OUTPUT_BATCH) {
             let mut views = Vec::with_capacity(parts.len());
@@ -318,17 +333,11 @@ impl Group {
                 loop {
                     // Limit logical runs before merging. All windows are partial
                     // and mapping positions are consecutive in file order.
-                    let reads: Vec<_> = coalesce_ordered(
-                        runs.by_ref().take(capacity),
+                    let reads: Vec<_> = packed_batch(
+                        &mut runs,
+                        capacity,
                         self.reader.effective_raw_gap(gap),
                         limit,
-                        None,
-                        |positions: &mut Range<usize>, _, rows| {
-                            if positions.start == positions.end {
-                                positions.start = rows.start;
-                            }
-                            positions.end = rows.end;
-                        },
                     )
                     .map(|(range, rows)| Read {
                         range: range.clone(),
@@ -344,7 +353,7 @@ impl Group {
                             key.clone(),
                             reads,
                             raw_object_size,
-                            ReadMode::PackedRows,
+                            ReadMode::PackedRows(stride),
                         )
                         .await?;
                 }
@@ -444,7 +453,7 @@ impl Group {
                 n.checked_add(usize::try_from(read.range.end - read.range.start).ok()?)
             })
             && bytes <= session.driver.ahead
-            && (mode == ReadMode::PackedRows
+            && (matches!(mode, ReadMode::PackedRows(_))
                 || reads.iter().all(|read| {
                     read.parts.iter().all(|(_, d)| d.contiguous_slice())
                         && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
@@ -463,7 +472,7 @@ impl Group {
                     return reads
                         .into_par_iter()
                         .with_min_len(reads_per_group)
-                        .flat_map_iter(|read| read.parts)
+                        .flat_map_iter(|read| read.into_parts(mode))
                         .try_for_each(|(_, unit)| unit.consume_decoded_chunk(None));
                 };
                 if raw_object_size.is_some_and(|size| size != file.size()) {
@@ -480,11 +489,13 @@ impl Group {
         let reads = interleave_reads(reads, session.driver.readers);
         let group = Arc::new(self);
         stream::iter(reads.map(Ok))
-            .try_for_each_concurrent(session.max_in_flight(), |Read { range, parts }| {
-                let request = ByteRange::new(range.clone());
+            .try_for_each_concurrent(session.max_in_flight(), |read| {
+                let request = ByteRange::new(read.range.clone());
                 let key = &key;
                 let group = Arc::clone(&group);
                 session.read_and_consume(key, request, 0, raw, move |block| {
+                    let start = read.range.start;
+                    let parts = read.into_parts(mode);
                     let Some(block) = block else {
                         if raw_object_size.is_none() {
                             return Err("shard vanished during read".into());
@@ -498,7 +509,7 @@ impl Group {
                     {
                         return Err("unexpected raw chunk size".into());
                     }
-                    group.decode_subchunks(&block, range.start, parts, raw)
+                    group.decode_subchunks(&block, start, parts, raw)
                 })
             })
             .await
@@ -565,6 +576,28 @@ fn coalesce_byte_ranges<S>(
     .collect()
 }
 
+fn packed_batch(
+    runs: &mut impl Iterator<Item = (Range<u64>, Range<usize>)>,
+    capacity: usize,
+    gap: u64,
+    limit: u64,
+) -> impl Iterator<Item = (Range<u64>, Range<usize>)> {
+    coalesce_ordered(
+        runs.take(capacity),
+        gap,
+        limit,
+        None,
+        |slots: &mut Range<usize>, _, rows| {
+            if slots.start == slots.end {
+                slots.start = rows.start;
+            } else {
+                debug_assert_eq!(slots.end, rows.start);
+            }
+            slots.end = rows.end;
+        },
+    )
+}
+
 // Ordinary reads keep each consumer. Ordered integer rows need only the
 // interval of mapping positions for a completed read.
 fn coalesce_ordered<S, T: Default>(
@@ -606,20 +639,11 @@ mod tests {
     #[test]
     fn ordered_coalescing_stops_at_the_logical_run_budget() {
         let input = [0..64, 128..192, 256..320, 384..448, 640000..640064];
-        let mut runs = input.into_iter().enumerate().map(|(i, r)| (r, i));
-        let mut next_batch = || {
-            coalesce_ordered(
-                runs.by_ref().take(2),
-                64,
-                448,
-                None,
-                |slots: &mut Vec<_>, _, i| slots.push(i),
-            )
-            .collect::<Vec<_>>()
-        };
-        assert_eq!(next_batch(), [(0..192, vec![0, 1])]);
-        assert_eq!(next_batch(), [(256..448, vec![2, 3])]);
-        assert_eq!(next_batch(), [(640000..640064, vec![4])]);
+        let mut runs = input.into_iter().zip((7..).map(|i| i..i + 1));
+        let mut next_batch = || packed_batch(&mut runs, 2, 64, 448).collect::<Vec<_>>();
+        assert_eq!(next_batch(), [(0..192, 7..9)]);
+        assert_eq!(next_batch(), [(256..448, 9..11)]);
+        assert_eq!(next_batch(), [(640000..640064, 11..12)]);
         assert!(next_batch().is_empty());
     }
 
