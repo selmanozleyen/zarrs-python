@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import mmap
+from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, TypedDict
@@ -271,27 +272,31 @@ class ZarrsCodecPipeline(CodecPipeline):
             await self.python_impl.read(batch_info, out, drop_axes)
             return None
         else:
-            task = asyncio.get_running_loop().run_in_executor(
-                None,
-                self.impl.retrieve_chunks_and_apply_index,
-                chunks_desc.chunk_info_with_indices,
-                output,
-                chunks_desc.coalescing,
-            )
-            # Cancelling an executor await otherwise leaves Rust writing to the
-            # caller's output after the awaiter regains access to it.
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                while not task.done():
+            # Cancellation must either prevent the write or wait until Rust
+            # releases the output. Only cancelled reads need another async wait.
+            writer: Future[None] = Future()
+
+            def read_into() -> None:
+                if writer.set_running_or_notify_cancel():
                     try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if not task.cancelled():
-                    task.exception()
+                        self.impl.retrieve_chunks_and_apply_index(
+                            chunks_desc.chunk_info_with_indices,
+                            output,
+                            chunks_desc.coalescing,
+                        )
+                    finally:
+                        writer.set_result(None)
+
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, read_into)
+            except asyncio.CancelledError:
+                if not writer.cancel():
+                    finished = asyncio.wrap_future(writer)
+                    while not finished.done():
+                        try:
+                            await asyncio.shield(finished)
+                        except asyncio.CancelledError:
+                            continue
                 raise
             return None
 

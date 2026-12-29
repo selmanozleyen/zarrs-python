@@ -52,7 +52,8 @@ def test_strict_masked_output(tmp_path):
 
 
 @pytest.mark.parametrize("selection", [slice(1, 4), np.array([1, 3])])
-async def test_cancelled_read_waits_for_output(monkeypatch, tmp_path, selection):
+@pytest.mark.parametrize("fail", [False, True])
+async def test_cancelled_read_waits_for_output(monkeypatch, tmp_path, selection, fail):
     import asyncio
     import threading
 
@@ -71,6 +72,8 @@ async def test_cancelled_read_waits_for_output(monkeypatch, tmp_path, selection)
         assert release.wait(10)
         original(*args)
         finished.set()
+        if fail:
+            raise OSError("read failed")
 
     monkeypatch.setattr(CodecPipelineImpl, "retrieve_chunks_and_apply_index", blocked)
     read = asyncio.create_task(a.get_orthogonal_selection(selection))
@@ -85,6 +88,49 @@ async def test_cancelled_read_waits_for_output(monkeypatch, tmp_path, selection)
     with pytest.raises(asyncio.CancelledError):
         await read
     assert finished.is_set()
+
+
+async def test_cancelled_queued_read_never_writes(monkeypatch, tmp_path):
+    import asyncio
+
+    a = await zarr.api.asynchronous.create_array(
+        tmp_path, data=np.arange(8, dtype=np.int32), chunks=(8,)
+    )
+    out = np.full(8, -1, dtype=np.int32)
+    loop = asyncio.get_running_loop()
+    queued = asyncio.Event()
+    work = []
+
+    def queue(executor, fn, *args):
+        work.append((fn, args))
+        queued.set()
+        return loop.create_future()
+
+    monkeypatch.setattr(loop, "run_in_executor", queue)
+    read = asyncio.create_task(
+        a.get_orthogonal_selection(slice(None), out=NDBuffer(out))
+    )
+    await asyncio.wait_for(queued.wait(), 5)
+    read.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(read, 5)
+    # The executor may already have taken the job when the task was cancelled.
+    ((fn, args),) = work
+    fn(*args)
+    np.testing.assert_array_equal(out, -1)
+
+
+def test_read_exception_reaches_caller(monkeypatch, tmp_path):
+    from zarrs._internal import CodecPipelineImpl
+
+    a = zarr.create_array(tmp_path, data=np.arange(8), chunks=(8,))
+
+    def fail(*args):
+        raise OSError("read failed")
+
+    monkeypatch.setattr(CodecPipelineImpl, "retrieve_chunks_and_apply_index", fail)
+    with pytest.raises(OSError, match="read failed"):
+        a[:]
 
 
 @pytest.mark.parametrize("separate_reader", [False, True])
