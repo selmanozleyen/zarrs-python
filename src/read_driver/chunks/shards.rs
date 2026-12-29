@@ -410,7 +410,8 @@ fn coalesce_byte_ranges<S>(
         };
         if let Some(last) = reads.last_mut()
             && range.start.saturating_sub(last.range.end) <= max_gap
-            && range.end.max(last.range.end) - last.range.start <= limit
+            // Contained ranges add no bytes, even if the first read exceeds the cap.
+            && (range.end <= last.range.end || range.end - last.range.start <= limit)
         {
             if range.end > last.range.end {
                 last.range.end = range.end;
@@ -478,6 +479,27 @@ mod tests {
         assert_eq!(merge(2, Some(4)), 1);
         assert_eq!(merge(4, Some(1)), 3);
         assert_eq!(merge(2, None), 1);
+    }
+
+    #[test]
+    fn oversized_reads_share_contained_ranges_but_cannot_grow() {
+        let parts = vec![(3..5, 0), (1..9, 1), (1..9, 2), (7..10, 3)];
+        let groups = coalesce_byte_ranges(parts, 0, 6, None);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].range, 1..9);
+        assert_eq!(groups[0].parts, [(1..9, 1), (1..9, 2), (3..5, 0)]);
+        assert_eq!(groups[1].parts, [(7..10, 3)]);
+
+        // A contained partial window must not tighten the next gap limit.
+        let parts = vec![(0..8, ()), (2..4, ()), (10..18, ())];
+        let groups = coalesce_byte_ranges(parts, 2, 18, Some((8, 0)));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].range, 0..18);
+
+        // Even a one-byte extension past the limit requires a new read.
+        let parts = vec![(0..8, ()), (6..9, ())];
+        assert_eq!(coalesce_byte_ranges(parts.clone(), 0, 8, None).len(), 2);
+        assert_eq!(coalesce_byte_ranges(parts, 0, 9, None).len(), 1);
     }
 
     #[test]
