@@ -87,7 +87,7 @@ impl Projection {
         ranges[axis] = 0..1;
         let sliced = ArraySubset::new_with_ranges(&ranges);
         let indices = OrthogonalIndices::from(Arc::clone(&index.indices));
-        for (chunk, _, rows) in indices.split_by_chunk(extent) {
+        for (chunk, rows) in indices.group_positions_by_chunk(extent) {
             for mut coord in sliced.indices() {
                 coord[axis] = chunk;
                 let inner = grid.subset(&coord)?.ok_or("invalid inner chunk")?;
