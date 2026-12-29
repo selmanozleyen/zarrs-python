@@ -515,6 +515,38 @@ def test_overlapping_slices_rejected_before_writes(tmp_path):
     np.testing.assert_array_equal(out, -1)
 
 
+def test_nonadjacent_overlap_rejected_before_writes(tmp_path):
+    from zarrs._internal import ChunkItem
+
+    a = zarr.create_array(tmp_path, data=np.arange(4).reshape(2, 2), compressors=None)
+    out = np.full((2, 2), -1, dtype=np.int64)
+    # Adjacent rectangles are disjoint, but the third overlaps the first.
+    # Their areas still sum to the output size.
+    regions = [np.s_[:, :1], np.s_[:1, 1:], np.s_[1:, :1]]
+    items = [
+        ChunkItem("c/0/0", list(region), a.shape, list(region), out.shape)
+        for region in regions
+    ]
+    with pytest.raises(RuntimeError, match="overlapping output"):
+        a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index(items, out)
+    np.testing.assert_array_equal(out, -1)
+
+
+def test_disjoint_grid_in_reverse_order(tmp_path):
+    from zarrs._internal import ChunkItem
+
+    data = np.arange(15).reshape(3, 5)
+    a = zarr.create_array(tmp_path, data=data, chunks=data.shape, compressors=None)
+    out = np.full_like(data, -1)
+    items = [
+        ChunkItem("c/0/0", [row, col], a.shape, [row, col], out.shape)
+        for row in (slice(2, 3), slice(0, 2))
+        for col in (slice(3, 5), slice(0, 3))
+    ]
+    a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index(items, out)
+    np.testing.assert_array_equal(out, data)
+
+
 def test_negative_coordinates_do_not_wrap():
     from zarrs._internal import ChunkItem
 

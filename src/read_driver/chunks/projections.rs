@@ -11,6 +11,18 @@ use zarrs::storage::StoreKey;
 mod projection;
 use projection::Projection;
 
+// In row-major grid order, the first unequal axis intervals must be
+// strictly ordered and disjoint. This relation is transitive, so adjacent
+// pairs suffice. Other layouts still need the full overlap sweep.
+fn precedes(a: &ArraySubset, b: &ArraySubset) -> bool {
+    for d in 0..a.shape().len() {
+        if a.start()[d] != b.start()[d] || a.shape()[d] != b.shape()[d] {
+            return a.start()[d] + a.shape()[d] <= b.start()[d];
+        }
+    }
+    false
+}
+
 // Check the entire output partition before splitting it into worker jobs.
 fn validate_output_partition(
     items: &[crate::ChunkItem],
@@ -87,7 +99,7 @@ fn validate_output_partition(
         }
         return Err("slice projections leave unwritten elements".into());
     }
-    if regions.len() > 1 {
+    if !regions.windows(2).all(|pair| precedes(pair[0], pair[1])) {
         // Sweep along the axis with the smallest average relative extent.
         let axis = (0..shape.len())
             .min_by_key(|&d| {
