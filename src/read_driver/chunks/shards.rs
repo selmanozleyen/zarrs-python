@@ -215,25 +215,39 @@ impl<'s, 'env> ReadSession<'s, 'env> {
 
 impl Read<Destination<'_>> {
     fn read_into_output(&mut self, file: &FilesystemReadHandle) -> Result<()> {
+        let count = self.parts.iter().map(|(_, d)| d.runs).sum();
         let mut views = Vec::with_capacity(self.parts.len());
-        let mut gaps = Vec::with_capacity(self.parts.len());
-        let mut end = self.range.start;
         for (range, dest) in &mut self.parts {
-            let Some(zarrs::array::ArrayBytesTarget::Fixed(view)) = dest.decode_target()? else {
-                return Err("invalid direct target".into());
-            };
-            if view.contiguous_bytes_len() as u64 != range.end - range.start {
-                return Err("unexpected direct read length".into());
-            }
-            views.push(view);
-            gaps.push(usize::try_from(range.start - end).map_err(|_| "gap too large")?);
-            end = range.end;
+            views.push((range, dest.direct_view()?));
         }
-        let mut buffers = Vec::with_capacity(views.len());
-        for view in &mut views {
+        let mut gaps = Vec::with_capacity(count);
+        let mut buffers = Vec::with_capacity(count);
+        let mut end = self.range.start;
+        for (range, (view, rows)) in &mut views {
             // SAFETY: views form a validated disjoint partition. A successful direct
             // read must fill every buffer.
-            buffers.push(unsafe { view.as_mut_slice() }.ok_or("non-contiguous output")?);
+            let mut dst = unsafe { view.as_mut_slice() }.ok_or("non-contiguous output")?;
+            if let Some(rows) = rows {
+                let stride = dst.len() / rows.len();
+                for run in rows.chunk_by(|a, b| *a + 1 == *b) {
+                    let start = range.start + (run[0] - rows[0]) * stride as u64;
+                    gaps.push(usize::try_from(start - end).map_err(|_| "gap too large")?);
+                    let (piece, rest) = dst.split_at_mut(run.len() * stride);
+                    buffers.push(piece);
+                    end = start + (run.len() * stride) as u64;
+                    dst = rest;
+                }
+                if !dst.is_empty() {
+                    return Err("incomplete destination".into());
+                }
+            } else {
+                gaps.push(usize::try_from(range.start - end).map_err(|_| "gap too large")?);
+                end = range.start + dst.len() as u64;
+                buffers.push(dst);
+            }
+            if end != range.end {
+                return Err("unexpected direct read length".into());
+            }
         }
         // Only gaps already approved by the coalescer occur here.
         file.read_exact_vectored_at(self.range.start, &mut buffers, &gaps)?;
@@ -268,8 +282,14 @@ impl Group {
                 / session.max_in_flight()
                 / size_of::<(Range<u64>, Destination<'_>)>())
             .max(session.max_in_flight());
+            // A later tile can change the first merge. Keep the existing sorter for multiple windows.
+            let (gap, limit) = session.coalescing;
+            let policy = (
+                self.reader.effective_raw_gap(gap),
+                if present.len() == 1 { limit } else { 0 },
+            );
             let mut runs = present.iter().flat_map(|(window, dest)| {
-                dest.sparse_windows(window.start, stride, session.driver.ahead)
+                dest.sparse_windows(window.start, stride, session.driver.ahead, policy)
             });
             loop {
                 let batch: Vec<_> = runs.by_ref().take(capacity).collect();

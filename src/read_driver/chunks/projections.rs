@@ -125,6 +125,7 @@ struct Output<'a> {
 }
 pub(super) struct Destination<'a> {
     out: Output<'a>,
+    pub(super) runs: usize,
     parts: Vec<Projection>,
 }
 impl<'a> Output<'a> {
@@ -183,6 +184,7 @@ impl ChunkReader {
                     item.shape,
                     Destination {
                         out,
+                        runs: 1,
                         parts: vec![part],
                     },
                 ));
@@ -228,6 +230,7 @@ impl<'env> Destination<'env> {
                     .entry(coord)
                     .or_insert_with(|| Self {
                         out: self.out,
+                        runs: 1,
                         parts: Vec::new(),
                     })
                     .parts
@@ -245,7 +248,23 @@ impl<'env> Destination<'env> {
         };
         Ok(Some(ArrayBytesTarget::Fixed(self.out.view(subset)?)))
     }
+    pub(super) fn direct_view(
+        &mut self,
+    ) -> Result<(ArrayBytesFixedDisjointView<'_>, Option<&[u64]>)> {
+        if self.runs > 1 {
+            let (subset, rows) = self.parts[0].packed_rows()?;
+            return Ok((self.out.view(subset)?, Some(rows)));
+        }
+        let Some(ArrayBytesTarget::Fixed(view)) = self.decode_target()? else {
+            return Err("invalid direct target".into());
+        };
+        Ok((view, None))
+    }
+
     pub(super) fn contiguous_slice(&self) -> bool {
+        if self.runs > 1 {
+            return true;
+        }
         matches!(self.parts.as_slice(), [part] if part.is_slice()
             && part.is_whole_slice() && part.output_is_contiguous(self.out.shape))
     }
@@ -275,6 +294,7 @@ impl<'env> Destination<'env> {
         offset: u64,
         row_bytes: u64,
         ahead: usize,
+        (gap, limit): (u64, u64),
     ) -> impl Iterator<Item = (std::ops::Range<u64>, Self)> + '_ {
         let part = &self.parts[0];
         let axis = part.index_axis();
@@ -285,21 +305,33 @@ impl<'env> Destination<'env> {
                 offset..offset + full * row_bytes,
                 Self {
                     out: self.out,
+                    runs: 1,
                     parts: self.parts.clone(),
                 },
             )));
         }
-        itertools::Either::Right(part.source_runs(max_rows).map(move |run| {
-            let start = offset + (run.inner.start()[axis] - part.inner.start()[axis]) * row_bytes;
-            let end = start + run.inner.shape()[axis] * row_bytes;
-            (
-                start..end,
-                Self {
-                    out: self.out,
-                    parts: vec![run],
-                },
-            )
-        }))
+        // Compact only when one output view can represent all the rows.
+        // Otherwise keep the individual destinations for vectored reads.
+        let limit = if part.direct_rows(self.out.shape) {
+            (limit / row_bytes).min(max_rows)
+        } else {
+            0
+        };
+        itertools::Either::Right(part.source_runs(max_rows, gap / row_bytes, limit).map(
+            move |(run, runs)| {
+                let start =
+                    offset + (run.inner.start()[axis] - part.inner.start()[axis]) * row_bytes;
+                let end = start + run.inner.shape()[axis] * row_bytes;
+                (
+                    start..end,
+                    Self {
+                        out: self.out,
+                        runs,
+                        parts: vec![run],
+                    },
+                )
+            },
+        ))
     }
     pub(super) fn should_split_slice_at_gaps(&self, max_gap: u64) -> bool {
         matches!(self.parts.as_slice(), [part] if part.is_slice() && part.gap_split_axis(self.out.size, max_gap).is_some())
@@ -333,6 +365,7 @@ impl<'env> Destination<'env> {
             );
             Self {
                 out: self.out,
+                runs: 1,
                 parts: vec![slice],
             }
             .raw_read_windows()
@@ -396,6 +429,7 @@ impl<'env> Destination<'env> {
         let windows = if self.separate_windows() {
             Either::Left(self.parts.into_iter().map(move |part| Self {
                 out: self.out,
+                runs: 1,
                 parts: vec![part],
             }))
         } else {

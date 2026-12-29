@@ -113,23 +113,29 @@ impl Projection {
         self.indexed.is_none()
     }
 
+    fn cut(subset: &ArraySubset, axis: usize, start: u64, len: u64) -> ArraySubset {
+        ArraySubset::from(subset.start().iter().enumerate().map(|(d, &base)| {
+            if d == axis {
+                start..start + len
+            } else {
+                base..base + subset.shape()[d]
+            }
+        }))
+    }
+
     // Slice a contiguous interval on one axis. Source coordinates are absolute
     // within this chunk, and output positions are relative to the projection.
     fn interval(&self, axis: usize, source: u64, position: u64, len: u64) -> Self {
-        let cut = |subset: &ArraySubset, start| {
-            ArraySubset::from(subset.start().iter().enumerate().map(|(d, &base)| {
-                if d == axis {
-                    start..start + len
-                } else {
-                    base..base + subset.shape()[d]
-                }
-            }))
-        };
         Self::new(
             None,
             self.inner.clone(),
-            cut(&self.source, source),
-            cut(&self.output, self.output.start()[axis] + position),
+            Self::cut(&self.source, axis, source, len),
+            Self::cut(
+                &self.output,
+                axis,
+                self.output.start()[axis] + position,
+                len,
+            ),
         )
     }
 
@@ -177,13 +183,17 @@ impl Projection {
     // Grouping by inner chunk has already clipped the mapping. Consecutive
     // positions are required as well as consecutive coordinates. Revisited
     // chunks may have non-contiguous positions in the original mapping.
-    pub(super) fn source_runs(&self, max_rows: u64) -> impl Iterator<Item = Self> + '_ {
+    pub(super) fn source_runs(
+        &self,
+        max_rows: u64,
+        gap: u64,
+        limit: u64,
+    ) -> impl Iterator<Item = (Self, usize)> + '_ {
         let (index, rows) = self.indexed.as_ref().expect("eligible integer selection");
         let axis = index.axis;
         let mut positions = Self::row_positions(rows).peekable();
-        std::iter::from_fn(move || {
+        let mut runs = std::iter::from_fn(move || {
             let first = positions.next()?;
-            let start = index.indices[first];
             let mut end = first + 1;
             while ((end - first) as u64) < max_rows
                 && positions
@@ -192,37 +202,94 @@ impl Projection {
             {
                 end += 1;
             }
-            let count = (end - first) as u64;
-            let mut source = self.inner.to_ranges();
-            source[axis] = start..start + count;
-            let source = ArraySubset::new_with_ranges(&source);
-            let slot = index.output_position(&self.output, first);
-            let consecutive = (!index.reverse && index.positions.is_none())
-                || (first..end)
-                    .enumerate()
-                    .all(|(i, p)| index.output_position(&self.output, p) == slot + i as u64);
-            let mut output = self.output.to_ranges();
-            for (d, range) in output.iter_mut().enumerate() {
-                if d != axis {
-                    let offset = source.start()[d] - self.source.start()[d];
-                    let begin = range.start + offset;
-                    *range = begin..begin + source.shape()[d];
-                } else if consecutive {
-                    *range = slot..slot + count;
-                }
+            Some(first..end)
+        })
+        .peekable();
+        // Only a strictly increasing source permits closing a window online.
+        let ordered = gap > 0
+            && limit >= 3
+            && matches!(rows, OrthogonalIndex::Range(_))
+            && Self::row_positions(rows)
+                .map(|p| index.indices[p])
+                .is_sorted_by(|a, b| a < b);
+        std::iter::from_fn(move || {
+            let run = runs.next()?;
+            let first = run.start;
+            let start = index.indices[first];
+            let mut end = run.end;
+            let mut n = 1;
+            while ordered
+                && let Some(next) = runs.next_if(|next| {
+                    index.indices[next.start] - index.indices[end - 1] - 1 <= gap
+                        && index.indices[next.end - 1] - start < limit
+                })
+            {
+                end = next.end;
+                n += 1;
             }
-            Some(Self {
-                inner: source.clone(),
-                source,
-                output: ArraySubset::new_with_ranges(&output),
-                indexed: (!consecutive).then(|| {
-                    (
+            let count = index.indices[end - 1] - start + 1;
+            let inner = Self::cut(&self.inner, axis, start, count);
+            let slot = index.output_position(&self.output, first);
+            let packed = n == 1
+                && ((!index.reverse && index.positions.is_none())
+                    || (first..end)
+                        .enumerate()
+                        .all(|(i, p)| index.output_position(&self.output, p) == slot + i as u64));
+            let part = if packed {
+                let output = self.row_output(&inner, axis, slot..slot + count);
+                Self::new(None, inner.clone(), inner, output)
+            } else {
+                // Keep both original origins. The gather rebases against inner once.
+                Self {
+                    inner,
+                    source: self.source.clone(),
+                    output: self.output.clone(),
+                    indexed: Some((
                         Arc::clone(index),
                         OrthogonalIndex::Range(first as u64..end as u64),
-                    )
-                }),
-            })
+                    )),
+                }
+            };
+            Some((part, n))
         })
+    }
+
+    fn row_output(
+        &self,
+        inner: &ArraySubset,
+        axis: usize,
+        slots: std::ops::Range<u64>,
+    ) -> ArraySubset {
+        ArraySubset::from(self.output.start().iter().enumerate().map(|(d, &base)| {
+            if d == axis {
+                slots.clone()
+            } else {
+                let start = base + (inner.start()[d] - self.source.start()[d]);
+                start..start + inner.shape()[d]
+            }
+        }))
+    }
+
+    pub(super) fn direct_rows(&self, shape: &[u64]) -> bool {
+        let Some((index, _)) = &self.indexed else {
+            return false;
+        };
+        !index.reverse
+            && index.positions.is_none()
+            && self.inner.shape()[index.axis + 1..] == shape[index.axis + 1..]
+    }
+
+    // A merged source range can still write into a single packed output.
+    pub(super) fn packed_rows(&self) -> Result<(ArraySubset, &[u64])> {
+        let Some((index, OrthogonalIndex::Range(rows))) = &self.indexed else {
+            return Err("invalid source mapping".into());
+        };
+        let base = self.output.start()[index.axis];
+        let output = self.row_output(&self.inner, index.axis, base + rows.start..base + rows.end);
+        Ok((
+            output,
+            &index.indices[row_position(rows.start)..row_position(rows.end)],
+        ))
     }
 
     pub(super) fn index_axis(&self) -> usize {
@@ -248,7 +315,12 @@ impl Projection {
         };
         // The raw window contains exactly one point on each leading axis.
         bounded.inner = bounded.inner.overlap(&self.source).unwrap();
-        Some(bounded.source_runs(u64::MAX).collect())
+        Some(
+            bounded
+                .source_runs(u64::MAX, 0, 0)
+                .map(|(p, _)| p)
+                .collect(),
+        )
     }
 
     // Work outwards in C order. Once a gap exceeds the limit, all outer

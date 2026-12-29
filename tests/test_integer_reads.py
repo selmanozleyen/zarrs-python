@@ -580,3 +580,41 @@ def test_source_runs_keep_mapping_positions(tmp_path, compressors, tiles):
     ]
     read(items, out, (0, 4096))
     np.testing.assert_array_equal(out, data[[2, 3, 7, 8, 60, 61]])
+
+
+@pytest.mark.parametrize("limit", [4, 5, 64])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_gapped_runs_into_packed_rows(tmp_path, limit, sharded):
+    from zarrs._internal import ChunkItem
+
+    data = np.arange(2 * 256 * 1024, dtype=np.int32).reshape(2, 256, 1024)
+    zarr.create_array(
+        tmp_path,
+        data=data,
+        chunks=(1, 128, 1024) if sharded else data.shape,
+        shards=data.shape if sharded else None,
+        compressors=None,
+    )
+    # Two two-row runs fit together at exactly five rows. The far row
+    # qualifies the selection for sparse reads with the default split gate.
+    rows = np.array([3, 4, 6, 7, 9, 10, 126], dtype=np.int64)
+    with zarr.config.set({"codec_pipeline.strict": True}):
+        a = zarr.open_array(tmp_path, mode="r")
+        read = a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index
+        for target in (
+            slice(None),
+            np.arange(6, -1, -1),
+            np.array([2, 6, 0, 3, 4, 5, 1]),
+        ):
+            out = np.full((1, len(rows), 1024), -1, dtype=np.int32)
+            item = ChunkItem(
+                "c/0/0/0",
+                [slice(1, 2), rows, slice(None)],
+                data.shape,
+                [slice(None), target, slice(None)],
+                out.shape,
+            )
+            read([item], out, (4096, limit * 4096))
+            expected = np.empty_like(out)
+            expected[:, target, :] = data[1:2, rows, :]
+            np.testing.assert_array_equal(out, expected)
