@@ -125,7 +125,6 @@ struct Output<'a> {
 }
 pub(super) struct Destination<'a> {
     out: Output<'a>,
-    pub(super) runs: usize,
     parts: Vec<Projection>,
 }
 impl<'a> Output<'a> {
@@ -184,7 +183,6 @@ impl ChunkReader {
                     item.shape,
                     Destination {
                         out,
-                        runs: 1,
                         parts: vec![part],
                     },
                 ));
@@ -230,7 +228,6 @@ impl<'env> Destination<'env> {
                     .entry(coord)
                     .or_insert_with(|| Self {
                         out: self.out,
-                        runs: 1,
                         parts: Vec::new(),
                     })
                     .parts
@@ -248,23 +245,7 @@ impl<'env> Destination<'env> {
         };
         Ok(Some(ArrayBytesTarget::Fixed(self.out.view(subset)?)))
     }
-    pub(super) fn direct_view(
-        &mut self,
-    ) -> Result<(ArrayBytesFixedDisjointView<'_>, Option<&[u64]>)> {
-        if self.runs > 1 {
-            let (subset, rows) = self.parts[0].packed_rows()?;
-            return Ok((self.out.view(subset)?, Some(rows)));
-        }
-        let Some(ArrayBytesTarget::Fixed(view)) = self.decode_target()? else {
-            return Err("invalid direct target".into());
-        };
-        Ok((view, None))
-    }
-
     pub(super) fn contiguous_slice(&self) -> bool {
-        if self.runs > 1 {
-            return true;
-        }
         matches!(self.parts.as_slice(), [part] if part.is_slice()
             && part.is_whole_slice() && part.output_is_contiguous(self.out.shape))
     }
@@ -289,49 +270,66 @@ impl<'env> Destination<'env> {
         part.sparse_row_bytes(bytemuck::must_cast_slice(inner), self.out.size, gap)
     }
 
+    pub(super) fn ordered_rows(&self) -> bool {
+        self.parts[0].ordered_rows(self.out.shape) && self.parts[0].useful_split()
+    }
+
+    pub(super) fn direct_view(
+        &mut self,
+    ) -> Result<(ArrayBytesFixedDisjointView<'_>, Option<&[u64]>)> {
+        let [part] = self.parts.as_slice() else {
+            return Err("invalid direct target".into());
+        };
+        if part.is_slice() {
+            return Ok((self.out.view(part.output.clone())?, None));
+        }
+        let (subset, rows) = part.packed_rows()?;
+        Ok((self.out.view(subset)?, Some(rows)))
+    }
+
+    pub(super) fn project_rows(&self, rows: std::ops::Range<usize>) -> Self {
+        Self {
+            out: self.out,
+            parts: vec![self.parts[0].project_rows(rows)],
+        }
+    }
+
     pub(super) fn sparse_windows(
         &self,
         offset: u64,
         row_bytes: u64,
         ahead: usize,
-        (gap, limit): (u64, u64),
+    ) -> impl Iterator<Item = (std::ops::Range<u64>, std::ops::Range<usize>)> + '_ {
+        let part = &self.parts[0];
+        let max_rows = (ahead as u64 / row_bytes).max(1);
+        part.source_runs(max_rows).map(move |(row, positions)| {
+            let start = offset + row * row_bytes;
+            (start..start + positions.len() as u64 * row_bytes, positions)
+        })
+    }
+
+    pub(super) fn explicit_windows(
+        &self,
+        window: std::ops::Range<u64>,
+        row_bytes: u64,
+        ahead: usize,
     ) -> impl Iterator<Item = (std::ops::Range<u64>, Self)> + '_ {
         let part = &self.parts[0];
-        let axis = part.index_axis();
-        let max_rows = (ahead as u64 / row_bytes).max(1);
-        let full = part.inner.shape()[axis];
-        if full <= max_rows && !part.useful_split() {
+        if part.inner.shape()[part.index_axis()] <= (ahead as u64 / row_bytes).max(1)
+            && !part.useful_split()
+        {
             return itertools::Either::Left(std::iter::once((
-                offset..offset + full * row_bytes,
+                window,
                 Self {
                     out: self.out,
-                    runs: 1,
                     parts: self.parts.clone(),
                 },
             )));
         }
-        // Compact only when one output view can represent all the rows.
-        // Otherwise keep the individual destinations for vectored reads.
-        let limit = if part.direct_rows(self.out.shape) {
-            (limit / row_bytes).min(max_rows)
-        } else {
-            0
-        };
-        itertools::Either::Right(part.source_runs(max_rows, gap / row_bytes, limit).map(
-            move |(run, runs)| {
-                let start =
-                    offset + (run.inner.start()[axis] - part.inner.start()[axis]) * row_bytes;
-                let end = start + run.inner.shape()[axis] * row_bytes;
-                (
-                    start..end,
-                    Self {
-                        out: self.out,
-                        runs,
-                        parts: vec![run],
-                    },
-                )
-            },
-        ))
+        itertools::Either::Right(
+            self.sparse_windows(window.start, row_bytes, ahead)
+                .map(|(r, p)| (r, self.project_rows(p))),
+        )
     }
     pub(super) fn should_split_slice_at_gaps(&self, max_gap: u64) -> bool {
         matches!(self.parts.as_slice(), [part] if part.is_slice() && part.gap_split_axis(self.out.size, max_gap).is_some())
@@ -365,7 +363,6 @@ impl<'env> Destination<'env> {
             );
             Self {
                 out: self.out,
-                runs: 1,
                 parts: vec![slice],
             }
             .raw_read_windows()
@@ -429,7 +426,6 @@ impl<'env> Destination<'env> {
         let windows = if self.separate_windows() {
             Either::Left(self.parts.into_iter().map(move |part| Self {
                 out: self.out,
-                runs: 1,
                 parts: vec![part],
             }))
         } else {

@@ -618,3 +618,34 @@ def test_gapped_runs_into_packed_rows(tmp_path, limit, sharded):
             expected = np.empty_like(out)
             expected[:, target, :] = data[1:2, rows, :]
             np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize("ahead", [192, 1024, 1 << 20])
+def test_packed_rows_across_batch_boundaries(tmp_path, ahead):
+    from zarrs._internal import ChunkItem
+
+    data = np.arange(20001 * 16, dtype=np.int32).reshape(-1, 16)
+    zarr.create_array(tmp_path, data=data, chunks=data.shape, compressors=None)
+    with zarr.config.set(
+        {
+            "codec_pipeline.strict": True,
+            "codec_pipeline.read_workers": 1,
+            "codec_pipeline.decode_workers": 1,
+            "codec_pipeline.read_ahead_bytes": ahead,
+            "codec_pipeline.uncompressed_split_min_avg_gap_bytes": 0,
+        }
+    ):
+        a = zarr.open_array(tmp_path, mode="r")
+        read = a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index
+        # The long selection crosses two vectored batches in one packed read.
+        for rows, limit in (
+            (np.array([0, 2, 4, 6, 10000]), 448),
+            (np.array([0, 10000, 2]), 256),
+            (np.r_[1:4099:2, 20000], 1 << 20),
+        ):
+            out = np.full((len(rows), 16), -1, dtype=np.int32)
+            item = ChunkItem(
+                "c/0/0", [rows, slice(None)], data.shape, [slice(None)] * 2, out.shape
+            )
+            read([item], out, (64, limit))
+            np.testing.assert_array_equal(out, data[rows])

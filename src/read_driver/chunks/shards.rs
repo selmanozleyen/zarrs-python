@@ -213,44 +213,71 @@ impl<'s, 'env> ReadSession<'s, 'env> {
     }
 }
 
+// Bound worker scratch before constructing the filesystem's iovecs.
+// Contiguous destinations can use the full 1,024 entries in one call.
+const OUTPUT_BATCH: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    Encoded,
+    Raw,
+    // Source ranges were merged in order into a contiguous output mapping.
+    PackedRows,
+}
+
 impl Read<Destination<'_>> {
     fn read_into_output(&mut self, file: &FilesystemReadHandle) -> Result<()> {
-        let count = self.parts.iter().map(|(_, d)| d.runs).sum();
-        let mut views = Vec::with_capacity(self.parts.len());
-        for (range, dest) in &mut self.parts {
-            views.push((range, dest.direct_view()?));
-        }
-        let mut gaps = Vec::with_capacity(count);
-        let mut buffers = Vec::with_capacity(count);
-        let mut end = self.range.start;
-        for (range, (view, rows)) in &mut views {
-            // SAFETY: views form a validated disjoint partition. A successful direct
-            // read must fill every buffer.
-            let mut dst = unsafe { view.as_mut_slice() }.ok_or("non-contiguous output")?;
-            if let Some(rows) = rows {
-                let stride = dst.len() / rows.len();
-                for run in rows.chunk_by(|a, b| *a + 1 == *b) {
-                    let start = range.start + (run[0] - rows[0]) * stride as u64;
+        for parts in self.parts.chunks_mut(OUTPUT_BATCH) {
+            let mut views = Vec::with_capacity(parts.len());
+            for (range, dest) in parts {
+                views.push((range, dest.direct_view()?));
+            }
+            let capacity = match views.as_slice() {
+                [(_, (_, Some(rows)))] => rows.len().min(OUTPUT_BATCH),
+                _ => views.len(),
+            };
+            let mut buffers = Vec::with_capacity(capacity);
+            let mut gaps = Vec::with_capacity(capacity);
+            let mut offset = 0;
+            let mut end = 0;
+            for (range, (view, rows)) in &mut views {
+                // SAFETY: views form a validated disjoint partition. Each
+                // iteration splits off a fresh prefix of the current view.
+                let mut dst = unsafe { view.as_mut_slice() }.ok_or("non-contiguous output")?;
+                let spans = if let Some(rows) = rows {
+                    let stride = dst.len() / rows.len();
+                    let base = range.start;
+                    let origin = rows[0];
+                    itertools::Either::Left(rows.chunk_by(|a, b| *a + 1 == *b).map(move |run| {
+                        (base + (run[0] - origin) * stride as u64, run.len() * stride)
+                    }))
+                } else {
+                    itertools::Either::Right(std::iter::once((range.start, dst.len())))
+                };
+                for (start, len) in spans {
+                    if buffers.is_empty() {
+                        offset = start;
+                        end = start;
+                    }
                     gaps.push(usize::try_from(start - end).map_err(|_| "gap too large")?);
-                    let (piece, rest) = dst.split_at_mut(run.len() * stride);
-                    buffers.push(piece);
-                    end = start + (run.len() * stride) as u64;
+                    let (piece, rest) = dst.split_at_mut(len);
                     dst = rest;
+                    buffers.push(piece);
+                    end = start + len as u64;
+                    if buffers.len() == OUTPUT_BATCH {
+                        file.read_exact_vectored_at(offset, &mut buffers, &gaps)?;
+                        buffers.clear();
+                        gaps.clear();
+                    }
                 }
-                if !dst.is_empty() {
-                    return Err("incomplete destination".into());
+                if !dst.is_empty() || end != range.end {
+                    return Err("unexpected direct read length".into());
                 }
-            } else {
-                gaps.push(usize::try_from(range.start - end).map_err(|_| "gap too large")?);
-                end = range.start + dst.len() as u64;
-                buffers.push(dst);
             }
-            if end != range.end {
-                return Err("unexpected direct read length".into());
+            if !buffers.is_empty() {
+                file.read_exact_vectored_at(offset, &mut buffers, &gaps)?;
             }
         }
-        // Only gaps already approved by the coalescer occur here.
-        file.read_exact_vectored_at(self.range.start, &mut buffers, &gaps)?;
         Ok(())
     }
 }
@@ -282,14 +309,48 @@ impl Group {
                 / session.max_in_flight()
                 / size_of::<(Range<u64>, Destination<'_>)>())
             .max(session.max_in_flight());
-            // A later tile can change the first merge. Keep the existing sorter for multiple windows.
-            let (gap, limit) = session.coalescing;
-            let policy = (
-                self.reader.effective_raw_gap(gap),
-                if present.len() == 1 { limit } else { 0 },
-            );
+            if let [(window, dest)] = present.as_slice()
+                && session.read_into_storage().is_some()
+                && dest.ordered_rows()
+            {
+                let mut runs = dest.sparse_windows(window.start, stride, session.driver.ahead);
+                let (gap, limit) = session.coalescing;
+                loop {
+                    // Limit logical runs before merging. All windows are partial
+                    // and mapping positions are consecutive in file order.
+                    let reads: Vec<_> = coalesce_ordered(
+                        runs.by_ref().take(capacity),
+                        self.reader.effective_raw_gap(gap),
+                        limit,
+                        None,
+                        |positions: &mut Range<usize>, _, rows| {
+                            if positions.start == positions.end {
+                                positions.start = rows.start;
+                            }
+                            positions.end = rows.end;
+                        },
+                    )
+                    .map(|(range, rows)| Read {
+                        range: range.clone(),
+                        parts: vec![(range, dest.project_rows(rows))],
+                    })
+                    .collect();
+                    if reads.is_empty() {
+                        return Ok(());
+                    }
+                    self.clone()
+                        .dispatch(
+                            session,
+                            key.clone(),
+                            reads,
+                            raw_object_size,
+                            ReadMode::PackedRows,
+                        )
+                        .await?;
+                }
+            }
             let mut runs = present.iter().flat_map(|(window, dest)| {
-                dest.sparse_windows(window.start, stride, session.driver.ahead, policy)
+                dest.explicit_windows(window.clone(), stride, session.driver.ahead)
             });
             loop {
                 let batch: Vec<_> = runs.by_ref().take(capacity).collect();
@@ -356,19 +417,38 @@ impl Group {
         } else {
             None
         };
-        let mut reads = coalesce_byte_ranges(present, gap, limit, partial);
+        let reads = coalesce_byte_ranges(present, gap, limit, partial);
+        let mode = if raw {
+            ReadMode::Raw
+        } else {
+            ReadMode::Encoded
+        };
+        self.dispatch(session, key, reads, raw_object_size, mode)
+            .await
+    }
+
+    async fn dispatch<'env>(
+        self,
+        session: ReadSession<'_, 'env>,
+        key: StoreKey,
+        mut reads: Vec<Read<Destination<'env>>>,
+        raw_object_size: Option<u64>,
+        mode: ReadMode,
+    ) -> Result<()> {
         // A direct read needs no per-range handoff to a decoder. When the
         // request fits the budget, dispatch the independent reads together.
+        let raw = mode != ReadMode::Encoded;
         if raw
             && let Some((store, scope)) = session.read_into_storage()
             && let Some(bytes) = reads.iter().try_fold(0usize, |n, read| {
                 n.checked_add(usize::try_from(read.range.end - read.range.start).ok()?)
             })
             && bytes <= session.driver.ahead
-            && reads.iter().all(|read| {
-                read.parts.iter().all(|(_, d)| d.contiguous_slice())
-                    && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
-            })
+            && (mode == ReadMode::PackedRows
+                || reads.iter().all(|read| {
+                    read.parts.iter().all(|(_, d)| d.contiguous_slice())
+                        && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
+                }))
         {
             let reads_per_group = reads.len().div_ceil(session.driver.readers).max(1);
             let permit = session.budget.reserve_bytes(bytes).await;
@@ -474,39 +554,75 @@ fn coalesce_byte_ranges<S>(
     partial: Option<(u64, u64)>,
 ) -> Vec<Read<S>> {
     parts.sort_by_key(|(r, _)| r.start);
-    let mut reads = Vec::<Read<S>>::new();
-    // A contained window does not change the right boundary of a merged read.
-    let mut tail_partial = false;
-    for (range, part) in parts {
-        let is_partial = partial.is_some_and(|(len, _)| range.end - range.start < len);
-        let max_gap = match partial {
-            Some((_, raw_gap)) if tail_partial || is_partial => gap.min(raw_gap),
-            _ => gap,
-        };
-        if let Some(last) = reads.last_mut()
-            && range.start.saturating_sub(last.range.end) <= max_gap
-            // Contained ranges add no bytes, even if the first read exceeds the cap.
-            && (range.end <= last.range.end || range.end - last.range.start <= limit)
-        {
-            if range.end > last.range.end {
-                last.range.end = range.end;
-                tail_partial = is_partial;
+    coalesce_ordered(
+        parts.into_iter(),
+        gap,
+        limit,
+        partial,
+        |units: &mut Vec<_>, range, part| units.push((range, part)),
+    )
+    .map(|(range, parts)| Read { range, parts })
+    .collect()
+}
+
+// Ordinary reads keep each consumer. Ordered integer rows need only the
+// interval of mapping positions for a completed read.
+fn coalesce_ordered<S, T: Default>(
+    pieces: impl Iterator<Item = (Range<u64>, S)>,
+    gap: u64,
+    limit: u64,
+    partial: Option<(u64, u64)>,
+    mut add: impl FnMut(&mut T, Range<u64>, S),
+) -> impl Iterator<Item = (Range<u64>, T)> {
+    let mut pieces = pieces.peekable();
+    let small = move |r: &Range<u64>| partial.is_some_and(|(len, _)| r.end - r.start < len);
+    std::iter::from_fn(move || {
+        let (mut range, first) = pieces.next()?;
+        let mut parts = T::default();
+        let mut tail = small(&range);
+        add(&mut parts, range.clone(), first);
+        while let Some((next, part)) = pieces.next_if(|(next, _)| {
+            let max_gap = match partial {
+                Some((_, raw)) if tail || small(next) => raw.min(gap),
+                _ => gap,
+            };
+            next.start.saturating_sub(range.end) <= max_gap
+                && (next.end <= range.end || next.end - range.start <= limit)
+        }) {
+            // Contained windows do not change the right boundary.
+            if next.end > range.end {
+                range.end = next.end;
+                tail = small(&next);
             }
-            last.parts.push((range, part));
-        } else {
-            tail_partial = is_partial;
-            reads.push(Read {
-                range: range.clone(),
-                parts: vec![(range, part)],
-            });
+            add(&mut parts, next, part);
         }
-    }
-    reads
+        Some((range, parts))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordered_coalescing_stops_at_the_logical_run_budget() {
+        let input = [0..64, 128..192, 256..320, 384..448, 640000..640064];
+        let mut runs = input.into_iter().enumerate().map(|(i, r)| (r, i));
+        let mut next_batch = || {
+            coalesce_ordered(
+                runs.by_ref().take(2),
+                64,
+                448,
+                None,
+                |slots: &mut Vec<_>, _, i| slots.push(i),
+            )
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(next_batch(), [(0..192, vec![0, 1])]);
+        assert_eq!(next_batch(), [(256..448, vec![2, 3])]);
+        assert_eq!(next_batch(), [(640000..640064, vec![4])]);
+        assert!(next_batch().is_empty());
+    }
+
     #[test]
     fn interleaving_visits_each_read_once() {
         let order = |n, workers| interleave_reads((0..n).collect(), workers).collect::<Vec<_>>();

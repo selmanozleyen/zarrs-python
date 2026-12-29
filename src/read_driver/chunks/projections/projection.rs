@@ -186,13 +186,10 @@ impl Projection {
     pub(super) fn source_runs(
         &self,
         max_rows: u64,
-        gap: u64,
-        limit: u64,
-    ) -> impl Iterator<Item = (Self, usize)> + '_ {
+    ) -> impl Iterator<Item = (u64, std::ops::Range<usize>)> + '_ {
         let (index, rows) = self.indexed.as_ref().expect("eligible integer selection");
-        let axis = index.axis;
         let mut positions = Self::row_positions(rows).peekable();
-        let mut runs = std::iter::from_fn(move || {
+        std::iter::from_fn(move || {
             let first = positions.next()?;
             let mut end = first + 1;
             while ((end - first) as u64) < max_rows
@@ -202,56 +199,41 @@ impl Projection {
             {
                 end += 1;
             }
-            Some(first..end)
+            Some((
+                index.indices[first] - self.inner.start()[index.axis],
+                first..end,
+            ))
         })
-        .peekable();
-        // Only a strictly increasing source permits closing a window online.
-        let ordered = gap > 0
-            && limit >= 3
-            && matches!(rows, OrthogonalIndex::Range(_))
-            && Self::row_positions(rows)
-                .map(|p| index.indices[p])
-                .is_sorted_by(|a, b| a < b);
-        std::iter::from_fn(move || {
-            let run = runs.next()?;
-            let first = run.start;
-            let start = index.indices[first];
-            let mut end = run.end;
-            let mut n = 1;
-            while ordered
-                && let Some(next) = runs.next_if(|next| {
-                    index.indices[next.start] - index.indices[end - 1] - 1 <= gap
-                        && index.indices[next.end - 1] - start < limit
-                })
-            {
-                end = next.end;
-                n += 1;
+    }
+
+    pub(super) fn project_rows(&self, rows: std::ops::Range<usize>) -> Self {
+        let (index, _) = self.indexed.as_ref().expect("eligible integer selection");
+        let axis = index.axis;
+        let start = index.indices[rows.start];
+        let count = index.indices[rows.end - 1] - start + 1;
+        let inner = Self::cut(&self.inner, axis, start, count);
+        let slot = index.output_position(&self.output, rows.start);
+        let consecutive = count == rows.len() as u64
+            && ((!index.reverse && index.positions.is_none())
+                || rows
+                    .clone()
+                    .enumerate()
+                    .all(|(i, p)| index.output_position(&self.output, p) == slot + i as u64));
+        if consecutive {
+            let output = self.row_output(&inner, axis, slot..slot + count);
+            Self::new(None, inner.clone(), inner, output)
+        } else {
+            // The gather rebases the original coordinates against this window.
+            Self {
+                inner,
+                source: self.source.clone(),
+                output: self.output.clone(),
+                indexed: Some((
+                    Arc::clone(index),
+                    OrthogonalIndex::Range(rows.start as u64..rows.end as u64),
+                )),
             }
-            let count = index.indices[end - 1] - start + 1;
-            let inner = Self::cut(&self.inner, axis, start, count);
-            let slot = index.output_position(&self.output, first);
-            let packed = n == 1
-                && ((!index.reverse && index.positions.is_none())
-                    || (first..end)
-                        .enumerate()
-                        .all(|(i, p)| index.output_position(&self.output, p) == slot + i as u64));
-            let part = if packed {
-                let output = self.row_output(&inner, axis, slot..slot + count);
-                Self::new(None, inner.clone(), inner, output)
-            } else {
-                // Keep both original origins. The gather rebases against inner once.
-                Self {
-                    inner,
-                    source: self.source.clone(),
-                    output: self.output.clone(),
-                    indexed: Some((
-                        Arc::clone(index),
-                        OrthogonalIndex::Range(first as u64..end as u64),
-                    )),
-                }
-            };
-            Some((part, n))
-        })
+        }
     }
 
     fn row_output(
@@ -270,13 +252,15 @@ impl Projection {
         }))
     }
 
-    pub(super) fn direct_rows(&self, shape: &[u64]) -> bool {
-        let Some((index, _)) = &self.indexed else {
+    pub(super) fn ordered_rows(&self, shape: &[u64]) -> bool {
+        let Some((index, OrthogonalIndex::Range(rows))) = &self.indexed else {
             return false;
         };
         !index.reverse
             && index.positions.is_none()
             && self.inner.shape()[index.axis + 1..] == shape[index.axis + 1..]
+            && index.indices[row_position(rows.start)..row_position(rows.end)]
+                .is_sorted_by(|a, b| a < b)
     }
 
     // A merged source range can still write into a single packed output.
@@ -317,8 +301,8 @@ impl Projection {
         bounded.inner = bounded.inner.overlap(&self.source).unwrap();
         Some(
             bounded
-                .source_runs(u64::MAX, 0, 0)
-                .map(|(p, _)| p)
+                .source_runs(u64::MAX)
+                .map(|(_, rows)| bounded.project_rows(rows))
                 .collect(),
         )
     }
@@ -432,12 +416,7 @@ impl Projection {
         }) {
             return None;
         }
-        let mut start = self.output.start().to_vec();
-        for (d, offset) in start.iter_mut().enumerate() {
-            *offset += inner.start()[d] - self.source.start()[d];
-        }
-        start[axis] = first;
-        ArraySubset::new_with_start_shape(start, inner.shape()).ok()
+        Some(self.row_output(inner, axis, first..first + inner.shape()[axis]))
     }
 
     pub(super) fn gather_into_output(&self, bytes: Option<&[u8]>, out: Output<'_>) -> Result<()> {
@@ -604,6 +583,39 @@ mod tests {
         assert_eq!(part.gap_split_axis(4, 27), Some(1));
         assert_eq!(part.gap_split_axis(4, 28), Some(0));
         assert_eq!(part.gap_split_axis(4, 508), None);
+    }
+
+    #[test]
+    fn packed_rows_preserve_mapping_origins() {
+        let selection = |values: Vec<u64>, reverse| {
+            let count = values.len() as u64;
+            let index = Indexed {
+                axis: 1,
+                bounds: 2..31,
+                indices: Arc::new(values),
+                reverse,
+                positions: None,
+            };
+            Projection::new(
+                Some(Arc::new(index)),
+                ArraySubset::new_with_ranges(&[2..3, 2..31, 0..16]),
+                ArraySubset::new_with_ranges(&[2..3, 0..32, 0..16]),
+                ArraySubset::new_with_ranges(&[3..4, 7..7 + count, 0..16]),
+            )
+        };
+        let shape = &[4, 12, 16];
+        let ordered = selection(vec![2, 3, 26, 28, 30], false);
+        assert!(ordered.ordered_rows(shape));
+        assert!(!ordered.ordered_rows(&[4, 12, 32]));
+        assert!(!selection(vec![2, 30, 3], false).ordered_rows(shape));
+        assert!(!selection(vec![2, 2, 30], false).ordered_rows(shape));
+        assert!(!selection(vec![2, 3, 30], true).ordered_rows(shape));
+        let part = ordered.project_rows(2..5);
+        let (output, rows) = part.packed_rows().unwrap();
+        assert_eq!(rows, &[26, 28, 30]);
+        assert_eq!(output.to_ranges(), [3..4, 9..12, 0..16]);
+        assert_eq!(part.inner.to_ranges(), [2..3, 26..31, 0..16]);
+        assert!(part.whole_chunk_destination().is_none());
     }
 
     #[test]
