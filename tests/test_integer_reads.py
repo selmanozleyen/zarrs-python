@@ -676,3 +676,56 @@ def test_gapped_planes_across_read_ahead(tmp_path, ahead, missing):
     ):
         a = zarr.open_array(tmp_path, mode="r")
         np.testing.assert_array_equal(a.oindex[rows, :, :], data[rows])
+
+
+def test_sharded_batch_rejects_mismatched_rank(tmp_path):
+    from zarrs._internal import ChunkItem
+
+    zarr.create_array(
+        tmp_path, shape=(8,), chunks=(2,), shards=(4,), dtype="i4", compressors=None
+    )
+    a = zarr.open_array(tmp_path, mode="r")
+    out = np.empty((2, 2), dtype="i4")
+    items = [
+        ChunkItem(
+            "c/0",
+            [slice(0, 1), np.array([0, 3])],
+            (2, 4),
+            [slice(i, i + 1), slice(None)],
+            out.shape,
+        )
+        for i in range(2)
+    ]
+    with pytest.raises(RuntimeError, match="dimensions differ"):
+        a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index(
+            items, out, (0, 4096)
+        )
+
+
+@pytest.mark.parametrize("ahead", [8192, 2**20])
+def test_sharded_batch_with_dense_and_sparse_inner_rows(tmp_path, ahead):
+    from zarrs._internal import ChunkItem
+
+    data = np.arange(128 * 1024, dtype="i4").reshape(128, 1024)
+    zarr.create_array(
+        tmp_path, data=data, chunks=(4, 1024), shards=data.shape, compressors=None
+    )
+    with zarr.config.set(
+        {
+            "codec_pipeline.read_ahead_bytes": ahead,
+            "codec_pipeline.uncompressed_split_min_avg_gap_bytes": 0,
+        }
+    ):
+        a = zarr.open_array(tmp_path, mode="r")
+        read = a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index
+        first = np.array([1, 0, 1, 0, 70, 72])
+        second = np.array([7, 9, 79, 81])
+        out = np.empty((10, 1024), dtype="i4")
+        items = [
+            ChunkItem(
+                "c/0/0", [rows, slice(None)], data.shape, [dest, slice(None)], out.shape
+            )
+            for rows, dest in [(first, slice(0, 6)), (second, slice(6, 10))]
+        ]
+        read(items, out, (4096, 2**20))
+        np.testing.assert_array_equal(out, data[np.r_[first, second]])

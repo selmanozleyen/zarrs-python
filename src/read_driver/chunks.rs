@@ -80,23 +80,24 @@ impl ChunkReader {
                 .zip(s.subchunk_shape())
                 .all(|(n, d)| n.get() % d.get() == 0)
         });
+        if shard.is_some_and(|s| s.subchunk_shape().len() != shape.len()) {
+            return Err("shard and inner chunk dimensions differ".into());
+        }
         let raw = match shard {
             Some(s) => s.inner_codecs().is_decode_passthrough(s.subchunk_shape())?,
             None => self.codec.is_decode_passthrough(&shape)?,
         };
         let partial = raw && session.source.supports_get_partial();
         // Preserve the single-request policy for native async stores.
-        let sparse = if partial && matches!(session.source, super::ReadSource::Sync(..)) {
-            selection.sparse_row_bytes(
+        let local = matches!(session.source, super::ReadSource::Sync(..));
+        if partial && local {
+            selection.plan_rows(
                 shard.map_or(&shape, |s| s.subchunk_shape()),
                 self.split_min_avg_gap,
-            )
-        } else {
-            None
-        };
+            );
+        }
         if let Some(shard) = shard {
             return shards::Group {
-                sparse,
                 reader: Self {
                     codec: Arc::clone(shard.inner_codecs()),
                     ..self.clone()
@@ -123,7 +124,8 @@ impl ChunkReader {
             let direct = selection.slices_only();
             let split_remote = matches!(session.source, super::ReadSource::Async(..))
                 && selection.should_split_slice_at_gaps(session.coalescing.0);
-            let mut windows = selection.raw_read_windows();
+            let sparse = selection.stride();
+            let mut windows = selection.raw_read_windows(local);
             if sparse.is_some()
                 || windows.len() > 1
                 || split_remote
@@ -131,7 +133,6 @@ impl ChunkReader {
             {
                 let parts = windows.collect::<Result<Vec<_>>>()?;
                 return shards::Group {
-                    sparse,
                     reader: self.clone(),
                     shape,
                     compute,

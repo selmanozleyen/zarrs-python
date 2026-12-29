@@ -7,6 +7,7 @@ use zarrs::array::{
     CodecChainBound, chunk_grid::RegularBoundedChunkGrid,
 };
 use zarrs::storage::StoreKey;
+use zarrs_codec::ArrayCodecTraits;
 
 mod projection;
 use projection::Projection;
@@ -192,28 +193,13 @@ impl ChunkReader {
     }
 }
 impl<'env> Destination<'env> {
-    // A single rectangle covers a shard only if it spans every axis. For a
-    // complete rectangle each inner chunk has the same output strides.
-    pub(super) fn whole_shard_for_slice(
-        &self,
-        inner: &ChunkShape,
-        direct: bool,
-    ) -> Result<Option<bool>> {
+    // A local raw slice can read the inner ranges by offset. Output layout
+    // determines how to consume them, not whether we request the index.
+    pub(super) fn whole_shard_for_slice(&self, direct: bool) -> Option<bool> {
         let [part] = self.parts.as_slice() else {
-            return Ok(None);
+            return None;
         };
-        if !part.is_slice() {
-            return Ok(None);
-        }
-        if !part.is_whole_slice() {
-            return Ok(Some(false));
-        }
-        let contiguous = direct
-            && ArraySubset::new_with_shape(bytemuck::must_cast_slice::<_, u64>(inner))
-                .contiguous_linearised_indices(self.out.shape)?
-                .len()
-                == 1;
-        Ok(Some(!contiguous))
+        part.is_slice().then(|| !direct && part.is_whole_slice())
     }
 
     pub(super) fn split_by_subchunk(
@@ -253,41 +239,108 @@ impl<'env> Destination<'env> {
     pub(super) fn slices_only(&self) -> bool {
         self.parts.iter().all(Projection::is_slice)
     }
-    fn separate_windows(&self) -> bool {
-        self.parts.len() > 1 && self.slices_only()
-    }
     pub(super) fn needs_full_chunk(&self, local_raw: bool) -> bool {
-        if local_raw && !self.separate_windows() {
-            return Projection::raw_read_window(&self.parts) == self.parts[0].inner;
+        if local_raw {
+            return self.parts.iter().all(|p| {
+                p.stride.is_none()
+                    && Projection::raw_read_window(std::slice::from_ref(p)) == p.inner
+            });
         }
-        // Encoded and remote indexed reads keep fetching whole inner chunks.
         !self.slices_only() || self.parts.iter().all(Projection::is_whole_slice)
     }
-    pub(super) fn sparse_row_bytes(&self, inner: &ChunkShape, gap: u64) -> Option<u64> {
-        let [part] = self.parts.as_slice() else {
-            return None;
-        };
-        part.sparse_row_bytes(bytemuck::must_cast_slice(inner), self.out.size, gap)
+
+    // Decide once per input before splitting it across inner chunks.
+    pub(super) fn plan_rows(&mut self, inner: &ChunkShape, gap: u64) {
+        for part in &mut self.parts {
+            part.stride =
+                part.sparse_row_bytes(bytemuck::must_cast_slice(inner), self.out.size, gap);
+        }
+    }
+
+    pub(super) fn stride(&self) -> Option<u64> {
+        self.parts[0].stride
     }
 
     pub(super) fn ordered_rows(&self) -> bool {
-        self.parts[0].ordered_rows(self.out.shape) && self.parts[0].useful_split()
+        self.parts[0].useful_split() && self.parts[0].ordered_rows()
     }
 
-    pub(super) fn direct_view(
-        &mut self,
-    ) -> Result<(ArrayBytesFixedDisjointView<'_>, Option<&[u64]>)> {
+    fn packed_view(&mut self) -> Result<Option<OutputView<'_>>> {
         let [part] = self.parts.as_slice() else {
-            return Err("invalid direct target".into());
+            return Ok(None);
         };
-        if part.is_slice() {
-            return Ok((self.out.view(part.output.clone())?, None));
-        }
-        let (subset, rows) = part.packed_rows()?;
-        Ok((self.out.view(subset)?, Some(rows)))
+        let Some((subset, rows, reverse)) = part.packed_rows(self.out.shape) else {
+            return Ok(None);
+        };
+        Ok(Some(OutputView {
+            view: self.out.view(subset)?,
+            rows,
+            reverse,
+        }))
     }
 
-    pub(super) fn project_rows(&self, rows: std::ops::Range<usize>) -> Self {
+    pub(super) fn can_read_directly(&self) -> bool {
+        self.contiguous_slice()
+            || matches!(self.parts.as_slice(), [part] if part.packed_layout(self.out.shape))
+    }
+
+    pub(super) fn direct_view(&mut self) -> Result<OutputView<'_>> {
+        if self.contiguous_slice() {
+            return Ok(OutputView {
+                view: self.out.view(self.parts[0].output.clone())?,
+                rows: &[],
+                reverse: false,
+            });
+        }
+        self.packed_view()?
+            .ok_or_else(|| "invalid direct target".into())
+    }
+
+    pub(super) fn consume_decoded_chunk(mut self, bytes: Option<&[u8]>) -> Result<()> {
+        let codec = self.out.codec;
+        if let Some(mut target) = self.packed_view()? {
+            if let Some(bytes) = bytes {
+                for (offset, dst) in target.spans()? {
+                    let i = offset as usize;
+                    dst.write_copy_of_slice(&bytes[i..i + dst.len()]);
+                }
+            } else {
+                target.view.fill(
+                    codec
+                        .fill_value()
+                        .ok_or("missing fill value")?
+                        .as_ne_bytes(),
+                )?;
+            }
+            return Ok(());
+        }
+        self.parts
+            .iter()
+            .try_for_each(|part| part.gather_into_output(bytes, self.out))
+    }
+
+    // Bind only after the source intervals are merged. A scatter may still
+    // write each constituent run directly even when the whole view cannot.
+    pub(super) fn bind_rows(
+        &self,
+        range: std::ops::Range<u64>,
+        rows: std::ops::Range<usize>,
+        stride: u64,
+    ) -> Vec<(std::ops::Range<u64>, Self)> {
+        let dest = self.project_rows(rows);
+        if !dest.parts[0].is_slice()
+            && !dest.parts[0].packed_layout(self.out.shape)
+            && dest.parts[0].useful_split()
+        {
+            return dest
+                .sparse_windows(range.start, stride, usize::MAX)
+                .map(|(r, p)| (r, dest.project_rows(p)))
+                .collect();
+        }
+        vec![(range, dest)]
+    }
+
+    fn project_rows(&self, rows: std::ops::Range<usize>) -> Self {
         Self {
             out: self.out,
             parts: vec![self.parts[0].project_rows(rows)],
@@ -311,25 +364,35 @@ impl<'env> Destination<'env> {
     pub(super) fn explicit_windows(
         &self,
         window: std::ops::Range<u64>,
-        row_bytes: u64,
         ahead: usize,
-    ) -> impl Iterator<Item = (std::ops::Range<u64>, Self)> + '_ {
+        gap: u64,
+    ) -> impl Iterator<Item = Result<(std::ops::Range<u64>, Self)>> + '_ {
+        use itertools::Either;
         let part = &self.parts[0];
-        if part.inner.shape()[part.index_axis()] <= (ahead as u64 / row_bytes).max(1)
-            && !part.useful_split()
+        if let Some(stride) = part.stride
+            && (part.useful_split()
+                || part.inner.shape()[part.index_axis()] > (ahead as u64 / stride).max(1))
         {
-            return itertools::Either::Left(std::iter::once((
-                window,
-                Self {
-                    out: self.out,
-                    parts: self.parts.clone(),
+            return Either::Left(
+                self.sparse_windows(window.start, stride, ahead)
+                    .map(|(r, p)| Ok((r, self.project_rows(p)))),
+            );
+        }
+        if self.should_split_slice_at_gaps(gap) {
+            return Either::Right(Either::Left(self.split_slice_windows(gap).map(
+                move |part| {
+                    let (local, dest) = part?;
+                    Ok((window.start + local.start..window.start + local.end, dest))
                 },
             )));
         }
-        itertools::Either::Right(
-            self.sparse_windows(window.start, row_bytes, ahead)
-                .map(|(r, p)| (r, self.project_rows(p))),
-        )
+        Either::Right(Either::Right(std::iter::once(Ok((
+            window,
+            Self {
+                out: self.out,
+                parts: self.parts.clone(),
+            },
+        )))))
     }
     pub(super) fn should_split_slice_at_gaps(&self, max_gap: u64) -> bool {
         matches!(self.parts.as_slice(), [part] if part.is_slice() && part.gap_split_axis(self.out.size, max_gap).is_some())
@@ -338,7 +401,7 @@ impl<'env> Destination<'env> {
     // Only the in-flight requests need output projections. Keep the trailing
     // axes intact, including small gaps within a plane.
     pub(super) fn split_slice_windows(
-        self,
+        &self,
         max_gap: u64,
     ) -> impl Iterator<Item = Result<(std::ops::Range<u64>, Self)>> {
         let part = &self.parts[0];
@@ -365,7 +428,7 @@ impl<'env> Destination<'env> {
                 out: self.out,
                 parts: vec![slice],
             }
-            .raw_read_windows()
+            .raw_read_windows(true)
         })
     }
 
@@ -418,12 +481,35 @@ impl<'env> Destination<'env> {
         }
     }
 
-    // A raw slice can have its own range. Indexed destinations share a single window.
+    // Avoid re-reading overlapping dense windows. Keep one window if splitting
+    // the indexed batch would return at least as many bytes as its bounds.
+    fn separate_windows(&self, local: bool) -> bool {
+        if self.parts.len() == 1 {
+            return false;
+        }
+        if self.slices_only() {
+            return true;
+        }
+        if !local {
+            return false;
+        }
+        if self.parts.iter().any(|p| p.stride.is_some()) {
+            return true;
+        }
+        let total = self
+            .parts
+            .iter()
+            .map(|p| Projection::raw_read_window(std::slice::from_ref(p)).num_elements())
+            .fold(0u64, u64::saturating_add);
+        total < Projection::raw_read_window(&self.parts).num_elements()
+    }
+
     pub(super) fn raw_read_windows(
         self,
+        local: bool,
     ) -> impl ExactSizeIterator<Item = Result<(std::ops::Range<u64>, Self)>> {
         use itertools::Either;
-        let windows = if self.separate_windows() {
+        let windows = if self.separate_windows(local) {
             Either::Left(self.parts.into_iter().map(move |part| Self {
                 out: self.out,
                 parts: vec![part],
@@ -449,9 +535,46 @@ impl<'env> Destination<'env> {
             Ok((range, dest))
         })
     }
-    pub(super) fn consume_decoded_chunk(self, decoded: Option<&[u8]>) -> Result<()> {
-        self.parts
-            .iter()
-            .try_for_each(|part| part.gather_into_output(decoded, self.out))
+}
+
+// Mapping details stay here. Both buffered copies and positioned reads use
+// byte offsets relative to the beginning of the same merged source range.
+pub(super) struct OutputView<'a> {
+    view: ArrayBytesFixedDisjointView<'a>,
+    rows: &'a [u64],
+    reverse: bool,
+}
+
+impl OutputView<'_> {
+    pub(super) fn span_count_hint(&self) -> usize {
+        self.rows.len().max(1)
+    }
+    pub(super) fn spans(&mut self) -> Result<impl Iterator<Item = (u64, &mut [MaybeUninit<u8>])>> {
+        use itertools::Either;
+        // SAFETY: the validated output partition is disjoint. Each iteration
+        // removes a fresh prefix or suffix from this view.
+        let mut dst = unsafe { self.view.as_mut_slice() }.ok_or("non-contiguous output")?;
+        if self.rows.is_empty() {
+            return Ok(Either::Left(std::iter::once((0, dst))));
+        }
+        let stride = dst.len() / self.rows.len();
+        let base = self.rows[0];
+        let reverse = self.reverse;
+        Ok(Either::Right(
+            self.rows
+                .chunk_by(move |a, b| !reverse && *a + 1 == *b)
+                .map(move |run| {
+                    let n = run.len() * stride;
+                    let bytes = std::mem::take(&mut dst);
+                    let (piece, rest) = if reverse {
+                        let (rest, piece) = bytes.split_at_mut(bytes.len() - n);
+                        (piece, rest)
+                    } else {
+                        bytes.split_at_mut(n)
+                    };
+                    dst = rest;
+                    ((run[0] - base) * stride as u64, piece)
+                }),
+        ))
     }
 }

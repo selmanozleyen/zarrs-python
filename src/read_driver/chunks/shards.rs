@@ -42,12 +42,15 @@ impl Group {
         let split = || selection.split_by_subchunk(&grid, &self.shape);
         let partial = session.source.supports_get_partial();
         let direct = raw && session.read_into_storage().is_some();
+        // For full slice coverage, fetch tiled shards in one request. Strips
+        // spanning all trailing axes can be read independently by offset.
+        let strips = direct && self.shape.iter().skip(1).eq(shape.iter().skip(1));
         // Delay expansion until the first fetch confirms the shard exists.
         // Batches and vectors can require grouping to establish coverage.
         let mut planned = None;
         let whole = if !partial {
             true
-        } else if let Some(whole) = selection.whole_shard_for_slice(&self.shape, direct)? {
+        } else if let Some(whole) = selection.whole_shard_for_slice(strips) {
             whole
         } else {
             let inner = split()?;
@@ -55,9 +58,8 @@ impl Group {
                 return Ok(());
             }
             let local_raw = raw && matches!(session.source, ReadSource::Sync(..));
-            let whole = self.sparse.is_none()
-                && inner.len() as u64 == grid.grid_shape().iter().product::<u64>()
-                && !(direct && inner.values().all(Destination::contiguous_slice))
+            let whole = inner.len() as u64 == grid.grid_shape().iter().product::<u64>()
+                && !(strips && inner.values().all(Destination::slices_only))
                 && inner.values().all(|unit| unit.needs_full_chunk(local_raw));
             planned = Some(inner);
             whole
@@ -134,7 +136,7 @@ impl Group {
                     split_slices.push((bounds.start, unit));
                     continue;
                 }
-                for part in unit.raw_read_windows() {
+                for part in unit.raw_read_windows(local) {
                     let (window, dest) = part?;
                     if window.end > bounds.end - bounds.start {
                         return Err("raw window outside inner chunk".into());
@@ -217,30 +219,7 @@ impl<'s, 'env> ReadSession<'s, 'env> {
 // Contiguous destinations can use the full 1,024 entries in one call.
 const OUTPUT_BATCH: usize = 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadMode {
-    Encoded,
-    Raw,
-    // Source ranges were merged in order into a contiguous output mapping.
-    PackedRows(u64),
-}
-
-impl<'env> Read<Destination<'env>> {
-    // When a direct write is unavailable, restore the original
-    // contiguous copies and fills without changing the physical read range.
-    fn into_parts(self, mode: ReadMode) -> Vec<(Range<u64>, Destination<'env>)> {
-        if let ReadMode::PackedRows(stride) = mode
-            && let [(range, dest)] = self.parts.as_slice()
-            && !dest.slices_only()
-        {
-            return dest
-                .sparse_windows(range.start, stride, usize::MAX)
-                .map(|(range, rows)| (range, dest.project_rows(rows)))
-                .collect();
-        }
-        self.parts
-    }
-
+impl Read<Destination<'_>> {
     fn read_into_output(&mut self, file: &FilesystemReadHandle) -> Result<()> {
         for parts in self.parts.chunks_mut(OUTPUT_BATCH) {
             let mut views = Vec::with_capacity(parts.len());
@@ -248,44 +227,30 @@ impl<'env> Read<Destination<'env>> {
                 views.push((range, dest.direct_view()?));
             }
             let capacity = match views.as_slice() {
-                [(_, (_, Some(rows)))] => rows.len().min(OUTPUT_BATCH),
+                [(_, view)] => view.span_count_hint().min(OUTPUT_BATCH),
                 _ => views.len(),
             };
             let mut buffers = Vec::with_capacity(capacity);
             let mut gaps = Vec::with_capacity(capacity);
             let mut offset = 0;
             let mut end = 0;
-            for (range, (view, rows)) in &mut views {
-                // SAFETY: views form a validated disjoint partition. Each
-                // iteration splits off a fresh prefix of the current view.
-                let mut dst = unsafe { view.as_mut_slice() }.ok_or("non-contiguous output")?;
-                let spans = if let Some(rows) = rows {
-                    let stride = dst.len() / rows.len();
-                    let base = range.start;
-                    let origin = rows[0];
-                    itertools::Either::Left(rows.chunk_by(|a, b| *a + 1 == *b).map(move |run| {
-                        (base + (run[0] - origin) * stride as u64, run.len() * stride)
-                    }))
-                } else {
-                    itertools::Either::Right(std::iter::once((range.start, dst.len())))
-                };
-                for (start, len) in spans {
+            for (range, view) in &mut views {
+                for (relative, piece) in view.spans()? {
+                    let start = range.start + relative;
                     if buffers.is_empty() {
                         offset = start;
                         end = start;
                     }
                     gaps.push(usize::try_from(start - end).map_err(|_| "gap too large")?);
-                    let (piece, rest) = dst.split_at_mut(len);
-                    dst = rest;
+                    end = start + piece.len() as u64;
                     buffers.push(piece);
-                    end = start + len as u64;
                     if buffers.len() == OUTPUT_BATCH {
                         file.read_exact_vectored_at(offset, &mut buffers, &gaps)?;
                         buffers.clear();
                         gaps.clear();
                     }
                 }
-                if !dst.is_empty() || end != range.end {
+                if end != range.end {
                     return Err("unexpected direct read length".into());
                 }
             }
@@ -299,7 +264,6 @@ impl<'env> Read<Destination<'env>> {
 
 #[derive(Clone)]
 pub(super) struct Group {
-    pub(super) sparse: Option<u64>,
     pub(super) reader: ChunkReader,
     pub(super) shape: ChunkShape,
     pub(super) compute: ComputeResources,
@@ -317,15 +281,28 @@ impl Group {
         if present.is_empty() {
             return Ok(());
         }
-        if let Some(stride) = self.sparse {
+        let gap = self.reader.effective_raw_gap(session.coalescing.0);
+        let indexed = present.iter().any(|(_, dest)| dest.stride().is_some());
+        if raw
+            && (indexed
+                || present
+                    .iter()
+                    .any(|(_, dest)| dest.should_split_slice_at_gaps(gap)))
+        {
+            use itertools::{Either, Itertools};
+
             // Share the planning allowance across active keys. Sorting is
             // bounded too, unlike collecting the entire iterator up front.
-            let capacity = (session.driver.ahead
-                / session.max_in_flight()
-                / size_of::<(Range<u64>, Destination<'_>)>())
-            .max(session.max_in_flight());
+            let capacity = if indexed && present.iter().all(|(_, d)| d.stride().is_some()) {
+                (session.driver.ahead
+                    / session.max_in_flight()
+                    / size_of::<(Range<u64>, Destination<'_>)>())
+                .max(session.max_in_flight())
+            } else {
+                session.max_in_flight()
+            };
             if let [(window, dest)] = present.as_slice()
-                && session.read_into_storage().is_some()
+                && let Some(stride) = dest.stride()
                 && dest.ordered_rows()
             {
                 let mut runs = dest.sparse_windows(window.start, stride, session.driver.ahead);
@@ -333,7 +310,7 @@ impl Group {
                 loop {
                     // Limit logical runs before merging. All windows are partial
                     // and mapping positions are consecutive in file order.
-                    let reads: Vec<_> = packed_batch(
+                    let reads: Vec<_> = ordered_batch(
                         &mut runs,
                         capacity,
                         self.reader.effective_raw_gap(gap),
@@ -341,64 +318,34 @@ impl Group {
                     )
                     .map(|(range, rows)| Read {
                         range: range.clone(),
-                        parts: vec![(range, dest.project_rows(rows))],
+                        parts: dest.bind_rows(range, rows, stride),
                     })
                     .collect();
                     if reads.is_empty() {
                         return Ok(());
                     }
                     self.clone()
-                        .dispatch(
-                            session,
-                            key.clone(),
-                            reads,
-                            raw_object_size,
-                            ReadMode::PackedRows(stride),
-                        )
+                        .dispatch(session, key.clone(), reads, raw_object_size, true)
                         .await?;
                 }
             }
-            let mut runs = present.iter().flat_map(|(window, dest)| {
-                dest.explicit_windows(window.clone(), stride, session.driver.ahead)
+            let streams = present.iter().map(|(range, dest)| {
+                dest.explicit_windows(range.clone(), session.driver.ahead, gap)
             });
-            loop {
-                let batch: Vec<_> = runs.by_ref().take(capacity).collect();
-                if batch.is_empty() {
-                    return Ok(());
-                }
-                self.clone()
-                    .read_batch(session, key.clone(), batch, raw_object_size, raw)
-                    .await?;
-            }
-        }
-        // A rectangle may have large internal gaps even when neighbouring
-        // rectangles overlap. Split each independently before merging offsets.
-        let gap = self.reader.effective_raw_gap(session.coalescing.0);
-        if raw
-            && present
+            // Merge ordered streams before batching so revisits can share a read.
+            // Unordered vectors are sorted within each bounded batch.
+            let mut rows = if present
                 .iter()
-                .any(|(_, dest)| dest.should_split_slice_at_gaps(gap))
-        {
-            use itertools::{Either, Itertools};
-            let streams = present.into_iter().map(|(window, dest)| {
-                if !dest.should_split_slice_at_gaps(gap) {
-                    return Either::Left(std::iter::once(Ok((window, dest))));
-                }
-                Either::Right(dest.split_slice_windows(gap).map(move |part| {
-                    let (local, dest) = part?;
-                    Ok((window.start + local.start..window.start + local.end, dest))
+                .any(|(_, d)| d.stride().is_some() && !d.ordered_rows())
+            {
+                Either::Left(streams.flatten())
+            } else {
+                Either::Right(streams.kmerge_by(|a, b| {
+                    a.as_ref().map_or(0, |(r, _)| r.start) < b.as_ref().map_or(0, |(r, _)| r.start)
                 }))
-            });
-            // One cursor per input window. Bound expanded descriptors by the
-            // existing pipeline capacity, even for millions of selected rows.
-            let mut rows = streams.kmerge_by(|a, b| {
-                a.as_ref().map_or(0, |(r, _)| r.start) < b.as_ref().map_or(0, |(r, _)| r.start)
-            });
+            };
             loop {
-                let batch = rows
-                    .by_ref()
-                    .take(session.max_in_flight())
-                    .collect::<Result<Vec<_>>>()?;
+                let batch = rows.by_ref().take(capacity).collect::<Result<Vec<_>>>()?;
                 if batch.is_empty() {
                     return Ok(());
                 }
@@ -427,12 +374,7 @@ impl Group {
             None
         };
         let reads = coalesce_byte_ranges(present, gap, limit, partial);
-        let mode = if raw {
-            ReadMode::Raw
-        } else {
-            ReadMode::Encoded
-        };
-        self.dispatch(session, key, reads, raw_object_size, mode)
+        self.dispatch(session, key, reads, raw_object_size, raw)
             .await
     }
 
@@ -442,22 +384,18 @@ impl Group {
         key: StoreKey,
         mut reads: Vec<Read<Destination<'env>>>,
         raw_object_size: Option<u64>,
-        mode: ReadMode,
+        raw: bool,
     ) -> Result<()> {
-        // A direct read needs no per-range handoff to a decoder. When the
-        // request fits the budget, dispatch the independent reads together.
-        let raw = mode != ReadMode::Encoded;
         if raw
             && let Some((store, scope)) = session.read_into_storage()
             && let Some(bytes) = reads.iter().try_fold(0usize, |n, read| {
                 n.checked_add(usize::try_from(read.range.end - read.range.start).ok()?)
             })
             && bytes <= session.driver.ahead
-            && (matches!(mode, ReadMode::PackedRows(_))
-                || reads.iter().all(|read| {
-                    read.parts.iter().all(|(_, d)| d.contiguous_slice())
-                        && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
-                }))
+            && reads.iter().all(|read| {
+                read.parts.iter().all(|(_, d)| d.can_read_directly())
+                    && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
+            })
         {
             let reads_per_group = reads.len().div_ceil(session.driver.readers).max(1);
             let permit = session.budget.reserve_bytes(bytes).await;
@@ -472,7 +410,7 @@ impl Group {
                     return reads
                         .into_par_iter()
                         .with_min_len(reads_per_group)
-                        .flat_map_iter(|read| read.into_parts(mode))
+                        .flat_map_iter(|read| read.parts)
                         .try_for_each(|(_, unit)| unit.consume_decoded_chunk(None));
                 };
                 if raw_object_size.is_some_and(|size| size != file.size()) {
@@ -495,7 +433,7 @@ impl Group {
                 let group = Arc::clone(&group);
                 session.read_and_consume(key, request, 0, raw, move |block| {
                     let start = read.range.start;
-                    let parts = read.into_parts(mode);
+                    let parts = read.parts;
                     let Some(block) = block else {
                         if raw_object_size.is_none() {
                             return Err("shard vanished during read".into());
@@ -576,7 +514,7 @@ fn coalesce_byte_ranges<S>(
     .collect()
 }
 
-fn packed_batch(
+fn ordered_batch(
     runs: &mut impl Iterator<Item = (Range<u64>, Range<usize>)>,
     capacity: usize,
     gap: u64,
@@ -640,7 +578,7 @@ mod tests {
     fn ordered_coalescing_stops_at_the_logical_run_budget() {
         let input = [0..64, 128..192, 256..320, 384..448, 640000..640064];
         let mut runs = input.into_iter().zip((7..).map(|i| i..i + 1));
-        let mut next_batch = || packed_batch(&mut runs, 2, 64, 448).collect::<Vec<_>>();
+        let mut next_batch = || ordered_batch(&mut runs, 2, 64, 448).collect::<Vec<_>>();
         assert_eq!(next_batch(), [(0..192, 7..9)]);
         assert_eq!(next_batch(), [(256..448, 9..11)]);
         assert_eq!(next_batch(), [(640000..640064, 11..12)]);

@@ -15,6 +15,7 @@ pub(super) struct Projection {
     pub(super) source: ArraySubset,
     pub(super) output: ArraySubset,
     pub(super) inner: ArraySubset,
+    pub(super) stride: Option<u64>,
     indexed: Option<(Arc<Indexed>, OrthogonalIndex)>,
 }
 
@@ -45,6 +46,7 @@ impl Projection {
         Self {
             source,
             output,
+            stride: None,
             indexed: index.map(|index| {
                 let rows = OrthogonalIndex::Range(0..index.indices.len() as u64);
                 (index, rows)
@@ -99,6 +101,7 @@ impl Projection {
                     coord,
                     Self {
                         inner,
+                        stride: self.stride,
                         indexed: Some((Arc::clone(index), rows.clone())),
                         source: self.source.clone(),
                         output: self.output.clone(),
@@ -226,6 +229,7 @@ impl Projection {
             // The gather rebases the original coordinates against this window.
             Self {
                 inner,
+                stride: self.stride,
                 source: self.source.clone(),
                 output: self.output.clone(),
                 indexed: Some((
@@ -252,27 +256,50 @@ impl Projection {
         }))
     }
 
-    pub(super) fn ordered_rows(&self, shape: &[u64]) -> bool {
+    pub(super) fn ordered_rows(&self) -> bool {
+        matches!(&self.indexed, Some((index, OrthogonalIndex::Range(rows)))
+            if index.indices[row_position(rows.start)..row_position(rows.end)]
+                .is_sorted_by(|a,b| a < b))
+    }
+
+    // A dense subchunk of a sparse vector may still contain repeated or
+    // unordered rows. Dispatch and view construction must agree about it.
+    pub(super) fn packed_layout(&self, shape: &[u64]) -> bool {
         let Some((index, OrthogonalIndex::Range(rows))) = &self.indexed else {
             return false;
         };
-        !index.reverse
+        let axis = index.axis;
+        let src = &index.indices[row_position(rows.start)..row_position(rows.end)];
+        let start = self.inner.start()[axis];
+        self.stride.is_some()
             && index.positions.is_none()
-            && self.inner.shape()[index.axis + 1..] == shape[index.axis + 1..]
-            && index.indices[row_position(rows.start)..row_position(rows.end)]
-                .is_sorted_by(|a, b| a < b)
+            && self.inner.shape()[..axis].iter().all(|&n| n == 1)
+            && self.inner.shape()[axis + 1..] == shape[axis + 1..]
+            && self.source.shape()[axis + 1..] == shape[axis + 1..]
+            && src.first() == Some(&start)
+            && src.last() == Some(&(start + self.inner.shape()[axis] - 1))
+            && src.is_sorted_by(|a, b| a < b)
     }
 
-    // A merged source range can still write into a single packed output.
-    pub(super) fn packed_rows(&self) -> Result<(ArraySubset, &[u64])> {
-        let Some((index, OrthogonalIndex::Range(rows))) = &self.indexed else {
-            return Err("invalid source mapping".into());
+    pub(super) fn packed_rows(&self, shape: &[u64]) -> Option<(ArraySubset, &[u64], bool)> {
+        if !self.packed_layout(shape) {
+            return None;
+        }
+        let (index, OrthogonalIndex::Range(rows)) = self.indexed.as_ref()? else {
+            return None;
         };
-        let base = self.output.start()[index.axis];
-        let output = self.row_output(&self.inner, index.axis, base + rows.start..base + rows.end);
-        Ok((
-            output,
-            &index.indices[row_position(rows.start)..row_position(rows.end)],
+        let axis = index.axis;
+        let src = &index.indices[row_position(rows.start)..row_position(rows.end)];
+        let first = if index.reverse {
+            rows.end - 1
+        } else {
+            rows.start
+        };
+        let base = index.output_position(&self.output, row_position(first));
+        Some((
+            self.row_output(&self.inner, axis, base..base + src.len() as u64),
+            src,
+            index.reverse,
         ))
     }
 
@@ -295,6 +322,7 @@ impl Projection {
             inner: Self::raw_read_window(std::slice::from_ref(self)),
             source: self.source.clone(),
             output: self.output.clone(),
+            stride: self.stride,
             indexed: self.indexed.clone(),
         };
         // The raw window contains exactly one point on each leading axis.
@@ -604,14 +632,22 @@ mod tests {
             )
         };
         let shape = &[4, 12, 16];
-        let ordered = selection(vec![2, 3, 26, 28, 30], false);
-        assert!(ordered.ordered_rows(shape));
-        assert!(!ordered.ordered_rows(&[4, 12, 32]));
-        assert!(!selection(vec![2, 30, 3], false).ordered_rows(shape));
-        assert!(!selection(vec![2, 2, 30], false).ordered_rows(shape));
-        assert!(!selection(vec![2, 3, 30], true).ordered_rows(shape));
+        let mut ordered = selection(vec![2, 3, 26, 28, 30], false);
+        ordered.stride = Some(64);
+        assert!(ordered.ordered_rows());
+        assert!(ordered.packed_rows(&[4, 12, 32]).is_none());
+        assert!(!selection(vec![2, 30, 3], false).ordered_rows());
+        assert!(!selection(vec![2, 2, 30], false).ordered_rows());
+        let mut reversed = selection(vec![2, 3, 26, 28, 30], true);
+        reversed.stride = Some(64);
+        assert!(reversed.ordered_rows());
+        let reverse = reversed.project_rows(1..4);
+        let (output, rows, backwards) = reverse.packed_rows(shape).unwrap();
+        assert!(backwards);
+        assert_eq!(rows, &[3, 26, 28]);
+        assert_eq!(output.to_ranges(), [3..4, 8..11, 0..16]);
         let part = ordered.project_rows(2..5);
-        let (output, rows) = part.packed_rows().unwrap();
+        let (output, rows, _) = part.packed_rows(shape).unwrap();
         assert_eq!(rows, &[26, 28, 30]);
         assert_eq!(output.to_ranges(), [3..4, 9..12, 0..16]);
         assert_eq!(part.inner.to_ranges(), [2..3, 26..31, 0..16]);
