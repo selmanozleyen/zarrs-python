@@ -156,13 +156,15 @@ impl Projection {
         if count < 2 || skipped_bytes <= descriptor_size.saturating_mul(count - 1) {
             return None;
         }
-        // Count breaks in request order. Only a forward step of one extends a run.
-        let mut breaks = 0u64;
-        for pair in indices.windows(2) {
-            breaks += u64::from(pair[1].checked_sub(pair[0]) != Some(1));
-        }
-        if skipped_bytes <= min_avg_gap.saturating_mul(breaks) {
-            return None;
+        // At most count - 1 breaks are possible. Equality still needs the exact count.
+        if skipped_bytes <= min_avg_gap.saturating_mul(count - 1) {
+            let mut breaks = 0u64;
+            for pair in indices.windows(2) {
+                breaks += u64::from(pair[1].checked_sub(pair[0]) != Some(1));
+            }
+            if skipped_bytes <= min_avg_gap.saturating_mul(breaks) {
+                return None;
+            }
         }
         let mut position = 0;
         Some(
@@ -537,6 +539,26 @@ mod tests {
                 .len(),
             3
         );
+        // With 64 KiB rows the estimate equals the two-break upper bound.
+        // [0, 1, 4] has only one actual break, so it must still split.
+        let split = |values, threshold| project(values, None).sparse_slices(full, 64, threshold);
+        let runs = split(vec![0, 1, 4], 64 << 10).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].output.to_ranges(), [3..4, 7..9, 0..1024]);
+        assert_eq!(runs[1].output.to_ranges(), [3..4, 9..10, 0..1024]);
+        assert!(split(vec![4, 1, 0], 64 << 10).is_none());
+        assert!(split(vec![1, 2, 4, 5], 64 << 10).is_none());
+        let repeated = vec![8, 9, 1, 2, 8, 9];
+        for threshold in [0, 64 << 10] {
+            let runs = split(repeated.clone(), threshold).unwrap();
+            assert_eq!(runs.len(), 3);
+            for (i, row) in [8, 1, 8].into_iter().enumerate() {
+                let slot = 7 + 2 * i as u64;
+                assert_eq!(runs[i].source.to_ranges(), [2..3, row..row + 2, 0..1024]);
+                assert_eq!(runs[i].output.to_ranges(), [3..4, slot..slot + 2, 0..1024]);
+            }
+        }
+        assert!(split(repeated, u64::MAX).is_none());
         // Repetitions can make the request longer than its bounding span.
         assert!(
             project(vec![2, 2, 3], None)
