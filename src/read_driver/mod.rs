@@ -99,7 +99,7 @@ impl ReadDriver {
         Self {
             readers: width(readers, threads.min(chunk_maximum).max(1)),
             decoders: width(decoders, threads.max(1)),
-            ahead: width(ahead, 256 << 20),
+            ahead: width(ahead, 512 << 20),
             reader,
             pools: OnceLock::new(),
         }

@@ -92,7 +92,7 @@ Configure the stages before opening the array. Their limits are independent, so 
 | --- | --- | --- |
 | `codec_pipeline.read_workers` | Smaller of the thread count and chunk maximum | Blocking reader threads or outstanding async requests |
 | `codec_pipeline.decode_workers` | Thread count | Decode and output workers |
-| `codec_pipeline.read_ahead_bytes` | 256 MiB | Estimated in-flight encoded data per batch. A larger request can run alone. |
+| `codec_pipeline.read_ahead_bytes` | 512 MiB | Estimated in-flight bytes per batch. Ranges count merged gaps. Whole unsharded chunks count their decoded size. A larger buffered request can run alone. Zero selects the default. |
 | `codec_pipeline.kept_decode_buffer_bytes` | 512 MiB | Total capacity of idle decode buffers shared by live pipelines with this setting in one process. Zero disables retention. |
 | `codec_pipeline.uncompressed_split_min_avg_gap_bytes` | 64 KiB | For local raw integer reads, split eligible increasing indices into slices only if the average number of skipped bytes between consecutive runs exceeds this value. Zero disables this extra check. |
 | `codec_pipeline.local_max_coalesced_bytes` | 1 MiB | Additional limit on merged local file reads, including gaps. Set to `None` to use only the array limit. |
