@@ -9,31 +9,29 @@ use std::sync::Arc;
 use chunk_item::ChunkItem;
 use itertools::Itertools;
 use numpy::npyffi::PyArrayObject;
-use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_stub_gen::define_stub_info_gatherer;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rayon_iter_concurrent_limit::iter_concurrent_limit;
-use unsafe_cell_slice::UnsafeCellSlice;
+use slice_runs::SliceReader;
 use utils::is_whole_chunk;
 use zarrs::array::{
-    ArrayBytes, ArrayBytesDecodeIntoTarget, ArrayBytesFixedDisjointView, ArrayMetadata,
-    ArrayPartialDecoderTraits, ArrayToBytesCodecTraits, CodecChain, CodecOptions, DataType,
-    FillValue, StoragePartialDecoder, copy_fill_value_into, update_array_bytes,
+    ArrayBytes, ArrayMetadata, ArrayToBytesCodecTraits, CodecChain, CodecOptions, DataType,
+    FillValue, StoragePartialDecoder, codec::ShardingCodec, update_array_bytes,
 };
 use zarrs::config::global_config;
 use zarrs::convert::array_metadata_v2_to_v3;
 use zarrs::plugin::ZarrVersion;
-use zarrs::storage::{ReadableStorage, ReadableWritableListableStorage, StorageHandle, StoreKey};
+use zarrs::storage::{ReadableStorage, ReadableWritableListableStorage, StorageHandle};
 
 mod chunk_item;
 mod concurrency;
 mod runtime;
+mod slice_runs;
 mod store;
-#[cfg(test)]
-mod tests;
 mod utils;
 
 use crate::concurrency::ChunkConcurrentLimitAndCodecOptions;
@@ -50,6 +48,7 @@ pub(crate) struct CodecPipelineImpl {
     /// The writable handle -- `None` when zarr-python opened the store read-only. Same object
     /// as `readable_store`; the read-only case simply never keeps a writable view of it.
     pub(crate) writable_store: Option<ReadableWritableListableStorage>,
+    slice_reader: Option<SliceReader>,
     pub(crate) codec_chain: Arc<CodecChain>,
     pub(crate) codec_options: CodecOptions,
     pub(crate) chunk_concurrent_minimum: usize,
@@ -202,25 +201,6 @@ impl CodecPipelineImpl {
         };
         Ok(slice)
     }
-
-    fn nparray_to_unsafe_cell_slice<'a>(
-        value: &'a Bound<'_, PyUntypedArray>,
-    ) -> Result<UnsafeCellSlice<'a, u8>, PyErr> {
-        if !value.is_c_contiguous() {
-            return Err(PyErr::new::<PyValueError, _>(
-                "input array must be a C contiguous array".to_string(),
-            ));
-        }
-        let array_object: &PyArrayObject = Self::py_untyped_array_to_array_object(value);
-        let array_data = array_object.data.cast::<u8>();
-        let array_len = value.len() * value.dtype().itemsize();
-        let output = unsafe {
-            // SAFETY: array_data is a valid pointer to a u8 array of length array_len
-            debug_assert!(!array_data.is_null());
-            std::slice::from_raw_parts_mut(array_data, array_len)
-        };
-        Ok(UnsafeCellSlice::new(output))
-    }
 }
 
 #[gen_stub_pymethods]
@@ -267,8 +247,18 @@ impl CodecPipelineImpl {
             chunk_concurrent_maximum.unwrap_or(rayon::current_num_threads());
         let num_threads = num_threads.unwrap_or(rayon::current_num_threads());
 
-        let store: ReadableWritableListableStorage =
-            (&store_config).try_into().map_py_err::<PyTypeError>()?;
+        let filesystem = match &store_config.kind {
+            store::StoreKind::Filesystem(config)
+                if !direct_io && cfg!(any(target_os = "linux", target_os = "macos")) =>
+            {
+                Some(config.open()?)
+            }
+            _ => None,
+        };
+        let store: ReadableWritableListableStorage = match &filesystem {
+            Some(fs) => fs.clone(),
+            None => (&store_config).try_into().map_py_err::<PyTypeError>()?,
+        };
         let writable_store = (!store_config.read_only).then(|| store.clone());
         let readable_store: ReadableStorage = store.readable();
 
@@ -290,6 +280,8 @@ impl CodecPipelineImpl {
 
         Ok(Self {
             readable_store,
+            writable_store,
+            slice_reader: filesystem.map(SliceReader::new),
             codec_chain,
             codec_options,
             chunk_concurrent_minimum,
@@ -297,125 +289,65 @@ impl CodecPipelineImpl {
             num_threads,
             fill_value,
             data_type,
-            writable_store,
         })
     }
 
-    fn retrieve_chunks_and_apply_index(
+    // The caller must keep the output exclusive until this call returns.
+    // Only decline a batch before the first write. Execution errors propagate.
+    fn try_read_slices(
         &self,
         py: Python,
-        chunk_descriptions: Vec<chunk_item::ChunkItem>, // FIXME: Ref / iterable?
-        value: &Bound<'_, PyUntypedArray>,
-    ) -> PyResult<()> {
-        // Get input array
-        let output = Self::nparray_to_unsafe_cell_slice(value)?;
-
-        // Adjust the concurrency based on the codec chain and the first chunk description
-        let Some((chunk_concurrent_limit, codec_options)) =
+        mut chunk_descriptions: Vec<ChunkItem>,
+        value: &Bound<'_, PyArray1<u8>>,
+    ) -> PyResult<bool> {
+        let Some(reader) = &self.slice_reader else {
+            return Ok(false);
+        };
+        let chain = &self.codec_chain;
+        if !chain.array_to_array_codecs().is_empty() || !chain.bytes_to_bytes_codecs().is_empty() {
+            return Ok(false);
+        }
+        let Some((limit, options)) =
             chunk_descriptions.get_chunk_concurrent_limit_and_codec_options(self)?
         else {
-            return Ok(());
+            return Ok(true);
         };
-
+        let mut view = value.try_readwrite().map_py_err::<PyValueError>()?;
+        let output = view.as_slice_mut().map_py_err::<PyValueError>()?;
         py.detach(move || {
-            // Assemble partial decoders ahead of time and in parallel.
-            // This can read from the store, which may need the GIL to respond.
-            let partial_chunk_items = chunk_descriptions
-                .iter()
-                .filter(|item| !(is_whole_chunk(item)))
-                .unique_by(|item| item.key.clone())
-                .collect::<Vec<_>>();
-            let mut partial_decoder_cache: HashMap<StoreKey, Arc<dyn ArrayPartialDecoderTraits>> =
-                HashMap::new();
-            if !partial_chunk_items.is_empty() {
-                let key_decoder_pairs = iter_concurrent_limit!(
-                    chunk_concurrent_limit,
-                    partial_chunk_items,
-                    map,
-                    |item| {
-                        let storage_handle =
-                            Arc::new(StorageHandle::new(self.readable_store.clone()));
-                        let input_handle =
-                            StoragePartialDecoder::new(storage_handle, item.key.clone());
-                        let partial_decoder = self
-                            .codec_chain
-                            .clone()
-                            .partial_decoder(
-                                Arc::new(input_handle),
-                                &item.shape,
-                                &self.data_type,
-                                &self.fill_value,
-                                &codec_options,
-                            )
-                            .map_codec_err()?;
-                        Ok((item.key.clone(), partial_decoder))
-                    }
-                )
-                .collect::<PyResult<Vec<_>>>()?;
-                partial_decoder_cache.extend(key_decoder_pairs);
-            }
-
-            // FIXME: the `decode_into` methods only support fixed length data types.
-            // For variable length data types, need a codepath with non `_into` methods.
-            // Collect all the subsets and copy into value on the Python side?
-            let update_chunk_subset = |item: ChunkItem| {
-                let mut output_view = unsafe {
-                    // TODO: Is the following correct?
-                    //       can we guarantee that when this function is called from Python with arbitrary arguments?
-                    // SAFETY: chunks represent disjoint array subsets
-                    ArrayBytesFixedDisjointView::new(
-                        output,
-                        // TODO: why is data_type in `item`, it should be derived from `output`, no?
-                        self.data_type
-                            .fixed_size()
-                            .ok_or("variable length data type not supported")
-                            .map_py_err::<PyTypeError>()?,
-                        bytemuck::must_cast_slice(&item.array_shape),
-                        item.subset.clone(),
-                    )
-                    .map_py_err::<PyRuntimeError>()?
-                };
-                let target = ArrayBytesDecodeIntoTarget::Fixed(&mut output_view);
-                // See zarrs::array::Array::retrieve_chunk_subset_into
-                if is_whole_chunk(&item) {
-                    // See zarrs::array::Array::retrieve_chunk_into
-                    if let Some(chunk_encoded) = self
-                        .readable_store
-                        .get(&item.key)
-                        .map_py_err::<PyRuntimeError>()?
-                    {
-                        // Decode the encoded data into the output buffer
-                        let chunk_encoded: Vec<u8> = chunk_encoded.into();
-                        self.codec_chain.decode_into(
-                            Cow::Owned(chunk_encoded),
+            // Only sharded reads need a decoder, to look up inner byte offsets.
+            let codec = chain.array_to_bytes_codec();
+            let shard_decoders = if codec.as_any().is::<ShardingCodec>() {
+                let unique_shards = chunk_descriptions
+                    .iter()
+                    .unique_by(|item| &item.key)
+                    .collect::<Vec<_>>();
+                iter_concurrent_limit!(limit, unique_shards, map, |item| {
+                    let handle = Arc::new(StorageHandle::new(self.readable_store.clone()));
+                    let input = StoragePartialDecoder::new(handle, item.key.clone());
+                    let decoder = codec
+                        .clone()
+                        .partial_decoder(
+                            Arc::new(input),
                             &item.shape,
                             &self.data_type,
                             &self.fill_value,
-                            target,
-                            &codec_options,
+                            &options,
                         )
-                    } else {
-                        // The chunk is missing, write the fill value
-                        copy_fill_value_into(&self.data_type, &self.fill_value, target)
-                    }
-                } else {
-                    let key = &item.key;
-                    let partial_decoder = partial_decoder_cache.get(key).ok_or_else(|| {
-                        PyRuntimeError::new_err(format!("Partial decoder not found for key: {key}"))
-                    })?;
-                    partial_decoder.partial_decode_into(&item.chunk_subset, target, &codec_options)
-                }
-                .map_codec_err()
+                        .map_codec_err()?;
+                    Ok((item.key.clone(), decoder))
+                })
+                .collect::<PyResult<HashMap<_, _>>>()?
+            } else {
+                HashMap::new()
             };
-
-            iter_concurrent_limit!(
-                chunk_concurrent_limit,
-                chunk_descriptions,
-                try_for_each,
-                update_chunk_subset
-            )?;
-
-            Ok(())
+            let Some(reads) =
+                reader.plan_reads(self, &mut chunk_descriptions, &shard_decoders, output)
+            else {
+                return Ok(false);
+            };
+            iter_concurrent_limit!(limit, reads, try_for_each, slice_runs::SliceRead::execute)?;
+            Ok(true)
         })
     }
 

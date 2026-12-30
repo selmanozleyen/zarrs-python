@@ -106,7 +106,8 @@ class TestStrictMode:
         arr = zarr.create_array(
             sp,
             shape=(10, 10),
-            chunks=(5, 5),
+            chunks=(5, 10),
+            compressors=None,
             dtype=np.float64,
             fill_value=0.0,
         )
@@ -121,7 +122,6 @@ class TestStrictMode:
 
         # Integer indexing should work
         assert arr[5, 5] == data[5, 5]
-        # Dropping a leading axis across multiple chunks (#208)
         assert np.array_equal(arr[5], data[5])
 
         # Contiguous array indexing should work

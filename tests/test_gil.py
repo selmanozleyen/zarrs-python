@@ -14,6 +14,8 @@ from aiohttp import web
 from obstore.store import HTTPStore
 from zarr.storage import ObjectStore
 
+from zarrs.pipeline import UnsupportedReadError
+
 if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
@@ -43,7 +45,7 @@ def served_dir(tmp_path: Path) -> Generator[tuple[Path, str]]:
 
 
 @pytest.mark.filterwarnings("ignore:Successfully reconstructed a store:RuntimeWarning")
-def test_partial_shard_read_releases_gil(served_dir: tuple[Path, str]) -> None:
+def test_http_shard_read_falls_back_to_python(served_dir: tuple[Path, str]) -> None:
     path, url = served_dir
     data = np.arange(64).reshape(8, 8)
     zarr.create_array(path, data=data, shards=(8, 2), chunks=(1, 1))
@@ -54,6 +56,10 @@ def test_partial_shard_read_releases_gil(served_dir: tuple[Path, str]) -> None:
         client_options={"allow_http": True, "timeout": timedelta(seconds=5)},
         retry_config={"max_retries": 0},
     )
+    store = ObjectStore(http_store, read_only=True)
     with zarr.config.set({"codec_pipeline.strict": True}):
-        arr = zarr.open_array(ObjectStore(http_store, read_only=True), mode="r")
+        strict = zarr.open_array(store, mode="r")
+    with pytest.raises(UnsupportedReadError):
+        strict[:1]
+    arr = zarr.open_array(store, mode="r")
     np.testing.assert_array_equal(arr[:1], data[:1])

@@ -41,8 +41,12 @@ class UnsupportedMetadataError(Exception):
     pass
 
 
+class UnsupportedReadError(Exception):
+    """The batch cannot be read directly into the output."""
+
+
 class UnsupportedBufferError(Exception):
-    """The buffer is not in host memory (e.g. a CuPy array)."""
+    """The native pipeline cannot use this buffer directly."""
 
 
 def _raise_error_on_non_host_buffer(buf: NDBuffer) -> None:
@@ -189,12 +193,26 @@ class ZarrsCodecPipeline(CodecPipeline):
         try:
             if self.impl is None:
                 raise UnsupportedMetadataError()
-            _raise_error_on_non_host_buffer(out)
+            array = out.as_ndarray_like()
+            if not isinstance(array, np.ndarray):
+                raise UnsupportedBufferError()
+            # Validation, translation and a possible fallback share the batch.
+            batch_info = tuple(batch_info)
             self._raise_error_on_unsupported_batch_dtype(batch_info)
             chunks_desc = make_chunk_info_for_rust_with_indices(
                 batch_info, drop_axes, out.shape
             )
+            if type(array) is not np.ndarray or not array.flags.c_contiguous:
+                raise UnsupportedBufferError()
+            # C order makes this a view, including for a zero-dimensional output.
+            if not await asyncio.to_thread(
+                self.impl.try_read_slices,
+                chunks_desc.chunk_info_with_indices,
+                array.reshape(-1).view(np.uint8),
+            ):
+                raise UnsupportedReadError("Batch requires the Python reader")
         except (
+            UnsupportedReadError,
             UnsupportedMetadataError,
             UnsupportedBufferError,
             DiscontiguousArrayError,
@@ -205,15 +223,6 @@ class ZarrsCodecPipeline(CodecPipeline):
             if self.python_impl is None:
                 raise
             await self.python_impl.read(batch_info, out, drop_axes)
-            return None
-        else:
-            out: NDArrayLike = out.as_ndarray_like()
-            await asyncio.to_thread(
-                self.impl.retrieve_chunks_and_apply_index,
-                chunks_desc.chunk_info_with_indices,
-                out,
-            )
-            return None
 
     async def write(
         self,

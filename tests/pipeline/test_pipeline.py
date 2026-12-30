@@ -135,7 +135,12 @@ def _open_fds() -> int:
 
 def _sharded_array(path: Path) -> np.ndarray:
     z = zarr.create_array(
-        path, dtype=np.float64, shape=(80, 100), chunks=(10, 10), shards=(20, 20)
+        path,
+        dtype=np.float64,
+        shape=(80, 100),
+        chunks=(10, 10),
+        shards=(20, 100),
+        compressors=None,
     )
     ground_truth_arr = np.random.random(z.shape)
     z[...] = ground_truth_arr
@@ -153,6 +158,7 @@ def test_file_handle_cache(tmp_path: Path, cache_size: int) -> None:
     with zarr.config.set({
         "codec_pipeline.path": "zarrs.ZarrsCodecPipeline",
         "codec_pipeline.file_handle_cache_size": cache_size,
+        "codec_pipeline.strict": True,
     }):
         before = _open_fds()
         z = zarr.open_array(path, mode="r")
