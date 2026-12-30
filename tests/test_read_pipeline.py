@@ -325,6 +325,26 @@ def test_uneven_worker_counts(tmp_path, readers, decoders, compressors, shards):
             np.testing.assert_array_equal(a.oindex[key, 2:7], data[key, 2:7])
 
 
+@pytest.mark.parametrize("rows", [2, 3, 7])
+@pytest.mark.parametrize("shards", [None, True])
+def test_wide_slices_read_row_by_row(tmp_path, rows, shards):
+    width = 1 << 18
+    data = np.random.default_rng().integers(0, 255, (rows, width), dtype="u1")
+    settings = {"read_workers": 2, "decode_workers": 2, "strict": True}
+    with zarr.config.set({f"codec_pipeline.{k}": v for k, v in settings.items()}):
+        a = zarr.create_array(
+            tmp_path,
+            data=data,
+            chunks=data.shape,
+            shards=data.shape if shards else None,
+            compressors=None,
+        )
+        backward = np.arange(rows)[::-1]
+        for r in (slice(None), slice(1, None), backward):
+            for columns in (slice(5, -70_000), slice(0, width // 2)):
+                np.testing.assert_array_equal(a.oindex[r, columns], data[r, columns])
+
+
 @pytest.mark.parametrize(
     ("dtype", "fill"), [("f4", np.nan), ("f8", 1.5), ("i2", 258), ("u1", 7)]
 )
