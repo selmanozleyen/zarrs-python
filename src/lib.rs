@@ -31,6 +31,7 @@ use zarrs::storage::{ReadableStorage, ReadableWritableListableStorage, StorageHa
 mod chunk_item;
 mod concurrency;
 mod runtime;
+mod slice_runs;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -46,6 +47,7 @@ use crate::utils::{PyCodecErrExt, PyErrExt as _};
 pub(crate) struct CodecPipelineImpl {
     /// Read handle, deliberately the READ-ONLY type: `set`/`erase` are not in its interface,
     /// so the only way to reach a write is `writable()`.
+    filesystem: Option<Arc<zarrs::filesystem::FilesystemStore>>,
     pub(crate) readable_store: ReadableStorage,
     /// The writable handle -- `None` when zarr-python opened the store read-only. Same object
     /// as `readable_store`; the read-only case simply never keeps a writable view of it.
@@ -267,8 +269,18 @@ impl CodecPipelineImpl {
             chunk_concurrent_maximum.unwrap_or(rayon::current_num_threads());
         let num_threads = num_threads.unwrap_or(rayon::current_num_threads());
 
-        let store: ReadableWritableListableStorage =
-            (&store_config).try_into().map_py_err::<PyTypeError>()?;
+        let filesystem = match &store_config.kind {
+            store::StoreKind::Filesystem(config)
+                if !direct_io && cfg!(any(target_os = "linux", target_os = "macos")) =>
+            {
+                Some(config.open()?)
+            }
+            _ => None,
+        };
+        let store: ReadableWritableListableStorage = match &filesystem {
+            Some(fs) => fs.clone(),
+            None => (&store_config).try_into().map_py_err::<PyTypeError>()?,
+        };
         let writable_store = (!store_config.read_only).then(|| store.clone());
         let readable_store: ReadableStorage = store.readable();
 
@@ -289,6 +301,7 @@ impl CodecPipelineImpl {
             .map_py_err::<PyTypeError>()?;
 
         Ok(Self {
+            filesystem,
             readable_store,
             codec_chain,
             codec_options,
@@ -353,6 +366,21 @@ impl CodecPipelineImpl {
                 )
                 .collect::<PyResult<Vec<_>>>()?;
                 partial_decoder_cache.extend(key_decoder_pairs);
+            }
+
+            let mut chunk_descriptions = chunk_descriptions;
+            if let Some(reads) = self.plan_slices(
+                &mut chunk_descriptions,
+                &partial_decoder_cache,
+                output.len(),
+            ) {
+                let output = UnsafeCellSlice::<std::mem::MaybeUninit<u8>>::from(output);
+                return iter_concurrent_limit!(
+                    chunk_concurrent_limit,
+                    reads,
+                    try_for_each,
+                    |read: slice_runs::SliceRead| read.execute(output)
+                );
             }
 
             // FIXME: the `decode_into` methods only support fixed length data types.

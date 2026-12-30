@@ -22,6 +22,12 @@ impl FilesystemStoreConfig {
         }
     }
 
+    pub fn open(&self) -> Result<Arc<FilesystemStore>, PyErr> {
+        FilesystemStore::new_with_options(self.root.clone(), self.opts.clone())
+            .map(Arc::new)
+            .map_py_err::<PyRuntimeError>()
+    }
+
     pub fn direct_io(&mut self, flag: bool) {
         self.opts.direct_io(flag);
     }
@@ -35,10 +41,6 @@ impl TryInto<ReadableWritableListableStorage> for &FilesystemStoreConfig {
     type Error = PyErr;
 
     fn try_into(self) -> Result<ReadableWritableListableStorage, Self::Error> {
-        let store = Arc::new(
-            FilesystemStore::new_with_options(self.root.clone(), self.opts.clone())
-                .map_py_err::<PyRuntimeError>()?,
-        );
-        Ok(store)
+        Ok(self.open()?)
     }
 }
