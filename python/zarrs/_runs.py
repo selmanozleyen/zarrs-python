@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from ._internal import ChunkItem
-from .utils import DiscontiguousArrayError, UnsupportedVIndexingError
+from .utils import UnsupportedVIndexingError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -90,9 +90,7 @@ def read_runs(
             src[axis], dst[axis], spec.shape[axis], out.shape[axis]
         )
         if runs is None:
-            raise DiscontiguousArrayError(
-                "cannot represent this selection compactly as slices"
-            )
+            raise UnsupportedVIndexingError("invalid indexed coordinates")
         intervals = outputs.setdefault(tuple(rect), [])
         for start, position, length in runs:
             intervals.append((position, position + length))
