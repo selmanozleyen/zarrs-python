@@ -222,14 +222,81 @@ impl<'s, 'env> ReadSession<'s, 'env> {
     }
 }
 
-// Each destination and each nonempty gap costs a filesystem iovec.
-const MAX_IOVECS: usize = 1024;
+// Bound worker scratch before constructing the filesystem's iovecs.
+// Contiguous destinations can use the full 1,024 entries in one call.
+const OUTPUT_BATCH: usize = 1024;
 
 impl Read<Destination<'_>> {
     fn read_into_output(&mut self, file: &FilesystemReadHandle) -> Result<()> {
-        if self.parts.len() <= MAX_IOVECS && self.try_direct(file)? {
-            return Ok(());
+        // A hole also consumes an iovec, except at the start of a call.
+        // Count only enough full calls to justify staging this many bytes.
+        const BYTES_PER_CALL: u64 = 512 << 10;
+        let len = self.range.end - self.range.start;
+        let mut needed = len.div_ceil(BYTES_PER_CALL).max(1);
+        let mut end = self.range.start;
+        let mut slots = 0;
+        let single = self.parts.len() == 1;
+        'probe: for (range, dest) in &mut self.parts {
+            if single && dest.slices_only() {
+                break;
+            }
+            for (relative, piece) in dest.direct_view()?.spans()? {
+                let start = range.start + relative;
+                slots += 1 + usize::from(start != end);
+                if slots > OUTPUT_BATCH {
+                    needed -= 1;
+                    if needed == 0 {
+                        break 'probe;
+                    }
+                    slots = 1;
+                }
+                end = start + piece.len() as u64;
+            }
         }
+        if needed == 0 {
+            return self.read_buffered(file);
+        }
+        for parts in self.parts.chunks_mut(OUTPUT_BATCH) {
+            let mut views = Vec::with_capacity(parts.len());
+            for (range, dest) in parts {
+                views.push((range, dest.direct_view()?));
+            }
+            let capacity = match views.as_slice() {
+                [(_, view)] => view.span_count_hint().min(OUTPUT_BATCH),
+                _ => views.len(),
+            };
+            let mut buffers = Vec::with_capacity(capacity);
+            let mut gaps = Vec::with_capacity(capacity);
+            let mut offset = 0;
+            let mut end = 0;
+            for (range, view) in &mut views {
+                for (relative, piece) in view.spans()? {
+                    let start = range.start + relative;
+                    if buffers.is_empty() {
+                        offset = start;
+                        end = start;
+                    }
+                    gaps.push(usize::try_from(start - end).map_err(|_| "gap too large")?);
+                    end = start + piece.len() as u64;
+                    buffers.push(piece);
+                    if buffers.len() == OUTPUT_BATCH {
+                        file.read_exact_vectored_at(offset, &mut buffers, &gaps)?;
+                        buffers.clear();
+                        gaps.clear();
+                    }
+                }
+                if end != range.end {
+                    return Err("unexpected direct read length".into());
+                }
+            }
+            if !buffers.is_empty() {
+                file.read_exact_vectored_at(offset, &mut buffers, &gaps)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_buffered(&mut self, file: &FilesystemReadHandle) -> Result<()> {
         // Keep the same handle, byte reservation and worker. Only this read
         // needs a buffer. Its output spans can be replayed in bounded space.
         let len =
@@ -250,40 +317,6 @@ impl Read<Destination<'_>> {
             }
         }
         Ok(())
-    }
-
-    // Stop at the first span that would require another positioned call.
-    // No bytes have been read or written when this returns false.
-    fn try_direct(&mut self, file: &FilesystemReadHandle) -> Result<bool> {
-        let mut views = Vec::with_capacity(self.parts.len());
-        for (range, dest) in &mut self.parts {
-            views.push((range, dest.direct_view()?));
-        }
-        let capacity = match views.as_slice() {
-            [(_, view)] => view.span_count_hint().min(MAX_IOVECS),
-            _ => views.len(),
-        };
-        let mut buffers = Vec::with_capacity(capacity);
-        let mut gaps = Vec::with_capacity(capacity);
-        let mut end = self.range.start;
-        let mut slots = 0;
-        for (range, view) in &mut views {
-            for (relative, piece) in view.spans()? {
-                let start = range.start + relative;
-                slots += 1 + usize::from(start != end);
-                if slots > MAX_IOVECS {
-                    return Ok(false);
-                }
-                gaps.push(usize::try_from(start - end).map_err(|_| "gap too large")?);
-                end = start + piece.len() as u64;
-                buffers.push(piece);
-            }
-            if end != range.end {
-                return Err("unexpected direct read length".into());
-            }
-        }
-        file.read_exact_vectored_at(self.range.start, &mut buffers, &gaps)?;
-        Ok(true)
     }
 }
 

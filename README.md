@@ -107,7 +107,7 @@ For example, with 4 KiB rows, `a.oindex[[2, 3, 18, 19], :]` skips 14 rows (56 Ki
 
 When the array permits a 56 KiB gap and the combined span fits, a 16 KiB partial limit keeps those reads separate and a 64 KiB partial limit combines them. An array gap limit of zero keeps them separate in either case. The reader count does not change either limit. It can still affect the initial windows of a noncontiguous unsharded slice.
 
-In this experiment an eligible local raw read writes directly to the result when its destination spans and nonempty gaps fit in 1,024 iovec entries. Larger lists use one temporary buffer for that merged range. Each adjacent read makes its own decision. Buffering saves positioned calls but adds a copy and can read gaps that would have fallen between calls.
+This experiment estimates how many extra positioned calls direct output would require for each eligible local raw read. It counts destination spans and gaps in batches of 1,024 entries. It stages the range only when the estimated calls saved cover the read size at 512 KiB per call. Staging adds a copy and can read gaps that would have fallen between calls.
 
 Local file reads use the smaller of the array's `sharding_coalesce_max_bytes` and the pipeline's `local_max_coalesced_bytes`. With two adjacent 8 MiB chunks, the default 1 MiB local limit keeps both reads independent. A single range can exceed either limit. To let the array alone decide the maximum merged size, configure the pipeline before opening the array.
 
