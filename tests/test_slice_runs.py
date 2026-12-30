@@ -5,6 +5,7 @@ import pytest
 import zarr
 
 from zarrs._internal import ChunkItem
+from zarrs.pipeline import UnsupportedReadError
 
 
 @pytest.mark.parametrize("sharded", [False, True])
@@ -35,9 +36,7 @@ def test_raw_slice_batch(tmp_path, sharded):
                 )
                 for x, y in zip(starts, (0, 8), strict=True)
             ]
-            a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index(
-                items, output
-            )
+            assert a._async_array.codec_pipeline.impl.try_read_slices(items, output)
             expected = np.concatenate([data[x : x + 8] for x in starts])
             np.testing.assert_array_equal(output, expected)
 
@@ -45,7 +44,8 @@ def test_raw_slice_batch(tmp_path, sharded):
 @pytest.mark.parametrize("sharded", [False, True])
 def test_fragmented_destination(tmp_path, sharded):
     data = np.arange(2 * 4096 * 4, dtype=np.int32).reshape(2, 4096, 4)
-    with zarr.config.set({"codec_pipeline.strict": True}):
+    # Separate files have interleaved output spans and require Python.
+    with zarr.config.set({"codec_pipeline.strict": sharded}):
         a = zarr.create_array(
             str(tmp_path / "blocks"),
             data=data,
@@ -56,3 +56,48 @@ def test_fragmented_destination(tmp_path, sharded):
         for width in (1, 128, 1024, 1025, 4096):
             np.testing.assert_array_equal(a[:, :width, :], data[:, :width, :])
             np.testing.assert_array_equal(a[:, :width, 1:3], data[:, :width, 1:3])
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_compressed_read_falls_back(tmp_path, sharded):
+    data = np.arange(64, dtype=np.int32)
+    path = tmp_path / "compressed"
+    a = zarr.create_array(
+        path,
+        data=data,
+        chunks=(16,),
+        shards=(64,) if sharded else None,
+        compressors=[zarr.codecs.ZstdCodec()],
+    )
+    np.testing.assert_array_equal(a[5:37], data[5:37])
+    np.testing.assert_array_equal(a[:], data)
+    with zarr.config.set({"codec_pipeline.strict": True}):
+        strict = zarr.open_array(path, mode="r")
+    with pytest.raises(UnsupportedReadError):
+        strict[5:37]
+
+
+def test_missing_chunk_declines_before_writing(tmp_path):
+    a = zarr.create_array(
+        tmp_path / "missing",
+        shape=(8,),
+        dtype="i4",
+        chunks=(4,),
+        compressors=None,
+        fill_value=-1,
+    )
+    a[:4] = np.arange(4, dtype=np.int32)
+    items = [
+        ChunkItem(
+            a.metadata.encode_chunk_key((i,)),
+            [slice(None)],
+            (4,),
+            [slice(4 * i, 4 * i + 4)],
+            (8,),
+        )
+        for i in range(2)
+    ]
+    out = np.full(8, 99, dtype=np.int32)
+    assert not a._async_array.codec_pipeline.impl.try_read_slices(items, out)
+    np.testing.assert_array_equal(out, 99)
+    np.testing.assert_array_equal(a[:], [0, 1, 2, 3, -1, -1, -1, -1])

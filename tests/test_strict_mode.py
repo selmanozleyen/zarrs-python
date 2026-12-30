@@ -106,7 +106,8 @@ class TestStrictMode:
         arr = zarr.create_array(
             sp,
             shape=(10, 10),
-            chunks=(5, 5),
+            chunks=(5, 10),
+            compressors=None,
             dtype=np.float64,
             fill_value=0.0,
         )

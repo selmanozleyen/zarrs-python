@@ -41,6 +41,10 @@ class UnsupportedMetadataError(Exception):
     pass
 
 
+class UnsupportedReadError(Exception):
+    """The batch cannot be read directly into the output."""
+
+
 class UnsupportedBufferError(Exception):
     """The buffer is not in host memory (e.g. a CuPy array)."""
 
@@ -186,6 +190,8 @@ class ZarrsCodecPipeline(CodecPipeline):
     ) -> None:
         if not out.dtype.isnative:
             raise RuntimeError("Non-native byte order not supported")
+        # Validation, translation and a possible fallback share the original batch.
+        batch_info = tuple(batch_info)
         try:
             if self.impl is None:
                 raise UnsupportedMetadataError()
@@ -194,7 +200,14 @@ class ZarrsCodecPipeline(CodecPipeline):
             chunks_desc = make_chunk_info_for_rust_with_indices(
                 batch_info, drop_axes, out.shape
             )
+            if not await asyncio.to_thread(
+                self.impl.try_read_slices,
+                chunks_desc.chunk_info_with_indices,
+                out.as_ndarray_like(),
+            ):
+                raise UnsupportedReadError("Batch requires the Python reader")
         except (
+            UnsupportedReadError,
             UnsupportedMetadataError,
             UnsupportedBufferError,
             DiscontiguousArrayError,
@@ -205,15 +218,6 @@ class ZarrsCodecPipeline(CodecPipeline):
             if self.python_impl is None:
                 raise
             await self.python_impl.read(batch_info, out, drop_axes)
-            return None
-        else:
-            out: NDArrayLike = out.as_ndarray_like()
-            await asyncio.to_thread(
-                self.impl.retrieve_chunks_and_apply_index,
-                chunks_desc.chunk_info_with_indices,
-                out,
-            )
-            return None
 
     async def write(
         self,

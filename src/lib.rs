@@ -19,14 +19,13 @@ use rayon_iter_concurrent_limit::iter_concurrent_limit;
 use unsafe_cell_slice::UnsafeCellSlice;
 use utils::is_whole_chunk;
 use zarrs::array::{
-    ArrayBytes, ArrayBytesDecodeIntoTarget, ArrayBytesFixedDisjointView, ArrayMetadata,
-    ArrayPartialDecoderTraits, ArrayToBytesCodecTraits, CodecChain, CodecOptions, DataType,
-    FillValue, StoragePartialDecoder, copy_fill_value_into, update_array_bytes,
+    ArrayBytes, ArrayMetadata, ArrayToBytesCodecTraits, CodecChain, CodecOptions, DataType,
+    FillValue, StoragePartialDecoder, codec::ShardingCodec, update_array_bytes,
 };
 use zarrs::config::global_config;
 use zarrs::convert::array_metadata_v2_to_v3;
 use zarrs::plugin::ZarrVersion;
-use zarrs::storage::{ReadableStorage, ReadableWritableListableStorage, StorageHandle, StoreKey};
+use zarrs::storage::{ReadableStorage, ReadableWritableListableStorage, StorageHandle};
 
 mod chunk_item;
 mod concurrency;
@@ -314,136 +313,64 @@ impl CodecPipelineImpl {
         })
     }
 
-    fn retrieve_chunks_and_apply_index(
+    /// False means the whole batch can be retried in Python. Once a read
+    /// starts writing to the output, any failure is returned as an error.
+    fn try_read_slices(
         &self,
         py: Python,
-        chunk_descriptions: Vec<chunk_item::ChunkItem>, // FIXME: Ref / iterable?
+        mut chunk_descriptions: Vec<ChunkItem>,
         value: &Bound<'_, PyUntypedArray>,
-    ) -> PyResult<()> {
-        // Get input array
-        let output = Self::nparray_to_unsafe_cell_slice(value)?;
-
-        // Adjust the concurrency based on the codec chain and the first chunk description
-        let Some((chunk_concurrent_limit, codec_options)) =
+    ) -> PyResult<bool> {
+        let Some(store) = &self.filesystem else {
+            return Ok(false);
+        };
+        let chain = &self.codec_chain;
+        if !chain.array_to_array_codecs().is_empty() || !chain.bytes_to_bytes_codecs().is_empty() {
+            return Ok(false);
+        }
+        let Some((limit, options)) =
             chunk_descriptions.get_chunk_concurrent_limit_and_codec_options(self)?
         else {
-            return Ok(());
+            return Ok(true);
         };
-
+        let output = Self::nparray_to_unsafe_cell_slice(value)?;
         py.detach(move || {
-            // Assemble partial decoders ahead of time and in parallel.
-            // This can read from the store, which may need the GIL to respond.
-            let partial_chunk_items = chunk_descriptions
-                .iter()
-                .filter(|item| !(is_whole_chunk(item)))
-                .unique_by(|item| item.key.clone())
-                .collect::<Vec<_>>();
-            let mut partial_decoder_cache: HashMap<StoreKey, Arc<dyn ArrayPartialDecoderTraits>> =
-                HashMap::new();
-            if !partial_chunk_items.is_empty() {
-                let key_decoder_pairs = iter_concurrent_limit!(
-                    chunk_concurrent_limit,
-                    partial_chunk_items,
-                    map,
-                    |item| {
-                        let storage_handle =
-                            Arc::new(StorageHandle::new(self.readable_store.clone()));
-                        let input_handle =
-                            StoragePartialDecoder::new(storage_handle, item.key.clone());
-                        let partial_decoder = self
-                            .codec_chain
-                            .clone()
-                            .partial_decoder(
-                                Arc::new(input_handle),
-                                &item.shape,
-                                &self.data_type,
-                                &self.fill_value,
-                                &codec_options,
-                            )
-                            .map_codec_err()?;
-                        Ok((item.key.clone(), partial_decoder))
-                    }
-                )
-                .collect::<PyResult<Vec<_>>>()?;
-                partial_decoder_cache.extend(key_decoder_pairs);
-            }
-
-            let mut chunk_descriptions = chunk_descriptions;
-            if let Some(reads) = self.plan_slices(
-                &mut chunk_descriptions,
-                &partial_decoder_cache,
-                output.len(),
-            ) {
-                let output = UnsafeCellSlice::<std::mem::MaybeUninit<u8>>::from(output);
-                return iter_concurrent_limit!(
-                    chunk_concurrent_limit,
-                    reads,
-                    try_for_each,
-                    |read: slice_runs::SliceRead| read.execute(output)
-                );
-            }
-
-            // FIXME: the `decode_into` methods only support fixed length data types.
-            // For variable length data types, need a codepath with non `_into` methods.
-            // Collect all the subsets and copy into value on the Python side?
-            let update_chunk_subset = |item: ChunkItem| {
-                let mut output_view = unsafe {
-                    // TODO: Is the following correct?
-                    //       can we guarantee that when this function is called from Python with arbitrary arguments?
-                    // SAFETY: chunks represent disjoint array subsets
-                    ArrayBytesFixedDisjointView::new(
-                        output,
-                        // TODO: why is data_type in `item`, it should be derived from `output`, no?
-                        self.data_type
-                            .fixed_size()
-                            .ok_or("variable length data type not supported")
-                            .map_py_err::<PyTypeError>()?,
-                        bytemuck::must_cast_slice(&item.array_shape),
-                        item.subset.clone(),
-                    )
-                    .map_py_err::<PyRuntimeError>()?
-                };
-                let target = ArrayBytesDecodeIntoTarget::Fixed(&mut output_view);
-                // See zarrs::array::Array::retrieve_chunk_subset_into
-                if is_whole_chunk(&item) {
-                    // See zarrs::array::Array::retrieve_chunk_into
-                    if let Some(chunk_encoded) = self
-                        .readable_store
-                        .get(&item.key)
-                        .map_py_err::<PyRuntimeError>()?
-                    {
-                        // Decode the encoded data into the output buffer
-                        let chunk_encoded: Vec<u8> = chunk_encoded.into();
-                        self.codec_chain.decode_into(
-                            Cow::Owned(chunk_encoded),
+            // Only sharded reads need a decoder, to look up inner byte offsets.
+            let mut shards = HashMap::new();
+            if chain.array_to_bytes_codec().as_any().is::<ShardingCodec>() {
+                let keys = chunk_descriptions
+                    .iter()
+                    .unique_by(|item| &item.key)
+                    .collect::<Vec<_>>();
+                let entries = iter_concurrent_limit!(limit, keys, map, |item| {
+                    let handle = Arc::new(StorageHandle::new(self.readable_store.clone()));
+                    let input = StoragePartialDecoder::new(handle, item.key.clone());
+                    let decoder = chain
+                        .array_to_bytes_codec()
+                        .clone()
+                        .partial_decoder(
+                            Arc::new(input),
                             &item.shape,
                             &self.data_type,
                             &self.fill_value,
-                            target,
-                            &codec_options,
+                            &options,
                         )
-                    } else {
-                        // The chunk is missing, write the fill value
-                        copy_fill_value_into(&self.data_type, &self.fill_value, target)
-                    }
-                } else {
-                    let key = &item.key;
-                    let partial_decoder = partial_decoder_cache.get(key).ok_or_else(|| {
-                        PyRuntimeError::new_err(format!("Partial decoder not found for key: {key}"))
-                    })?;
-                    partial_decoder.partial_decode_into(&item.chunk_subset, target, &codec_options)
-                }
-                .map_codec_err()
+                        .map_codec_err()?;
+                    Ok((item.key.clone(), decoder))
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+                shards.extend(entries);
+            }
+            let Some(reads) =
+                self.plan_slices(store, &mut chunk_descriptions, &shards, output.len())
+            else {
+                return Ok(false);
             };
-
-            iter_concurrent_limit!(
-                chunk_concurrent_limit,
-                chunk_descriptions,
-                try_for_each,
-                update_chunk_subset
-            )?;
-
-            Ok(())
+            let output = UnsafeCellSlice::<std::mem::MaybeUninit<u8>>::from(output);
+            iter_concurrent_limit!(limit, reads, try_for_each, |read: slice_runs::SliceRead| {
+                read.execute(output)
+            })?;
+            Ok(true)
         })
     }
 

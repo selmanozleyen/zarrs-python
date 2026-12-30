@@ -32,11 +32,11 @@ class CodecPipelineImpl:
         direct_io: builtins.bool = False,
         file_handle_cache_size: builtins.int = 0,
     ) -> CodecPipelineImpl: ...
-    def retrieve_chunks_and_apply_index(
+    def try_read_slices(
         self,
         chunk_descriptions: typing.Sequence[ChunkItem],
         value: numpy.typing.NDArray[typing.Any],
-    ) -> None: ...
+    ) -> builtins.bool: ...
     def store_chunks_with_indices(
         self,
         chunk_descriptions: typing.Sequence[ChunkItem],

@@ -5,10 +5,8 @@ use pyo3::{PyResult, exceptions::PyRuntimeError};
 use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::{
     array::{
-        ArrayPartialDecoderTraits, ChunkGridTraits,
-        chunk_grid::RegularChunkGrid,
-        codec::{ShardingCodec, ShardingPartialDecoder},
-        iterators::ContiguousLinearisedIndices,
+        ArrayPartialDecoderTraits, ChunkGridTraits, chunk_grid::RegularChunkGrid,
+        codec::ShardingPartialDecoder, iterators::ContiguousLinearisedIndices,
     },
     filesystem::FilesystemReadHandle,
     storage::{StoreKey, byte_range::ByteRange},
@@ -80,27 +78,23 @@ fn bytes(shape: &[u64], element: usize) -> Option<u64> {
 
 impl CodecPipelineImpl {
     // All checks happen before the first write. Unsupported layouts, missing
-    // chunks and codecs that transform the data use the existing reader.
+    // chunks and codecs that transform the data fall back to Python.
     pub(super) fn plan_slices(
         &self,
+        store: &zarrs::filesystem::FilesystemStore,
         items: &mut [ChunkItem],
         decoders: &HashMap<StoreKey, Arc<dyn ArrayPartialDecoderTraits>>,
         output_len: usize,
     ) -> Option<Vec<SliceRead>> {
-        let store = self.filesystem.as_ref()?;
-        let chain = &self.codec_chain;
-        if !chain.array_to_array_codecs().is_empty() || !chain.bytes_to_bytes_codecs().is_empty() {
-            return None;
-        }
-        let codec = chain.array_to_bytes_codec();
-        let sharded = codec.as_any().is::<ShardingCodec>();
+        let codec = self.codec_chain.array_to_bytes_codec();
+        let sharded = !decoders.is_empty();
         let element = self.data_type.fixed_size()?;
         if element == 0 {
             return None;
         }
         let mut reads: Vec<SliceRead> = Vec::new();
         // A conservative proof using one flat span per output rectangle.
-        // Interleaving spans can still be safe, but require the regular decoder.
+        // Interleaving spans can still be safe, but fall back to Python.
         // Decide before opening any payload files.
         let mut bounds = Vec::with_capacity(items.len());
         for item in items.iter() {
