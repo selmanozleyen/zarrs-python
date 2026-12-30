@@ -542,7 +542,6 @@ def test_output_view_must_alias_original(tmp_path):
 def test_scattered_rows_in_any_order(tmp_path, shards):
     data = np.random.default_rng().integers(0, 1 << 16, (4096, 64), dtype="u2")
     settings = {
-        "uncompressed_split_min_avg_gap_bytes": 0,
         "local_uncompressed_partial_max_gap_bytes": 0,
         "strict": True,
     }

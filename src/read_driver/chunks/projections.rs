@@ -128,12 +128,13 @@ pub(super) struct Destination<'a> {
     /// The part of the chunk held by the decoded bytes. It contains every run.
     inner: ArraySubset,
     parts: Vec<Projection>,
-    /// Read each run of this axis on its own. There is a single part.
-    split_rows: Option<usize>,
 }
 
 /// The cost of describing one raw range. Skipping fewer bytes is not worth it.
 const DESCRIPTION_BYTES: u64 = size_of::<(std::ops::Range<u64>, RawRead<'_>)>() as u64;
+
+/// A vectored read takes at most 1024 buffers. Gaps need one as well.
+const MAX_SCATTERED_RUNS: usize = 512;
 
 /// What to do with the bytes of one raw range.
 pub(super) enum RawRead<'a> {
@@ -262,7 +263,6 @@ impl ChunkReader {
                         out,
                         inner,
                         parts: vec![part],
-                        split_rows: None,
                     },
                 ));
             }
@@ -298,7 +298,6 @@ impl<'env> Destination<'env> {
                             chunk.map(|(i, n)| i * n.get()..(i + 1) * n.get()),
                         ),
                         parts: Vec::new(),
-                        split_rows: self.split_rows,
                     }
                 });
                 group.parts.push(part);
@@ -325,71 +324,85 @@ impl<'env> Destination<'env> {
     pub(super) fn slices_only(&self) -> bool {
         self.parts.iter().all(Projection::is_slice)
     }
-    pub(super) fn split_sparse_rows(&mut self, inner: &ChunkShape, min_avg_gap: u64) {
-        if let [part] = self.parts.as_slice() {
-            let tile = bytemuck::must_cast_slice(inner);
-            // Two separate limits. The setting trades requests for bytes.
-            let min_gap = min_avg_gap.max(DESCRIPTION_BYTES);
-            self.split_rows = part.sparse_axis(&self.inner, tile, self.out.size, min_gap);
-        }
-    }
-
-    fn row_slice(&self, axis: usize, run: Run) -> Self {
-        let part = self.parts[0].with_run(axis, run);
+    fn select_runs(&self, axis: usize, runs: &[Run]) -> Self {
+        let part = self.parts[0].with_runs(axis, runs);
         Self {
             out: self.out,
             inner: part.source(),
             parts: vec![part],
-            split_rows: None,
         }
     }
 
-    /// The byte ranges of a raw inner chunk, relative to its start.
-    pub(super) fn raw_reads(self) -> Result<Vec<(std::ops::Range<u64>, RawRead<'env>)>> {
-        let Some(axis) = self.split_rows else {
+    /// The byte ranges of a raw inner chunk, relative to its start. Rows are
+    /// split where a read may not merge them: at gaps above `max_gap`, and
+    /// where a range would exceed `limit`.
+    pub(super) fn raw_reads(
+        self,
+        merge: Option<(u64, u64)>,
+    ) -> Result<Vec<(std::ops::Range<u64>, RawRead<'env>)>> {
+        let sparse = match (merge, self.parts.as_slice()) {
+            (Some(merge), [part]) => part
+                .sparse_runs(&self.inner, self.out.size, DESCRIPTION_BYTES)
+                .map(|(axis, runs)| (merge, axis, runs)),
+            _ => None,
+        };
+        let Some(((max_gap, limit), axis, runs)) = sparse else {
             let windows = self.raw_read_windows();
             return windows
                 .map(|window| window.and_then(|(range, dest)| Ok((range, RawRead::new(dest)?))))
                 .collect();
         };
-        let runs = self.parts[0].runs(axis);
-        let longest = *runs.iter().max_by_key(|run| run.len).ok_or("empty rows")?;
-        let dims = self.inner.shape();
-        let first = self.inner.start()[axis];
-        let stride = dims[axis + 1..].iter().product::<u64>() * self.out.size as u64;
-        // The leading axes select a single coordinate. Find its offset once.
-        let corner = self
-            .row_slice(
-                axis,
-                Run {
-                    source: first,
-                    ..longest
-                },
-            )
-            .inner;
-        let corner = corner.relative_to(self.inner.start())?;
-        let start = zarrs::array::ravel_indices(corner.start(), dims)
-            .ok_or("invalid raw window")?
-            * self.out.size as u64;
-        // If the longest run is contiguous in the output, then all of them are.
-        let slice = self.row_slice(axis, longest);
-        let contiguous = slice.contiguous_slice();
         let out = self.out;
-        let origin = slice.parts[0].output_start().ok_or("not a slice")?;
+        let dims = self.inner.shape();
+        let origin = self.inner.start()[axis];
+        let stride = dims[axis + 1..].iter().product::<u64>() * out.size as u64;
+        // The leading axes select a single coordinate. Find its offset once.
+        let mut corner = self.parts[0]
+            .source()
+            .relative_to(self.inner.start())?
+            .start()
+            .to_vec();
+        corner[axis] = 0;
+        let start = zarrs::array::ravel_indices(&corner, dims).ok_or("invalid raw window")?
+            * out.size as u64;
+        let range = |runs: &[Run]| {
+            let end = runs.iter().map(|run| run.source + run.len).max();
+            let end = end.unwrap_or(origin) - origin;
+            start + (runs[0].source - origin) * stride..start + end * stride
+        };
+        // If the longest run is contiguous in the output, then all of them are.
+        let longest = *runs.iter().max_by_key(|run| run.len).ok_or("empty rows")?;
+        let slice = self.select_runs(axis, &[longest]);
+        let contiguous = slice.contiguous_slice();
+        let output = slice.parts[0].output_start().ok_or("not a slice")?;
         let output_stride = out.shape[axis + 1..].iter().product::<u64>() * out.size as u64;
-        let origin = out.byte_offset(&origin)?;
-        runs.into_iter()
-            .map(|run| {
-                let start = start + (run.source - first) * stride;
-                let range = start..start + run.len * stride;
-                if !contiguous {
-                    return Ok((range, RawRead::new(self.row_slice(axis, run))?));
-                }
-                let offset = origin + run.output * output_stride;
-                let offset = offset - longest.output * output_stride;
-                Ok((range, RawRead::Copy(out, offset)))
-            })
-            .collect()
+        let output = out.byte_offset(&output)? - longest.output * output_stride;
+
+        let mut reads = Vec::new();
+        let mut rest = &runs[..];
+        while let Some(first) = rest.first() {
+            let mut end = first.source + first.len;
+            let n = rest[1..].iter().take_while(|run| {
+                let next = end.max(run.source + run.len);
+                let merges = run.source.saturating_sub(end) * stride <= max_gap
+                    && (next == end || (next - first.source) * stride <= limit);
+                end = next;
+                merges
+            });
+            let (merged, others) = rest.split_at(1 + n.count());
+            rest = others;
+            // Scatter a read straight into the output if one system call can.
+            if contiguous && merged.len() <= MAX_SCATTERED_RUNS {
+                reads.extend(merged.iter().map(|run| {
+                    let copy = RawRead::Copy(out, output + run.output * output_stride);
+                    (range(std::slice::from_ref(run)), copy)
+                }));
+            } else {
+                let dest = self.select_runs(axis, merged);
+                reads.push((range(merged), RawRead::Gather(dest)));
+            }
+        }
+        Ok(reads)
     }
 
     pub(super) fn should_split_slice_at_gaps(&self, max_gap: u64) -> bool {
@@ -412,7 +425,6 @@ impl<'env> Destination<'env> {
                 out: self.out,
                 inner: self.inner.clone(),
                 parts: vec![self.parts[0].single_steps(&offset)],
-                split_rows: None,
             }
             .raw_read_windows()
         })
@@ -481,7 +493,6 @@ impl<'env> Destination<'env> {
                 out: self.out,
                 inner: self.inner.clone(),
                 parts: vec![part],
-                split_rows: None,
             }))
         } else {
             Either::Right(std::iter::once(self))

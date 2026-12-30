@@ -129,7 +129,7 @@ impl Group {
                 continue;
             };
             if self.raw && whole_block.is_none() && (local || unit.slices_only()) {
-                for (window, dest) in unit.raw_reads()? {
+                for (window, dest) in unit.raw_reads(self.row_merging(session))? {
                     if window.end > bounds.end - bounds.start {
                         return Err("raw window outside inner chunk".into());
                     }
@@ -264,6 +264,13 @@ impl Group {
         } else {
             Consumer::Decoder
         }
+    }
+
+    /// When to merge the rows of an integer vector. Native async stores keep
+    /// a single request for each inner chunk.
+    pub(super) fn row_merging(&self, session: ReadSession<'_, '_>) -> Option<(u64, u64)> {
+        let (gap, limit) = session.coalescing;
+        matches!(session.source, ReadSource::Sync(..)).then(|| (self.raw_gap(gap), limit))
     }
 
     fn raw_gap(&self, gap: u64) -> u64 {

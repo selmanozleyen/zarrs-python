@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import mmap
 from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import cached_property
@@ -74,11 +73,8 @@ def get_codec_pipeline_impl(
                 "codec_pipeline.chunk_concurrent_maximum", None
             ),
             num_threads=config.get("threading.max_workers", None),
-            uncompressed_split_min_avg_gap_bytes=config.get(
-                "codec_pipeline.uncompressed_split_min_avg_gap_bytes", 64 * 1024
-            ),
             local_uncompressed_partial_max_gap_bytes=config.get(
-                "codec_pipeline.local_uncompressed_partial_max_gap_bytes", mmap.PAGESIZE
+                "codec_pipeline.local_uncompressed_partial_max_gap_bytes", 32 * 1024
             ),
             local_max_coalesced_bytes=config.get(
                 "codec_pipeline.local_max_coalesced_bytes", 1 << 20

@@ -24,6 +24,8 @@ enum Axis {
     /// Runs in request order. Joining neighbouring rows while iterating is
     /// cheaper than storing a run for each row of a scattered selection.
     Many(Rows),
+    /// Some runs of a selection, in chunk order.
+    Sorted(Vec<Run>),
 }
 
 /// The rows of a shared index vector that fall into one chunk.
@@ -135,20 +137,15 @@ impl Axis {
         match self {
             Self::One(run) => visit(*run),
             Self::Many(rows) => rows.try_for_each_run(visit),
+            Self::Sorted(runs) => runs.iter().copied().try_for_each(visit),
         }
-    }
-
-    fn for_each_run(&self, mut visit: impl FnMut(Run)) {
-        let Ok(()) = self.try_for_each_run(|run| {
-            visit(run);
-            Ok::<_, Infallible>(())
-        });
     }
 
     fn len(&self) -> u64 {
         match self {
             Self::One(run) => run.len,
             Self::Many(rows) => rows.len(),
+            Self::Sorted(runs) => runs.iter().map(|run| run.len).sum(),
         }
     }
 
@@ -156,6 +153,10 @@ impl Axis {
         match self {
             Self::One(run) => run.source..run.source + run.len,
             Self::Many(rows) => rows.bounds(),
+            Self::Sorted(runs) => {
+                let end = runs.iter().map(|run| run.source + run.len).max();
+                runs.first().map_or(0, |run| run.source)..end.unwrap_or(0)
+            }
         }
     }
 
@@ -175,6 +176,7 @@ impl Axis {
                     })
                     .collect()
             }
+            Self::Sorted(..) => unreachable!("only raw windows are sorted"),
             // The groups keep the request order.
             Self::Many(all) => {
                 debug_assert_eq!(all.len(), all.index.indices.len() as u64, "already split");
@@ -265,7 +267,7 @@ impl Projection {
     pub(super) fn output(&self) -> Option<ArraySubset> {
         let ranges = self.axes.iter().map(|axis| match axis {
             Axis::One(run) => Some(run.output..run.output + run.len),
-            Axis::Many(..) => None,
+            Axis::Many(..) | Axis::Sorted(..) => None,
         });
         ranges.collect::<Option<Vec<_>>>().map(ArraySubset::from)
     }
@@ -273,6 +275,15 @@ impl Projection {
     pub(super) fn with_run(&self, axis: usize, run: Run) -> Self {
         let mut part = self.clone();
         part.axes[axis] = Axis::One(run);
+        part
+    }
+
+    pub(super) fn with_runs(&self, axis: usize, runs: &[Run]) -> Self {
+        if let [run] = *runs {
+            return self.with_run(axis, run);
+        }
+        let mut part = self.clone();
+        part.axes[axis] = Axis::Sorted(runs.to_vec());
         part
     }
 
@@ -289,15 +300,14 @@ impl Projection {
         part
     }
 
-    /// The axis of the rows, if the average gap between runs of them exceeds
-    /// this many bytes.
-    pub(super) fn sparse_axis(
+    /// The axis of the rows, and their runs in chunk order, if describing the
+    /// runs costs less than the bytes between them.
+    pub(super) fn sparse_runs(
         &self,
         inner: &ArraySubset,
-        tile: &[u64],
         size: usize,
-        min_gap: u64,
-    ) -> Option<usize> {
+        description: u64,
+    ) -> Option<(usize, Vec<Run>)> {
         let axis = self.axes.iter().position(|axis| axis.len() != 1)?;
         let Axis::Many(rows) = &self.axes[axis] else {
             return None;
@@ -308,25 +318,23 @@ impl Projection {
         let bounds = rows.bounds();
         // Repeated rows can only make the gaps look smaller than they are.
         let skipped = (bounds.end - bounds.start).checked_sub(rows.len())?;
-        // Every run is read once per trailing tile. Measure the gaps in one tile.
         let skipped_bytes = skipped
-            .checked_mul(tile[axis + 1..].iter().product())?
+            .checked_mul(inner.shape()[axis + 1..].iter().product())?
             .checked_mul(size as u64)?;
-        // Stop at the first run that brings the average gap down to the limit.
-        let max_runs = skipped_bytes.div_ceil(min_gap.max(1));
-        let mut runs = 0;
-        rows.try_for_each_run(|_| {
-            runs += 1;
-            if runs > max_runs { Err(()) } else { Ok(()) }
+        let max_runs = skipped_bytes.div_ceil(description);
+        let mut runs = Vec::new();
+        rows.try_for_each_run(|run| {
+            runs.push(run);
+            // Stop at the first run that costs more than all gaps.
+            if runs.len() as u64 > max_runs {
+                Err(())
+            } else {
+                Ok(())
+            }
         })
         .ok()?;
-        Some(axis)
-    }
-
-    pub(super) fn runs(&self, axis: usize) -> Vec<Run> {
-        let mut runs = Vec::new();
-        self.axes[axis].for_each_run(|run| runs.push(run));
-        runs
+        runs.sort_by_key(|run| run.source);
+        Some((axis, runs))
     }
 
     // Work outwards in C order. Once a gap exceeds the limit, all outer
@@ -713,47 +721,24 @@ mod tests {
     }
 
     #[test]
-    fn sparse_runs_split_at_their_average_gap() {
-        let make = |sources: &[Range<u64>], width| {
+    fn sparse_runs_cost_less_than_their_gaps() {
+        let inner = |width| ArraySubset::new_with_ranges(&[0..4, 0..100, 0..width]);
+        let sparse = |sources: &[Range<u64>], width: u64, inner: &ArraySubset| {
             let sources: Vec<_> = sources.iter().cloned().flatten().collect();
             let axes = vec![slice(2..3, 3), rows(7, &sources, None), slice(0..width, 0)];
-            Projection { axes }
+            Projection { axes }.sparse_runs(inner, 4, 40)
         };
-        let sparse = |part: &Projection, tile: &[u64], gap| {
-            let axis = part.sparse_axis(&chunk(&[4, 100, 1024]), tile, 4, gap)?;
-            Some(part.runs(axis).len())
-        };
-        let full = &[4, 100, 1024];
-        let split = |sources: &[Range<u64>], gap| sparse(&make(sources, 1024), full, gap);
-        let part = make(&[2..4, 80..81], 1024);
-        assert_eq!(part.runs(1), [run(2, 7, 2), run(80, 9, 1)]);
-        let last = part.with_run(1, run(80, 9, 1));
-        assert!(last.is_slice());
-        assert_eq!(last.source().to_ranges(), [2..3, 80..81, 0..1024]);
-        assert_eq!(last.output().unwrap().to_ranges(), [3..4, 9..10, 0..1024]);
-        // One 96 KiB gap, whatever the length and the order of the runs.
-        for pair in [[2..4, 28..30], [28..30, 2..4], [2..6, 30..34]] {
-            assert_eq!(split(&pair, 65536), Some(2));
-            assert_eq!(split(&pair, 98304), None);
-        }
-        // Gaps of 32 and 96 KiB average exactly 64 KiB.
-        let uneven = [2..3, 11..12, 36..37];
-        assert_eq!(split(&uneven, 65536), None);
-        assert_eq!(split(&uneven, 65535), Some(3));
+        let split = |sources: &[Range<u64>]| Some(sparse(sources, 1024, &inner(1024))?.1);
+        let far = vec![run(2, 7, 2), run(80, 9, 1)];
+        assert_eq!(split(&[2..4, 80..81]), Some(far));
+        // In chunk order, whatever the order of the request.
+        let swapped = vec![run(2, 8, 2), run(80, 7, 1)];
+        assert_eq!(split(&[80..81, 2..4]), Some(swapped));
         // Adjacent runs in another order have no gap to skip.
-        assert_eq!(split(&[9..10, 8..9, 7..8], 0), None);
-        // A missing 4-byte value costs less than planning another read.
-        let near = make(&[2..3, 4..5], 1024);
-        assert_eq!(
-            sparse(&near, &[4, 100, 1], super::super::DESCRIPTION_BYTES),
-            None
-        );
-        // The same outer rows span just one element in each column tile.
-        assert_eq!(sparse(&part, full, 4096), Some(2));
-        assert_eq!(sparse(&part, &[4, 100, 1], 4096), None);
+        assert_eq!(split(&[9..10, 8..9, 7..8]), None);
+        // A missing 4-byte value costs less than its description.
+        assert_eq!(sparse(&[2..3, 4..5], 1, &inner(1)), None);
         // A narrow slice leaves gaps in every row.
-        let mut narrow = make(&[2..4, 80..81], 1024);
-        narrow.axes[2] = slice(0..1023, 0);
-        assert_eq!(sparse(&narrow, full, 0), None);
+        assert_eq!(sparse(&[2..4, 80..81], 1023, &inner(1024)), None);
     }
 }

@@ -23,7 +23,6 @@ pub(crate) struct ChunkReader {
     options: CodecOptions,
     scratch: Arc<DecodeScratch>,
     partial_raw_gap: Option<u64>,
-    split_min_avg_gap: u64,
     indexes: Option<Arc<shards::IndexCache>>,
 }
 
@@ -33,7 +32,6 @@ impl ChunkReader {
         options: CodecOptions,
         keep: usize,
         partial_raw_gap: Option<u64>,
-        split_min_avg_gap: u64,
         capacity: usize,
     ) -> Self {
         let indexes = (capacity > 0 && shards::sharding_codec(&codec).is_some())
@@ -43,7 +41,6 @@ impl ChunkReader {
             options,
             scratch: DecodeScratch::shared(keep),
             partial_raw_gap,
-            split_min_avg_gap,
             indexes,
         }
     }
@@ -86,13 +83,6 @@ impl ChunkReader {
             None => self.codec.is_decode_passthrough(&shape)?,
         };
         let partial = raw && session.source.supports_get_partial();
-        // Preserve the single-request policy for native async stores.
-        if partial && matches!(session.source, super::ReadSource::Sync(..)) {
-            selection.split_sparse_rows(
-                shard.map_or(&shape, |s| s.subchunk_shape()),
-                self.split_min_avg_gap,
-            );
-        }
         if let Some(shard) = shard {
             let reader = Self {
                 codec: Arc::clone(shard.inner_codecs()),
@@ -130,7 +120,7 @@ impl ChunkReader {
             {
                 selection.partition_slice_across_readers(session.driver.readers);
             }
-            selection.raw_reads()?
+            selection.raw_reads(group.row_merging(session))?
         } else {
             vec![(0..len as u64, RawRead::Gather(selection))]
         };

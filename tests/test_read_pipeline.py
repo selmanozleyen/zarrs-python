@@ -165,13 +165,11 @@ def test_zero_read_limit_raises_on_open(tmp_path, setting):
 
 
 def test_read_settings_on_open(tmp_path):
-    import mmap
     from unittest.mock import patch
 
     from zarrs._internal import CodecPipelineImpl
 
     zarr.create_array(tmp_path, shape=(8,), chunks=(4,), dtype="i4", compressors=None)
-    split = "uncompressed_split_min_avg_gap_bytes"
     merge = "local_uncompressed_partial_max_gap_bytes"
     cap = "local_max_coalesced_bytes"
     with patch("zarrs.pipeline.CodecPipelineImpl", wraps=CodecPipelineImpl) as init:
@@ -183,23 +181,16 @@ def test_read_settings_on_open(tmp_path):
         with zarr.config.set({"codec_pipeline.kept_decode_buffer_bytes": 0}):
             zarr.open_array(tmp_path, mode="r")
         assert init.call_args.kwargs["kept_decode_buffer_bytes"] == 0
-        assert init.call_args.kwargs[split] == 65536
-        assert init.call_args.kwargs[merge] == mmap.PAGESIZE
+        assert init.call_args.kwargs[merge] == 32 * 1024
         assert init.call_args.kwargs[cap] == 1 << 20
         for limit in (0, 12345, None):
             with zarr.config.set({f"codec_pipeline.{cap}": limit}):
                 zarr.open_array(tmp_path, mode="r")
             assert init.call_args.kwargs[cap] == limit
-        for threshold in (0, 12345):
-            with zarr.config.set({f"codec_pipeline.{split}": threshold}):
-                zarr.open_array(tmp_path, mode="r")
-            assert init.call_args.kwargs[split] == threshold
-            assert init.call_args.kwargs[merge] == mmap.PAGESIZE
         for gap in (0, 12345, None):
             with zarr.config.set({f"codec_pipeline.{merge}": gap}):
                 zarr.open_array(tmp_path, mode="r")
             assert init.call_args.kwargs[merge] == gap
-            assert init.call_args.kwargs[split] == 65536
 
 
 @pytest.mark.parametrize("key", [(1, slice(None)), (slice(None), 1), (1, slice(3, 5))])
