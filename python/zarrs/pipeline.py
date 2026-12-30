@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from zarr.dtype import ZDType
 
 from ._internal import CodecPipelineImpl
+from ._runs import read_runs
 from .utils import (
     DiscontiguousArrayError,
     FillValueNoneError,
@@ -184,6 +185,8 @@ class ZarrsCodecPipeline(CodecPipeline):
         out: NDBuffer,  # type: ignore
         drop_axes: tuple[int, ...] = (),  # FIXME: unused
     ) -> None:
+        if not isinstance(batch_info, (list, tuple)):
+            batch_info = list(batch_info)
         if not out.dtype.isnative:
             raise RuntimeError("Non-native byte order not supported")
         try:
@@ -191,9 +194,12 @@ class ZarrsCodecPipeline(CodecPipeline):
                 raise UnsupportedMetadataError()
             _raise_error_on_non_host_buffer(out)
             self._raise_error_on_unsupported_batch_dtype(batch_info)
-            chunks_desc = make_chunk_info_for_rust_with_indices(
-                batch_info, drop_axes, out.shape
-            )
+            output = out.as_ndarray_like()
+            items = None if drop_axes else read_runs(batch_info, output)
+            if items is None:
+                items = make_chunk_info_for_rust_with_indices(
+                    batch_info, drop_axes, out.shape
+                ).chunk_info_with_indices
         except (
             UnsupportedMetadataError,
             UnsupportedBufferError,
@@ -207,11 +213,8 @@ class ZarrsCodecPipeline(CodecPipeline):
             await self.python_impl.read(batch_info, out, drop_axes)
             return None
         else:
-            out: NDArrayLike = out.as_ndarray_like()
             await asyncio.to_thread(
-                self.impl.retrieve_chunks_and_apply_index,
-                chunks_desc.chunk_info_with_indices,
-                out,
+                self.impl.retrieve_chunks_and_apply_index, items, output
             )
             return None
 

@@ -4,11 +4,19 @@
 import builtins
 import typing
 
+import numpy
 import numpy.typing
 import zarr.abc.store
 
 @typing.final
 class ChunkItem:
+    @staticmethod
+    def paired_runs(
+        source: numpy.typing.NDArray[numpy.int64],
+        destination: typing.Any,
+        source_len: builtins.int,
+        output_len: builtins.int,
+    ) -> builtins.list[tuple[builtins.int, builtins.int, builtins.int]] | None: ...
     def __new__(
         cls,
         key: builtins.str,
