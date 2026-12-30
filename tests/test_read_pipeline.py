@@ -307,3 +307,34 @@ def test_big_endian_slices(tmp_path, sharded):
         a = zarr.open_array(tmp_path, mode="r")
         for key in (np.s_[13, 26], np.s_[3:12, 14:29], np.s_[15:26, 10:11]):
             np.testing.assert_array_equal(a[key], data[key])
+
+
+@pytest.mark.parametrize(("readers", "decoders"), [(1, 1), (1, 4), (4, 1)])
+@pytest.mark.parametrize("compressors", [None, "auto"])
+@pytest.mark.parametrize("shards", [None, (32, 16)])
+def test_uneven_worker_counts(tmp_path, readers, decoders, compressors, shards):
+    data = np.arange(64 * 16, dtype=np.int32).reshape(64, 16)
+    settings = {"read_workers": readers, "decode_workers": decoders, "strict": True}
+    with zarr.config.set({f"codec_pipeline.{k}": v for k, v in settings.items()}):
+        a = zarr.create_array(
+            tmp_path, data=data, chunks=(8, 8), shards=shards, compressors=compressors
+        )
+        rows = np.array([40, 3, 3, 63, 12, 13])
+        for key in (slice(None), slice(3, 4), slice(5, 50), rows, rows[:1]):
+            np.testing.assert_array_equal(a.oindex[key], data[key])
+            np.testing.assert_array_equal(a.oindex[key, 2:7], data[key, 2:7])
+
+
+@pytest.mark.parametrize(
+    ("dtype", "fill"), [("f4", np.nan), ("f8", 1.5), ("i2", 258), ("u1", 7)]
+)
+def test_missing_chunks_repeat_the_fill_value(tmp_path, dtype, fill):
+    data = np.full((12, 9), fill, dtype=dtype)
+    data[:4] = 3
+    a = zarr.create_array(
+        tmp_path, shape=data.shape, chunks=(4, 9), dtype=dtype, fill_value=fill
+    )
+    a[:4] = data[:4]
+    for key in (slice(None), slice(2, 11), np.array([9, 1, 9, 5])):
+        for columns in (slice(None), slice(2, 7), slice(8, 9)):
+            np.testing.assert_array_equal(a.oindex[key, columns], data[key][:, columns])

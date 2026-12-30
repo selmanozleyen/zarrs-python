@@ -3,11 +3,11 @@ mod projections;
 use projections::Destination;
 mod scratch;
 mod shards;
-use super::{ReadSession, Result};
+use super::{ActiveJobs, ReadSession, Result};
 use futures::{TryStreamExt, stream};
 use scratch::DecodeScratch;
+use shards::Group;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use zarrs::array::{
     ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayCodecTraits, ArraySubset,
     ArrayToBytesCodecDecodeIntoExt as _, ArrayToBytesCodecTraits as _, ChunkShape, CodecChainBound,
@@ -56,23 +56,17 @@ impl ChunkReader {
         let compute =
             ComputeResources::new((session.driver.decoders / requests.len().max(1)).max(1));
         let jobs = requests.len();
-        let active = &session.driver.active;
+        let active = ActiveJobs::add(jobs);
         let session = ReadSession {
             jobs,
-            others: active.fetch_add(jobs, Ordering::Relaxed),
+            others: active.others,
             ..session
         };
-        let read = stream::iter(requests.into_iter().map(Ok))
+        stream::iter(requests.into_iter().map(Ok))
             .try_for_each_concurrent(session.max_in_flight(), |(key, shape, selection)| {
                 self.read_chunk(session, key, shape, selection, compute.clone())
             })
-            .await;
-        active.fetch_sub(jobs, Ordering::Relaxed);
-        read
-    }
-
-    fn effective_raw_gap(&self, general: u64) -> u64 {
-        general.min(self.partial_raw_gap.unwrap_or(u64::MAX))
+            .await
     }
 
     async fn read_chunk<'env>(
@@ -103,85 +97,41 @@ impl ChunkReader {
             );
         }
         if let Some(shard) = shard {
-            return shards::Group {
-                reader: Self {
-                    codec: Arc::clone(shard.inner_codecs()),
-                    ..self.clone()
-                },
-                shape: shard.subchunk_shape().clone(),
-                compute,
-            }
-            .read_shard(session, key, shape, selection, shard, raw)
-            .await;
+            let reader = Self {
+                codec: Arc::clone(shard.inner_codecs()),
+                ..self.clone()
+            };
+            return Group::new(reader, shard.subchunk_shape().clone(), compute, raw)?
+                .read_shard(session, key, shape, selection, shard)
+                .await;
         }
-        let estimate = chunk_byte_len(&shape, self.element_size()?)?;
-        let (range, selection) = if partial {
+        let group = Group::new(self.clone(), shape, compute, raw)?;
+        let len = group.chunk_len;
+        if !raw {
+            return session
+                .read_and_consume(&key, WHOLE, len, false, move |block| match block {
+                    Some(block) => group.reader.decode_chunk(
+                        &group.shape,
+                        selection,
+                        block.bytes,
+                        &group.compute,
+                    ),
+                    None => selection.consume_decoded_chunk(None),
+                })
+                .await;
+        }
+        // An unsharded raw chunk is read like a shard with a single inner chunk.
+        let parts = if partial {
             if matches!(session.source, super::ReadSource::Sync(..)) {
-                if session.read_into_storage().is_some()
-                    && selection
-                        .should_split_slice_at_gaps(self.effective_raw_gap(session.coalescing.0))
-                {
-                    return session
-                        .read_slice_runs(key, Some(estimate as u64), vec![(0, selection)])
-                        .await;
-                }
                 selection.partition_slice_across_readers(session.driver.readers);
             }
-            let direct = selection.slices_only();
-            let split_remote = matches!(session.source, super::ReadSource::Async(..))
-                && selection.should_split_slice_at_gaps(session.coalescing.0);
-            let mut windows = selection.raw_read_windows();
-            if windows.len() > 1
-                || split_remote
-                || (session.read_into_storage().is_some() && direct)
-            {
-                let parts = windows.collect::<Result<Vec<_>>>()?;
-                return shards::Group {
-                    reader: self.clone(),
-                    shape,
-                    compute,
-                }
-                .read_coalesced_ranges(session, key, parts, Some(estimate as u64), raw)
-                .await;
-            }
-            let (bytes, part) = windows.next().ok_or("missing projection")??;
-            let range = if bytes == (0..estimate as u64) {
-                WHOLE
-            } else {
-                ByteRange::new(bytes)
-            };
-            (range, part)
+            selection.raw_read_windows().collect::<Result<_>>()?
         } else {
-            (WHOLE, selection)
+            vec![(0..len as u64, selection)]
         };
-        let reader = self.clone();
-        // Copying every byte of a raw chunk costs as much as reading it.
-        let on_reader = raw && selection.selected_bytes() < estimate;
-        session
-            .read_and_consume(&key, range, estimate, on_reader, move |block| {
-                let Some(block) = block else {
-                    return selection.consume_decoded_chunk(None);
-                };
-                if raw {
-                    if block.size.is_some_and(|n| n != estimate as u64) {
-                        return Err("unexpected raw chunk size".into());
-                    }
-                    return reader.consume_raw(selection, &block.bytes);
-                }
-                reader.decode_chunk(&shape, selection, block.bytes, &compute)
-            })
+        group
+            .read_coalesced_ranges(session, key, parts, Some(len as u64))
             .await
-    }
-
-    fn consume_raw(&self, mut selection: Destination<'_>, bytes: &[u8]) -> Result<()> {
-        if let Some(mut target) = selection.decode_target()? {
-            return zarrs_codec::decode_into_array_bytes_target(
-                self.codec.data_type(),
-                &zarrs::array::ArrayBytes::new_flen(bytes),
-                &mut target,
-            );
-        }
-        selection.consume_decoded_chunk(Some(bytes))
     }
 
     fn element_size(&self) -> Result<usize> {
@@ -202,14 +152,13 @@ impl ChunkReader {
     ) -> Result<()> {
         let size = self.element_size()?;
         let len = chunk_byte_len(shape, size)?;
+        let decode = |target: &mut ArrayBytesTarget<'_>| {
+            let bytes = CowBytes::Shared(bytes).into();
+            self.codec
+                .decode_into(bytes, shape, target, &self.options, compute)
+        };
         if let Some(mut target) = selection.decode_target()? {
-            return self.codec.decode_into(
-                CowBytes::Shared(bytes).into(),
-                shape,
-                &mut target,
-                &self.options,
-                compute,
-            );
+            return decode(&mut target);
         }
         let mut buffer = self.scratch.take(len);
         let dims = bytemuck::must_cast_slice::<_, u64>(shape);
@@ -223,14 +172,7 @@ impl ChunkReader {
                 ArraySubset::new_with_shape(dims),
             )
         }?;
-        let mut target = ArrayBytesTarget::Fixed(view);
-        self.codec.decode_into(
-            CowBytes::Shared(bytes).into(),
-            shape,
-            &mut target,
-            &self.options,
-            compute,
-        )?;
+        decode(&mut ArrayBytesTarget::Fixed(view))?;
         // SAFETY: successful decode_into initialized the complete fixed-size target.
         unsafe {
             buffer.set_len(len);

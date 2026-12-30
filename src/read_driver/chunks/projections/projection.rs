@@ -100,22 +100,14 @@ impl Rows {
     }
 
     fn bounds(&self) -> Range<u64> {
-        let indices = &self.index.indices;
-        if self.len() == indices.len() as u64 {
+        if self.len() == self.index.indices.len() as u64 {
             return self.index.bounds.clone();
         }
-        let extend = |(start, end): (u64, u64), i: u64| (start.min(i), end.max(i + 1));
-        let empty = (u64::MAX, 0);
-        let (start, end) = match &self.members {
-            OrthogonalIndex::Range(rows) => indices[position(rows.start)..position(rows.end)]
-                .iter()
-                .copied()
-                .fold(empty, extend),
-            OrthogonalIndex::Indices(rows) => {
-                let sources = rows.iter().map(|p| indices[position(p)]);
-                sources.fold(empty, extend)
-            }
-        };
+        let (mut start, mut end) = (u64::MAX, 0);
+        let Ok(()) = self.try_for_each_row(|i, _| {
+            (start, end) = (start.min(i), end.max(i + 1));
+            Ok::<_, Infallible>(())
+        });
         start..end
     }
 }
@@ -203,8 +195,6 @@ impl Axis {
 #[derive(Clone, Debug)]
 pub(super) struct Projection {
     axes: Vec<Axis>,
-    /// The part of the chunk held by the decoded bytes. It contains every run.
-    pub(super) inner: ArraySubset,
 }
 
 impl Projection {
@@ -229,11 +219,7 @@ impl Projection {
                 output: item.output.start()[index.axis],
             });
         }
-        let shape: &[u64] = bytemuck::must_cast_slice(&item.shape);
-        Self {
-            axes,
-            inner: ArraySubset::new_with_shape(shape),
-        }
+        Self { axes }
     }
 
     pub(super) fn split_by_subchunk(
@@ -250,11 +236,7 @@ impl Projection {
         let counts: Vec<_> = axes.iter().map(|groups| groups.len() as u64).collect();
         for pick in &ArraySubset::new_with_shape(counts).indices() {
             let groups = || axes.iter().zip(&pick).map(|(axis, &i)| &axis[position(i)]);
-            let inner = groups()
-                .zip(shape)
-                .map(|((chunk, _), extent)| chunk * extent.get()..(chunk + 1) * extent.get());
             let part = Self {
-                inner: ArraySubset::from(inner),
                 axes: groups().map(|(_, axis)| axis.clone()).collect(),
             };
             add(groups().map(|(chunk, _)| *chunk).collect(), part);
@@ -307,7 +289,8 @@ impl Projection {
     // Decide how to represent the selection before coalescing physical reads.
     pub(super) fn sparse_slices(
         &self,
-        inner: &[u64],
+        inner: &ArraySubset,
+        tile: &[u64],
         size: usize,
         min_avg_gap: u64,
     ) -> Option<Vec<Self>> {
@@ -315,7 +298,7 @@ impl Projection {
         let Axis::Many(rows) = &self.axes[axis] else {
             return None;
         };
-        if self.shape()[axis + 1..] != self.inner.shape()[axis + 1..] {
+        if self.shape()[axis + 1..] != inner.shape()[axis + 1..] {
             return None;
         }
         let bounds = rows.bounds();
@@ -323,7 +306,7 @@ impl Projection {
         let skipped = (bounds.end - bounds.start).checked_sub(rows.len())?;
         // Each trailing tile gets a projection. Measure the gaps in one tile.
         let skipped_bytes = skipped
-            .checked_mul(inner[axis + 1..].iter().product())?
+            .checked_mul(tile[axis + 1..].iter().product())?
             .checked_mul(size as u64)?;
         // Bound descriptor overhead even when the split threshold is zero.
         let descriptor_size = size_of::<Self>() + self.axes.len() * size_of::<Axis>();
@@ -343,17 +326,15 @@ impl Projection {
 
     // Work outwards in C order. Once a gap exceeds the limit, all outer
     // transitions are at least as large. Keep the smaller inner gaps together.
-    pub(super) fn gap_split_axis(&self, size: usize, max_gap: u64) -> Option<usize> {
+    pub(super) fn gap_split_axis(
+        &self,
+        inner: &ArraySubset,
+        size: usize,
+        max_gap: u64,
+    ) -> Option<usize> {
         let mut stride = size as u64;
         let mut gap = 0;
-        for (axis, (&width, selected)) in self
-            .inner
-            .shape()
-            .iter()
-            .zip(self.shape())
-            .enumerate()
-            .rev()
-        {
+        for (axis, (&width, selected)) in inner.shape().iter().zip(self.shape()).enumerate().rev() {
             if selected > 1 && gap > max_gap {
                 return Some(axis);
             }
@@ -363,13 +344,17 @@ impl Projection {
         None
     }
 
-    pub(super) fn partition_across_readers(&self, readers: usize) -> Option<Vec<Self>> {
+    pub(super) fn partition_across_readers(
+        &self,
+        inner: &ArraySubset,
+        readers: usize,
+    ) -> Option<Vec<Self>> {
         if !self.is_slice() || readers == 1 {
             return None;
         }
         let shape = self.shape();
         let axis = shape.iter().position(|&n| n > 1)?;
-        if shape[axis + 1..] == self.inner.shape()[axis + 1..] {
+        if shape[axis + 1..] == inner.shape()[axis + 1..] {
             return None;
         }
         let Axis::One(run) = self.axes[axis] else {
@@ -387,8 +372,8 @@ impl Projection {
         Some(parts.collect())
     }
 
-    pub(super) fn is_whole_slice(&self) -> bool {
-        self.is_slice() && self.source() == self.inner
+    pub(super) fn is_whole_slice(&self, inner: &ArraySubset) -> bool {
+        self.is_slice() && self.source() == *inner
     }
 
     pub(super) fn output_is_contiguous(&self, shape: &[u64]) -> bool {
@@ -400,8 +385,7 @@ impl Projection {
     }
 
     // Keep absolute coordinates for gathering. Only the file offset is chunk-local.
-    pub(super) fn raw_read_window(parts: &[Self]) -> ArraySubset {
-        let inner = &parts[0].inner;
+    pub(super) fn raw_read_window(inner: &ArraySubset, parts: &[Self]) -> ArraySubset {
         let mut trailing = false;
         let ranges = inner.to_ranges().into_iter().enumerate().map(|(d, whole)| {
             if trailing {
@@ -417,11 +401,16 @@ impl Projection {
         ArraySubset::from(ranges)
     }
 
-    pub(super) fn whole_chunk_destination(&self) -> Option<ArraySubset> {
-        self.is_whole_slice().then(|| self.output())?
+    pub(super) fn whole_chunk_destination(&self, inner: &ArraySubset) -> Option<ArraySubset> {
+        self.is_whole_slice(inner).then(|| self.output())?
     }
 
-    pub(super) fn gather_into_output(&self, bytes: Option<&[u8]>, out: Output<'_>) -> Result<()> {
+    pub(super) fn gather_into_output(
+        &self,
+        bytes: Option<&[u8]>,
+        inner: &ArraySubset,
+        out: Output<'_>,
+    ) -> Result<()> {
         let (from, value) = if let Some(bytes) = bytes {
             (Some(bytes), &[][..])
         } else {
@@ -437,7 +426,7 @@ impl Projection {
             value,
             unit: out.size,
         };
-        copy.product(&self.axes, &self.inner)
+        copy.product(&self.axes, inner)
     }
 }
 
@@ -473,15 +462,15 @@ impl Copy<'_> {
             source_step *= position(inner.shape()[d]);
             output_step *= position(self.out.shape[d]);
             match *axis {
-                // Rows that are complete on both sides form a single block.
+                // Elements that are consecutive on both sides form a single block.
                 Axis::One(run)
                     if levels.is_empty()
                         && self.unit == level.source_step
-                        && self.unit == level.output_step
-                        && run.len == inner.shape()[d]
-                        && run.len == self.out.shape[d] =>
+                        && self.unit == level.output_step =>
                 {
-                    self.unit = source_step;
+                    source += position(run.source - level.origin) * level.source_step;
+                    output += position(run.output) * level.output_step;
+                    self.unit *= position(run.len);
                 }
                 Axis::One(run) if run.len == 1 => {
                     source += position(run.source - level.origin) * level.source_step;
@@ -579,8 +568,14 @@ fn fill(target: &mut [MaybeUninit<u8>], value: &[u8]) {
         target.fill(MaybeUninit::new(value[0]));
         return;
     }
-    for element in target.chunks_exact_mut(value.len()) {
-        zarrs_codec::write_copy_of_slice(element, value);
+    // Copy one element, then double the initialized part.
+    zarrs_codec::write_copy_of_slice(&mut target[..value.len()], value);
+    let mut done = value.len();
+    while done < target.len() {
+        let (from, to) = target.split_at_mut(done);
+        let n = done.min(to.len());
+        to[..n].copy_from_slice(&from[..n]);
+        done += n;
     }
 }
 
@@ -620,33 +615,34 @@ mod tests {
         Axis::One(run(source.start, output, source.end - source.start))
     }
 
-    fn project(inner: &[u64], axes: Vec<Axis>) -> Projection {
-        Projection {
-            axes,
-            inner: ArraySubset::new_with_shape(inner),
-        }
+    fn chunk(shape: &[u64]) -> ArraySubset {
+        ArraySubset::new_with_shape(shape)
     }
 
     #[test]
     fn row_gap_is_measured_in_bytes_before_widening() {
-        let make = |width| project(&[64, width], vec![slice(0..64, 0), slice(2..3, 0)]);
-        let wide = make(1 << 20);
-        assert_eq!(wide.gap_split_axis(1, 16384), Some(0));
-        let ordinary = make(2048);
+        let part = Projection {
+            axes: vec![slice(0..64, 0), slice(2..3, 0)],
+        };
+        let wide = chunk(&[64, 1 << 20]);
+        assert_eq!(part.gap_split_axis(&wide, 1, 16384), Some(0));
+        let ordinary = chunk(&[64, 2048]);
         let gap = 2047 * 4;
-        assert_eq!(ordinary.gap_split_axis(4, gap), None);
-        assert_eq!(ordinary.gap_split_axis(4, gap - 1), Some(0));
-        assert_eq!(ordinary.partition_across_readers(8).unwrap().len(), 8);
+        assert_eq!(part.gap_split_axis(&ordinary, 4, gap), None);
+        assert_eq!(part.gap_split_axis(&ordinary, 4, gap - 1), Some(0));
+        let parts = part.partition_across_readers(&ordinary, 8).unwrap();
+        assert_eq!(parts.len(), 8);
     }
 
     #[test]
     fn small_row_gaps_stay_together_within_separated_planes() {
         let axes = vec![slice(0..4, 0), slice(3..5, 0), slice(2..3, 0)];
-        let part = project(&[4, 17, 8], axes);
+        let part = Projection { axes };
+        let inner = chunk(&[4, 17, 8]);
         // Seven skipped elements between rows and 127 between planes.
-        assert_eq!(part.gap_split_axis(4, 27), Some(1));
-        assert_eq!(part.gap_split_axis(4, 28), Some(0));
-        assert_eq!(part.gap_split_axis(4, 508), None);
+        assert_eq!(part.gap_split_axis(&inner, 4, 27), Some(1));
+        assert_eq!(part.gap_split_axis(&inner, 4, 28), Some(0));
+        assert_eq!(part.gap_split_axis(&inner, 4, 508), None);
     }
 
     #[test]
@@ -691,17 +687,18 @@ mod tests {
         let vector = rows(0, &[6, 1, 5, 6], None);
         let mut parts = Vec::new();
         for axis in [vector, slice(4..5, 4)] {
-            project(&[8, 8], vec![axis, columns()]).split_by_subchunk(&shape, |coord, part| {
+            let axes = vec![axis, columns()];
+            Projection { axes }.split_by_subchunk(&shape, |coord, part| {
                 if coord[0] == 1 {
                     parts.push(part);
                 }
             });
         }
-        let window = Projection::raw_read_window(&parts[..1]);
+        let inner = ArraySubset::new_with_ranges(&[4..8, 0..8]);
+        let window = Projection::raw_read_window(&inner, &parts[..1]);
         assert_eq!(window.to_ranges(), [5..7, 0..8]);
-        assert_eq!(parts[0].inner.start(), &[4, 0]);
         assert_eq!(
-            Projection::raw_read_window(&parts).to_ranges(),
+            Projection::raw_read_window(&inner, &parts).to_ranges(),
             [4..7, 0..8]
         );
     }
@@ -711,16 +708,17 @@ mod tests {
         let make = |sources: &[Range<u64>], width| {
             let sources: Vec<_> = sources.iter().cloned().flatten().collect();
             let axes = vec![slice(2..3, 3), rows(7, &sources, None), slice(0..width, 0)];
-            project(&[4, 100, width], axes)
+            Projection { axes }
         };
         let split = |sources: &[Range<u64>], min_avg_gap| {
             make(sources, 1024)
-                .sparse_slices(&[4, 100, 1024], 4, min_avg_gap)
+                .sparse_slices(&chunk(&[4, 100, 1024]), &[4, 100, 1024], 4, min_avg_gap)
                 .map(|parts| parts.len())
         };
         let full = &[4, 100, 1024];
+        let inner = &chunk(full);
         let runs = make(&[2..4, 80..81], 1024)
-            .sparse_slices(full, 4, 0)
+            .sparse_slices(inner, full, 4, 0)
             .unwrap();
         assert!(runs.iter().all(Projection::is_slice));
         assert_eq!(runs[0].source().to_ranges(), [2..3, 2..4, 0..1024]);
@@ -744,16 +742,20 @@ mod tests {
         // A single missing 4-byte value cannot pay for a descriptor.
         assert!(
             make(&[2..3, 4..5], 1)
-                .sparse_slices(&[4, 100, 1], 4, 0)
+                .sparse_slices(&chunk(&[4, 100, 1]), &[4, 100, 1], 4, 0)
                 .is_none()
         );
         // The same outer rows span just one element in each column tile.
         let columns = make(&[2..4, 80..81], 1024);
-        assert!(columns.sparse_slices(full, 4, 4096).is_some());
-        assert!(columns.sparse_slices(&[4, 100, 1], 4, 4096).is_none());
+        assert!(columns.sparse_slices(inner, full, 4, 4096).is_some());
+        assert!(
+            columns
+                .sparse_slices(inner, &[4, 100, 1], 4, 4096)
+                .is_none()
+        );
         // A narrow slice leaves gaps in every row.
         let mut narrow = make(&[2..4, 80..81], 1024);
         narrow.axes[2] = slice(0..1023, 0);
-        assert!(narrow.sparse_slices(full, 4, 0).is_none());
+        assert!(narrow.sparse_slices(inner, full, 4, 0).is_none());
     }
 }

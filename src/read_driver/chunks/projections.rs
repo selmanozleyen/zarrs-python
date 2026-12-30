@@ -125,6 +125,8 @@ struct Output<'a> {
 }
 pub(super) struct Destination<'a> {
     out: Output<'a>,
+    /// The part of the chunk held by the decoded bytes. It contains every run.
+    inner: ArraySubset,
     parts: Vec<Projection>,
 }
 impl<'a> Output<'a> {
@@ -176,11 +178,14 @@ impl ChunkReader {
                 dest.parts.push(part);
             } else {
                 super::chunk_byte_len(&item.shape, size)?;
+                let chunk: &[u64] = bytemuck::must_cast_slice(&item.shape);
+                let inner = ArraySubset::new_with_shape(chunk);
                 requests.push((
                     item.key,
                     item.shape,
                     Destination {
                         out,
+                        inner,
                         parts: vec![part],
                     },
                 ));
@@ -192,27 +197,34 @@ impl ChunkReader {
 impl Destination<'_> {
     pub(super) fn single_slice_covers_shard(&self) -> Option<bool> {
         match self.parts.as_slice() {
-            [part] if part.is_slice() => Some(part.is_whole_slice()),
+            [part] if part.is_slice() => Some(part.is_whole_slice(&self.inner)),
             _ => None,
         }
     }
 
     pub(super) fn needs_full_remote_chunk(&self) -> bool {
-        !self.slices_only() || self.parts.iter().all(Projection::is_whole_slice)
+        !self.slices_only()
+            || self
+                .parts
+                .iter()
+                .all(|part| part.is_whole_slice(&self.inner))
     }
 
     pub(super) fn split_by_subchunk(&self, inner: &ChunkShape) -> BTreeMap<ArrayIndices, Self> {
         let mut groups = BTreeMap::new();
         for part in &self.parts {
             part.split_by_subchunk(inner, |coord, part| {
-                groups
-                    .entry(coord)
-                    .or_insert_with(|| Self {
+                let group = groups.entry(coord).or_insert_with_key(|coord| {
+                    let chunk = coord.iter().zip(inner);
+                    Self {
                         out: self.out,
+                        inner: ArraySubset::from(
+                            chunk.map(|(i, n)| i * n.get()..(i + 1) * n.get()),
+                        ),
                         parts: Vec::new(),
-                    })
-                    .parts
-                    .push(part);
+                    }
+                });
+                group.parts.push(part);
             });
         }
         groups
@@ -221,33 +233,34 @@ impl Destination<'_> {
         let [part] = self.parts.as_slice() else {
             return Ok(None);
         };
-        let Some(subset) = part.whole_chunk_destination() else {
+        let Some(subset) = part.whole_chunk_destination(&self.inner) else {
             return Ok(None);
         };
         Ok(Some(ArrayBytesTarget::Fixed(self.out.view(subset)?)))
     }
     pub(super) fn contiguous_slice(&self) -> bool {
-        matches!(self.parts.as_slice(), [part] if part.is_slice()
-            && part.is_whole_slice() && part.output_is_contiguous(self.out.shape))
+        matches!(self.parts.as_slice(), [part] if part.is_whole_slice(&self.inner)
+            && part.output_is_contiguous(self.out.shape))
     }
 
     pub(super) fn slices_only(&self) -> bool {
         self.parts.iter().all(Projection::is_slice)
     }
-    fn separate_windows(&self) -> bool {
-        self.parts.len() > 1 && self.slices_only()
-    }
     pub(super) fn split_sparse_rows(&mut self, inner: &ChunkShape, min_avg_gap: u64) {
         if let [part] = self.parts.as_slice()
-            && let Some(parts) =
-                part.sparse_slices(bytemuck::must_cast_slice(inner), self.out.size, min_avg_gap)
+            && let Some(parts) = part.sparse_slices(
+                &self.inner,
+                bytemuck::must_cast_slice(inner),
+                self.out.size,
+                min_avg_gap,
+            )
         {
             self.parts = parts;
         }
     }
 
     pub(super) fn should_split_slice_at_gaps(&self, max_gap: u64) -> bool {
-        matches!(self.parts.as_slice(), [part] if part.is_slice() && part.gap_split_axis(self.out.size, max_gap).is_some())
+        matches!(self.parts.as_slice(), [part] if part.is_slice() && part.gap_split_axis(&self.inner, self.out.size, max_gap).is_some())
     }
 
     // Only the in-flight requests need output projections. Keep the trailing
@@ -258,12 +271,13 @@ impl Destination<'_> {
     ) -> impl Iterator<Item = Result<(std::ops::Range<u64>, Self)>> {
         let part = &self.parts[0];
         let prefix = part
-            .gap_split_axis(self.out.size, max_gap)
+            .gap_split_axis(&self.inner, self.out.size, max_gap)
             .map_or(0, |axis| axis + 1);
         let starts = ArraySubset::new_with_shape(&part.shape()[..prefix]).indices();
         starts.into_iter().flat_map(move |offset| {
             Self {
                 out: self.out,
+                inner: self.inner.clone(),
                 parts: vec![self.parts[0].single_steps(&offset)],
             }
             .raw_read_windows()
@@ -288,8 +302,8 @@ impl Destination<'_> {
         let size = self.out.size;
         let runs = part
             .source()
-            .relative_to(part.inner.start())?
-            .contiguous_linearised_indices(part.inner.shape())?;
+            .relative_to(self.inner.start())?
+            .contiguous_linearised_indices(self.inner.shape())?;
         let run_bytes = runs.contiguous_elements_usize() * size;
         let mut view = self.out.view(part.output().ok_or("not a slice")?)?;
         let read_bytes = run_bytes.min(view.contiguous_bytes_len());
@@ -317,7 +331,7 @@ impl Destination<'_> {
 
     pub(super) fn partition_slice_across_readers(&mut self, readers: usize) {
         if let [part] = self.parts.as_slice()
-            && let Some(parts) = part.partition_across_readers(readers)
+            && let Some(parts) = part.partition_across_readers(&self.inner, readers)
         {
             self.parts = parts;
         }
@@ -328,35 +342,33 @@ impl Destination<'_> {
         self,
     ) -> impl ExactSizeIterator<Item = Result<(std::ops::Range<u64>, Self)>> {
         use itertools::Either;
-        let windows = if self.separate_windows() {
+        let windows = if self.slices_only() {
             Either::Left(self.parts.into_iter().map(move |part| Self {
                 out: self.out,
+                inner: self.inner.clone(),
                 parts: vec![part],
             }))
         } else {
             Either::Right(std::iter::once(self))
         };
         windows.map(|mut dest| {
-            let first = dest.parts.first().ok_or("missing projection")?;
-            let dims = first.inner.shape();
+            let dims = dest.inner.shape();
             let size = dest.out.size as u64;
-            let window = Projection::raw_read_window(&dest.parts);
-            let local = window.relative_to(first.inner.start())?;
+            let window = Projection::raw_read_window(&dest.inner, &dest.parts);
+            let local = window.relative_to(dest.inner.start())?;
             // raw_read_window spans complete trailing dimensions. The full
             // chunk byte count has already been checked before planning.
             let start = zarrs::array::ravel_indices(local.start(), dims)
                 .ok_or("invalid raw window")?
                 * size;
             let range = start..start + window.num_elements() * size;
-            for part in &mut dest.parts {
-                part.inner = window.clone();
-            }
+            dest.inner = window;
             Ok((range, dest))
         })
     }
     pub(super) fn consume_decoded_chunk(self, decoded: Option<&[u8]>) -> Result<()> {
         self.parts
             .iter()
-            .try_for_each(|part| part.gather_into_output(decoded, self.out))
+            .try_for_each(|part| part.gather_into_output(decoded, &self.inner, self.out))
     }
 }

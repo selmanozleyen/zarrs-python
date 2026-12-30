@@ -10,7 +10,7 @@ use zarrs::storage::{Bytes, StoreKey, SyncReadableStorage, byte_range::ByteRange
 use futures::StreamExt;
 use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -79,8 +79,28 @@ pub(crate) struct ReadDriver {
     ahead: usize,
     reader: ChunkReader,
     pools: OnceLock<Pools>,
-    // Jobs of the calls in progress. A stale value only picks the slower of two correct paths.
-    active: AtomicUsize,
+}
+
+// The chunks or shards of all calls in progress. Arrays share the worker pools,
+// so they share the count. A stale value only picks the slower of two correct paths.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveJobs {
+    jobs: usize,
+    others: usize,
+}
+
+impl ActiveJobs {
+    fn add(jobs: usize) -> Self {
+        let others = ACTIVE.fetch_add(jobs, Ordering::Relaxed);
+        Self { jobs, others }
+    }
+}
+
+impl Drop for ActiveJobs {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(self.jobs, Ordering::Relaxed);
+    }
 }
 
 struct Pools {
@@ -104,7 +124,6 @@ impl ReadDriver {
             ahead,
             reader,
             pools: OnceLock::new(),
-            active: AtomicUsize::new(0),
         }
     }
 
@@ -232,8 +251,29 @@ async fn run_on_worker<'env, T: Send + 'env>(
 }
 
 impl<'env> ReadSession<'_, 'env> {
-    fn has_free_decoders(self) -> bool {
-        self.jobs.saturating_add(self.others) <= self.driver.decoders
+    // Each job can have a reader and a decoder to itself.
+    fn has_free_workers(self) -> bool {
+        let workers = self.driver.readers.min(self.driver.decoders);
+        self.jobs.saturating_add(self.others) <= workers
+    }
+
+    // A sole job has nothing to overlap with, so the calling thread runs it.
+    async fn run_on_reader<T: Send + 'env>(
+        self,
+        scope: &Scope<'env>,
+        f: impl FnOnce() -> Result<T> + Send + 'env,
+    ) -> Result<T> {
+        if self.jobs == 1 && self.has_free_workers() {
+            return f();
+        }
+        run_on_worker(scope, f).await
+    }
+
+    fn with_reads(self, reads: usize) -> Self {
+        Self {
+            jobs: self.jobs.saturating_mul(reads),
+            ..self
+        }
     }
 
     fn max_in_flight(self) -> usize {
@@ -260,7 +300,7 @@ impl<'env> ReadSession<'_, 'env> {
         on_reader: bool,
         consume: impl FnOnce(Option<ReadBlock<'env>>) -> Result<()> + Send + 'env,
     ) -> Result<()> {
-        if (on_reader || self.has_free_decoders()) && matches!(self.source, ReadSource::Sync(..)) {
+        if (on_reader || self.has_free_workers()) && matches!(self.source, ReadSource::Sync(..)) {
             self.fetch_map(key, range, estimate, consume).await
         } else {
             let block = self.fetch_range(key, range, estimate).await?;
@@ -297,12 +337,9 @@ impl<'env> ReadSession<'_, 'env> {
         };
         match self.source {
             ReadSource::Sync(store, read, _) => {
-                // A sole job has nothing to overlap with, so the calling thread runs it.
-                if self.jobs == 1 && self.has_free_decoders() {
-                    return finish(read_range(store, key, range)?);
-                }
                 let key = key.clone();
-                run_on_worker(read, move || finish(read_range(store, &key, range)?)).await
+                self.run_on_reader(read, move || finish(read_range(store, &key, range)?))
+                    .await
             }
 
             ReadSource::Async(store, requests) => {
