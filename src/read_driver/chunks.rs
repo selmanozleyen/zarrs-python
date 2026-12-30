@@ -3,7 +3,7 @@ mod projections;
 use projections::Destination;
 mod scratch;
 mod shards;
-use super::{ActiveJobs, ReadSession, Result};
+use super::{ReadSession, Result};
 use futures::{TryStreamExt, stream};
 use scratch::DecodeScratch;
 use shards::Group;
@@ -55,11 +55,8 @@ impl ChunkReader {
     ) -> Result<()> {
         let compute =
             ComputeResources::new((session.driver.decoders / requests.len().max(1)).max(1));
-        let jobs = requests.len();
-        let active = ActiveJobs::add(jobs);
         let session = ReadSession {
-            jobs,
-            others: active.others,
+            sole: requests.len() == 1,
             ..session
         };
         stream::iter(requests.into_iter().map(Ok))
@@ -109,20 +106,28 @@ impl ChunkReader {
         let len = group.chunk_len;
         if !raw {
             return session
-                .read_and_consume(&key, WHOLE, len, false, move |block| match block {
-                    Some(block) => group.reader.decode_chunk(
-                        &group.shape,
-                        selection,
-                        block.bytes,
-                        &group.compute,
-                    ),
-                    None => selection.consume_decoded_chunk(None),
-                })
+                .read_and_consume(
+                    &key,
+                    WHOLE,
+                    len,
+                    group.consumer(1),
+                    move |block| match block {
+                        Some(block) => group.reader.decode_chunk(
+                            &group.shape,
+                            selection,
+                            block.bytes,
+                            &group.compute,
+                        ),
+                        None => selection.consume_decoded_chunk(None),
+                    },
+                )
                 .await;
         }
         // An unsharded raw chunk is read like a shard with a single inner chunk.
         let parts = if partial {
-            if matches!(session.source, super::ReadSource::Sync(..)) {
+            if matches!(session.source, super::ReadSource::Sync(..))
+                && !group.reads_slice_runs(session, &selection)
+            {
                 selection.partition_slice_across_readers(session.driver.readers);
             }
             selection.raw_read_windows().collect::<Result<_>>()?

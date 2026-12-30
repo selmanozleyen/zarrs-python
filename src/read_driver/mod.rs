@@ -45,12 +45,12 @@ async fn async_read_range(
 
 // Share a pool across live arrays of the same width, without fixing settings
 // to those of the first call or retaining every configuration forever.
-fn shared_worker_pool(kind: &'static str, width: usize) -> Result<Arc<ThreadPool>> {
+fn shared_worker_pool(kind: &'static str, width: usize) -> Result<Arc<WorkerPool>> {
     #[derive(Default)]
     struct Registry {
-        live: HashMap<(&'static str, usize), Weak<ThreadPool>>,
+        live: HashMap<(&'static str, usize), Weak<WorkerPool>>,
         // Keep only the most recently created pool per stage warm between arrays.
-        warm: HashMap<&'static str, Arc<ThreadPool>>,
+        warm: HashMap<&'static str, Arc<WorkerPool>>,
     }
     static POOLS: OnceLock<Mutex<Registry>> = OnceLock::new();
     let mut pools = POOLS
@@ -61,13 +61,15 @@ fn shared_worker_pool(kind: &'static str, width: usize) -> Result<Arc<ThreadPool
         return Ok(pool);
     }
     pools.live.retain(|_, pool| pool.strong_count() > 0);
-    let pool = Arc::new(
-        ThreadPoolBuilder::new()
+    let pool = Arc::new(WorkerPool {
+        pool: ThreadPoolBuilder::new()
             .num_threads(width)
             .thread_name(move |i| format!("zarrs-{kind}-{i}"))
             .build()
             .map_err(|e| CodecError::Other(e.to_string()))?,
-    );
+        width,
+        tasks: AtomicUsize::new(0),
+    });
     pools.live.insert((kind, width), Arc::downgrade(&pool));
     pools.warm.insert(kind, pool.clone());
     Ok(pool)
@@ -81,31 +83,67 @@ pub(crate) struct ReadDriver {
     pools: OnceLock<Pools>,
 }
 
-// The chunks or shards of all calls in progress. Arrays share the worker pools,
-// so they share the count. A stale value only picks the slower of two correct paths.
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-
-struct ActiveJobs {
-    jobs: usize,
-    others: usize,
+/// The threads of one stage, shared by every array that uses the same width.
+struct WorkerPool {
+    pool: ThreadPool,
+    width: usize,
+    /// Queued and running tasks.
+    tasks: AtomicUsize,
 }
 
-impl ActiveJobs {
-    fn add(jobs: usize) -> Self {
-        let others = ACTIVE.fetch_add(jobs, Ordering::Relaxed);
-        Self { jobs, others }
+struct Task<'a>(&'a WorkerPool);
+
+impl Drop for Task<'_> {
+    fn drop(&mut self) {
+        self.0.tasks.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-impl Drop for ActiveJobs {
-    fn drop(&mut self) {
-        ACTIVE.fetch_sub(self.jobs, Ordering::Relaxed);
+// The counts only pick a thread for work that is correct on any of them.
+impl WorkerPool {
+    fn enter(&self) -> Task<'_> {
+        self.tasks.fetch_add(1, Ordering::Relaxed);
+        Task(self)
+    }
+
+    /// Count a task that runs on another thread, unless every worker is taken.
+    fn try_enter(&self) -> Option<Task<'_>> {
+        let add = |n| (n < self.width).then_some(n + 1);
+        self.tasks
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, add)
+            .ok()?;
+        Some(Task(self))
+    }
+
+    fn has_waiting_tasks(&self) -> bool {
+        self.tasks.load(Ordering::Relaxed) > self.width
+    }
+}
+
+/// A pool and the scope that lets its tasks borrow from the current call.
+#[derive(Clone, Copy)]
+struct Workers<'s, 'env> {
+    pool: &'env WorkerPool,
+    scope: &'s Scope<'env>,
+}
+
+impl<'env> Workers<'_, 'env> {
+    async fn run<T: Send + 'env>(self, f: impl FnOnce() -> Result<T> + Send + 'env) -> Result<T> {
+        let (send, recv) = oneshot::channel();
+        let task = self.pool.enter();
+        self.scope.spawn(move |_| {
+            let result = f();
+            drop(task);
+            let _ = send.send(result);
+        });
+        recv.await
+            .map_err(|_| CodecError::from("read pipeline worker stopped"))?
     }
 }
 
 struct Pools {
-    read: Option<Arc<ThreadPool>>,
-    decode: Arc<ThreadPool>,
+    read: Option<Arc<WorkerPool>>,
+    decode: Arc<WorkerPool>,
     requests: Semaphore,
 }
 
@@ -167,8 +205,7 @@ impl CodecPipelineImpl {
                 decode,
                 budget: &budget,
                 coalescing: (gap, limit),
-                jobs: usize::MAX,
-                others: 0,
+                sole: false,
             };
             let read = driver
                 .reader
@@ -183,26 +220,29 @@ impl CodecPipelineImpl {
     // Both scopes drain all borrowed writers, including on errors.
     fn read_scope<'env>(
         &'env self,
-        run: impl FnOnce(ReadSource<'_, 'env>, &Scope<'env>) -> Result<()>,
+        run: impl FnOnce(ReadSource<'_, 'env>, Workers<'_, 'env>) -> Result<()>,
     ) -> Result<()> {
         let pools = self
             .read_driver
             .pools(matches!(self.read_backend, ReadBackend::Local(_)))?;
-        pools
-            .decode
-            .in_place_scope(|decode| match &self.read_backend {
+        let decode = &*pools.decode;
+        decode.pool.in_place_scope(|scope| {
+            let decode = Workers {
+                pool: decode,
+                scope,
+            };
+            match &self.read_backend {
                 ReadBackend::Async(store) => run(ReadSource::Async(store, &pools.requests), decode),
-                ReadBackend::Local(reader) => pools
-                    .read
-                    .as_ref()
-                    .ok_or("missing reader pool")?
-                    .in_place_scope(|read| {
-                        run(
-                            ReadSource::Sync(&self.readable_store, read, reader.as_ref()),
-                            decode,
-                        )
-                    }),
-            })
+                ReadBackend::Local(reader) => {
+                    let pool = pools.read.as_deref().ok_or("missing reader pool")?;
+                    pool.pool.in_place_scope(|scope| {
+                        let read = Workers { pool, scope };
+                        let source = ReadSource::Sync(&self.readable_store, read, reader.as_ref());
+                        run(source, decode)
+                    })
+                }
+            }
+        })
     }
 }
 
@@ -210,7 +250,7 @@ impl CodecPipelineImpl {
 enum ReadSource<'a, 'env> {
     Sync(
         &'env SyncReadableStorage,
-        &'a Scope<'env>,
+        Workers<'a, 'env>,
         Option<&'env zarrs::filesystem::FilesystemReader>,
     ),
     Async(&'a AsyncReadableStorage, &'a Semaphore),
@@ -229,90 +269,43 @@ impl ReadSource<'_, '_> {
 struct ReadSession<'s, 'env> {
     driver: &'s ReadDriver,
     source: ReadSource<'s, 'env>,
-    decode: &'s Scope<'env>,
+    decode: Workers<'s, 'env>,
     budget: &'env Budget,
     coalescing: (u64, u64),
-    // Independent reads of this call, each followed by one decode or copy,
-    // and the jobs of other calls when this one started.
-    jobs: usize,
-    others: usize,
-}
-
-async fn run_on_worker<'env, T: Send + 'env>(
-    scope: &Scope<'env>,
-    f: impl FnOnce() -> Result<T> + Send + 'env,
-) -> Result<T> {
-    let (send, recv) = oneshot::channel();
-    scope.spawn(move |_| {
-        let _ = send.send(f());
-    });
-    recv.await
-        .map_err(|_| CodecError::from("read pipeline worker stopped"))?
+    // The call consists of a single read.
+    sole: bool,
 }
 
 impl<'env> ReadSession<'_, 'env> {
-    // Each job can have a reader and a decoder to itself.
-    fn has_free_workers(self) -> bool {
-        let workers = self.driver.readers.min(self.driver.decoders);
-        self.jobs.saturating_add(self.others) <= workers
-    }
-
-    // A sole job has nothing to overlap with, so the calling thread runs it.
+    // A sole read has nothing to overlap with, so the calling thread can run it
+    // in place of an idle reader.
     async fn run_on_reader<T: Send + 'env>(
         self,
-        scope: &Scope<'env>,
+        read: Workers<'_, 'env>,
         f: impl FnOnce() -> Result<T> + Send + 'env,
     ) -> Result<T> {
-        if self.jobs == 1 && self.has_free_workers() {
+        if self.sole
+            && let Some(_task) = read.pool.try_enter()
+        {
             return f();
         }
-        run_on_worker(scope, f).await
-    }
-
-    fn with_reads(self, reads: usize) -> Self {
-        Self {
-            jobs: self.jobs.saturating_mul(reads),
-            ..self
-        }
+        read.run(f).await
     }
 
     fn max_in_flight(self) -> usize {
         self.driver.readers + self.driver.decoders
     }
-    async fn fetch_range(
-        self,
-        key: &StoreKey,
-        range: ByteRange,
-        estimate: usize,
-    ) -> Result<Option<ReadBlock<'env>>> {
-        self.fetch_map(key, range, estimate, Ok).await
-    }
 
-    // Handing a block to a decoder pays off only if its reader has another read
-    // to start. Finish on the reader if a decoder is available for every job, or
-    // if the caller asks for it because consuming costs less than reading.
-    // Keep callbacks off the executor that polls native storage futures.
-    async fn read_and_consume(
+    // A block is consumed by its reader if no other read waits for the thread,
+    // in place of an idle decoder. Only the decode pool runs work that is
+    // parallel in itself. Keep callbacks off the executor that polls native
+    // storage futures.
+    async fn read_and_consume<T: Send + 'env>(
         self,
         key: &StoreKey,
         range: ByteRange,
         estimate: usize,
-        on_reader: bool,
-        consume: impl FnOnce(Option<ReadBlock<'env>>) -> Result<()> + Send + 'env,
-    ) -> Result<()> {
-        if (on_reader || self.has_free_workers()) && matches!(self.source, ReadSource::Sync(..)) {
-            self.fetch_map(key, range, estimate, consume).await
-        } else {
-            let block = self.fetch_range(key, range, estimate).await?;
-            run_on_worker(self.decode, move || consume(block)).await
-        }
-    }
-
-    async fn fetch_map<T: Send + 'env>(
-        self,
-        key: &StoreKey,
-        range: ByteRange,
-        estimate: usize,
+        consumer: Consumer,
         consume: impl FnOnce(Option<ReadBlock<'env>>) -> Result<T> + Send + 'env,
     ) -> Result<T> {
         let n = match range {
@@ -322,33 +315,58 @@ impl<'env> ReadSession<'_, 'env> {
             ByteRange::FromStart(_, None) => estimate.max(1),
         };
         let permit = self.budget.reserve_bytes(n).await;
-        let finish = move |result: Option<(Bytes, Option<u64>)>| {
-            let Some((bytes, size)) = result else {
-                return consume(None);
+        let block = move |value: Option<(Bytes, Option<u64>)>| {
+            let Some((bytes, size)) = value else {
+                return Ok(None);
             };
             if !matches!(range, ByteRange::FromStart(_, None)) && bytes.len() != n {
-                return Err("incorrect range length".into());
+                return Err(CodecError::from("incorrect range length"));
             }
-            consume(Some(ReadBlock {
+            Ok(Some(ReadBlock {
                 bytes,
                 size,
                 _permit: permit,
             }))
         };
-        match self.source {
+        let (block, consume) = match self.source {
             ReadSource::Sync(store, read, _) => {
                 let key = key.clone();
-                self.run_on_reader(read, move || finish(read_range(store, &key, range)?))
-                    .await
+                let (readers, decoders) = (read.pool, self.decode.pool);
+                let on_reader = move || {
+                    let block = block(read_range(store, &key, range)?)?;
+                    let _decoder = match consumer {
+                        Consumer::Reader => None,
+                        Consumer::Any if !readers.has_waiting_tasks() => {
+                            let Some(task) = decoders.try_enter() else {
+                                return Ok(Err((block, consume)));
+                            };
+                            Some(task)
+                        }
+                        _ => return Ok(Err((block, consume))),
+                    };
+                    consume(block).map(Ok)
+                };
+                match self.run_on_reader(read, on_reader).await? {
+                    Ok(consumed) => return Ok(consumed),
+                    Err(block) => block,
+                }
             }
-
             ReadSource::Async(store, requests) => {
                 let _request = requests.acquire().await.map_err(|_| "closed pipeline")?;
-                let value = async_read_range(store, key, range).await?;
-                finish(value)
+                (block(async_read_range(store, key, range).await?)?, consume)
             }
-        }
+        };
+        self.decode.run(move || consume(block)).await
     }
+}
+
+/// Who may consume a block of a local read.
+#[derive(Clone, Copy)]
+enum Consumer {
+    /// Copying costs less than handing the block over.
+    Reader,
+    Decoder,
+    Any,
 }
 
 use tokio::sync::SemaphorePermit;

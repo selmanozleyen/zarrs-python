@@ -1,11 +1,11 @@
 //! Plan local shard payloads from the index, including on the first read.
 //! Remote stores can serve a fully covered shard in a single request.
-use super::super::{ReadBlock, ReadSource, run_on_worker};
+use super::super::{Consumer, ReadBlock, ReadSource, Workers};
 use super::{ChunkReader, ChunkShape, ComputeResources, Destination, ReadSession, Result, WHOLE};
 use futures::{TryStreamExt, stream};
 use rayon::prelude::*;
 use zarrs::array::{
-    ArrayToBytesCodecTraits,
+    ArrayCodecTraits, ArrayToBytesCodecTraits,
     codec::array_to_bytes::sharding::{DecodedShardIndex, ShardingCodecBound},
 };
 use zarrs::filesystem::{FilesystemReadHandle, FilesystemReader};
@@ -82,17 +82,13 @@ impl Group {
             let index_range = shard.index_byte_range(&shape)?;
             let request = if whole { WHOLE } else { index_range };
             let estimate = super::chunk_byte_len(&shape, self.reader.element_size()?)?;
-            let Some(block) = session.fetch_range(&key, request, estimate).await? else {
-                drop(guard); // Never hold a pending load across a consumer callback.
-                return run_on_worker(session.decode, move || {
-                    selection.consume_decoded_chunk(None)
-                })
-                .await;
-            };
             let options = self.reader.options;
             let resources = self.compute.clone();
             let shard = shard.clone();
-            let (index, whole_block) = run_on_worker(session.decode, move || {
+            let decode = move |block: Option<ReadBlock<'env>>| {
+                let Some(block) = block else {
+                    return Ok(None);
+                };
                 // Keep the reservation with the backing allocation until decoding finishes.
                 let bytes = if whole {
                     let range = index_range
@@ -104,9 +100,18 @@ impl Group {
                 };
                 let index =
                     shard.decode_index_bytes(&shape, bytes, block.size, &options, &resources)?;
-                Ok((index, whole.then_some(block)))
-            })
-            .await?;
+                Ok(Some((index, whole.then_some(block))))
+            };
+            let Some((index, whole_block)) = session
+                .read_and_consume(&key, request, estimate, Consumer::Any, decode)
+                .await?
+            else {
+                drop(guard); // Never hold a pending load across a consumer callback.
+                return session
+                    .decode
+                    .run(move || selection.consume_decoded_chunk(None))
+                    .await;
+            };
             (&*loaded.insert(index), whole_block)
         };
         let inner = match planned {
@@ -137,18 +142,20 @@ impl Group {
             let _ = guard.insert(Arc::new(index));
         }
         if !missing.is_empty() {
-            run_on_worker(session.decode, move || {
-                missing
-                    .into_iter()
-                    .try_for_each(|u| u.consume_decoded_chunk(None))
-            })
-            .await?;
+            session
+                .decode
+                .run(move || {
+                    missing
+                        .into_iter()
+                        .try_for_each(|u| u.consume_decoded_chunk(None))
+                })
+                .await?;
         }
         if let Some(block) = whole_block {
-            return run_on_worker(session.decode, move || {
-                self.decode_subchunks(&block, 0, present)
-            })
-            .await;
+            return session
+                .decode
+                .run(move || self.decode_subchunks(&block, 0, present))
+                .await;
         }
         self.read_coalesced_ranges(session, key, present, None)
             .await
@@ -162,11 +169,11 @@ impl<'s, 'env> ReadSession<'s, 'env> {
         size: Option<u64>,
         chunk_slices: Vec<(Range<u64>, Destination<'env>)>,
     ) -> Result<()> {
-        let (store, scope) = self.read_into_storage().ok_or("missing direct reader")?;
+        let (store, read) = self.read_into_storage().ok_or("missing direct reader")?;
         // Wide slices go straight into the result. No encoded buffer or per-row plan.
         let bytes = chunk_slices.iter().map(|(_, d)| d.selected_bytes()).sum();
         let permit = self.budget.reserve_bytes(bytes).await;
-        run_on_worker(scope, move || {
+        read.run(move || {
             let _permit = permit;
             let Some(file) = store.open_read(&key)? else {
                 if size.is_none() {
@@ -186,13 +193,11 @@ impl<'s, 'env> ReadSession<'s, 'env> {
         .await
     }
 
-    pub(super) fn read_into_storage(
-        self,
-    ) -> Option<(&'env FilesystemReader, &'s rayon::Scope<'env>)> {
-        let ReadSource::Sync(_, scope, Some(reader)) = self.source else {
+    pub(super) fn read_into_storage(self) -> Option<(&'env FilesystemReader, Workers<'s, 'env>)> {
+        let ReadSource::Sync(_, read, Some(reader)) = self.source else {
             return None;
         };
-        Some((reader, scope))
+        Some((reader, read))
     }
 }
 
@@ -230,6 +235,8 @@ pub(super) struct Group {
     pub(super) compute: ComputeResources,
     /// Inner chunks are stored as they are decoded.
     raw: bool,
+    /// Decoding an inner chunk never uses more than one thread.
+    sequential: bool,
     /// The decoded size of an inner chunk.
     pub(super) chunk_len: usize,
 }
@@ -241,13 +248,43 @@ impl Group {
         raw: bool,
     ) -> Result<Self> {
         let chunk_len = super::chunk_byte_len(&shape, reader.element_size()?)?;
+        let sequential = raw || reader.codec.recommended_concurrency(&shape)?.max() <= 1;
         Ok(Self {
             reader,
             shape,
             compute,
             raw,
+            sequential,
             chunk_len,
         })
+    }
+
+    // A raw chunk takes no decoding. Several chunks are decoded in parallel.
+    pub(super) fn consumer(&self, chunks: usize) -> Consumer {
+        if self.raw {
+            Consumer::Reader
+        } else if self.sequential && chunks == 1 {
+            Consumer::Any
+        } else {
+            Consumer::Decoder
+        }
+    }
+
+    fn raw_gap(&self, gap: u64) -> u64 {
+        gap.min(self.reader.partial_raw_gap.unwrap_or(u64::MAX))
+    }
+
+    // The gap limit applies to a slice before widening a raw read.
+    pub(super) fn reads_slice_runs(
+        &self,
+        session: ReadSession<'_, '_>,
+        dest: &Destination<'_>,
+    ) -> bool {
+        self.raw
+            && session.source.supports_get_partial()
+            && (session.read_into_storage().is_some()
+                || matches!(session.source, ReadSource::Async(..)))
+            && dest.should_split_slice_at_gaps(self.raw_gap(session.coalescing.0))
     }
 
     pub(super) async fn read_coalesced_ranges<'env>(
@@ -259,19 +296,10 @@ impl Group {
     ) -> Result<()> {
         let raw = self.raw;
         let (gap, limit) = session.coalescing;
-        let raw_gap = gap.min(self.reader.partial_raw_gap.unwrap_or(u64::MAX));
-        // The gap limit applies to a slice before widening a raw read.
         // Leave ordinary ranges together for cross-chunk coalescing.
         let direct = session.read_into_storage().is_some();
         let mut wide = Vec::new();
-        if raw
-            && session.source.supports_get_partial()
-            && (direct || matches!(session.source, ReadSource::Async(..)))
-        {
-            wide.extend(
-                present.extract_if(.., |(_, dest)| dest.should_split_slice_at_gaps(raw_gap)),
-            );
-        }
+        wide.extend(present.extract_if(.., |(_, dest)| self.reads_slice_runs(session, dest)));
         if direct && !wide.is_empty() {
             session
                 .read_slice_runs(key.clone(), raw_object_size, std::mem::take(&mut wide))
@@ -281,12 +309,12 @@ impl Group {
         if present.is_empty() && wide.is_empty() {
             return Ok(());
         }
-        let partial = raw.then_some((self.chunk_len as u64, raw_gap));
+        let partial = raw.then_some((self.chunk_len as u64, self.raw_gap(gap)));
         let mut reads = coalesce_byte_ranges(present, gap, limit, partial);
         // A direct read needs no per-range handoff to a decoder. When the
         // request fits the budget, dispatch the independent reads together.
         if raw
-            && let Some((store, scope)) = session.read_into_storage()
+            && let Some((store, read)) = session.read_into_storage()
             && let Some(bytes) = reads.iter().try_fold(0usize, |n, read| {
                 n.checked_add(usize::try_from(read.range.end - read.range.start).ok()?)
             })
@@ -298,9 +326,12 @@ impl Group {
         {
             let reads_per_group = reads.len().div_ceil(session.driver.readers).max(1);
             let permit = session.budget.reserve_bytes(bytes).await;
-            let session = session.with_reads(reads.len());
+            let session = ReadSession {
+                sole: session.sole && reads.len() == 1,
+                ..session
+            };
             return session
-                .run_on_reader(scope, move || {
+                .run_on_reader(read, move || {
                     let _permit = permit;
                     // All ranges in this group use one key and one positioned-read handle.
                     let Some(file) = store.open_read(&key)? else {
@@ -325,15 +356,10 @@ impl Group {
                 })
                 .await;
         }
-        // A read of several inner chunks decodes them in parallel on the decode pool.
-        let session = if wide.is_empty() && reads.iter().all(|read| read.parts.len() == 1) {
-            session.with_reads(reads.len())
-        } else {
-            session.with_reads(usize::MAX)
+        let session = ReadSession {
+            sole: session.sole && matches!(&reads[..], [read] if read.parts.len() == 1),
+            ..session
         };
-        // Copying every byte of a raw chunk costs as much as reading it, so a
-        // decode pool that keeps up with the readers can take over the copy.
-        let hand_off = !raw || session.driver.decoders >= session.driver.readers;
         let reads = interleave_reads(reads, session.driver.readers);
         let split = wide.into_iter().flat_map(|(window, dest)| {
             dest.split_slice_windows(gap).map(move |part| {
@@ -355,10 +381,8 @@ impl Group {
                 };
                 let key = &key;
                 let group = Arc::clone(&group);
-                let len = group.chunk_len;
-                let on_reader =
-                    !hand_off || raw && parts.iter().any(|(_, dest)| dest.selected_bytes() < len);
-                session.read_and_consume(key, request, len, on_reader, move |block| {
+                let (len, consumer) = (group.chunk_len, group.consumer(parts.len()));
+                session.read_and_consume(key, request, len, consumer, move |block| {
                     let Some(block) = block else {
                         if raw_object_size.is_none() {
                             return Err("shard vanished during read".into());

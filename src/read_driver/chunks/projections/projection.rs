@@ -175,19 +175,22 @@ impl Axis {
                     })
                     .collect()
             }
-            // Only a complete vector is split. Its groups keep the request order.
-            Self::Many(all) => OrthogonalIndices::from(Arc::clone(&all.index.indices))
-                .group_positions_by_chunk(extent)
-                .map(|(chunk, rows)| {
-                    (
-                        chunk,
-                        Self::from(Rows {
-                            members: rows,
-                            ..all.clone()
-                        }),
-                    )
-                })
-                .collect(),
+            // The groups keep the request order.
+            Self::Many(all) => {
+                debug_assert_eq!(all.len(), all.index.indices.len() as u64, "already split");
+                OrthogonalIndices::from(Arc::clone(&all.index.indices))
+                    .group_positions_by_chunk(extent)
+                    .map(|(chunk, rows)| {
+                        (
+                            chunk,
+                            Self::from(Rows {
+                                members: rows,
+                                ..all.clone()
+                            }),
+                        )
+                    })
+                    .collect()
+            }
         }
     }
 }
