@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mmap
+from concurrent.futures import Future
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, TypedDict
 from warnings import warn
 
 import numpy as np
 from zarr.abc.codec import Codec, CodecPipeline
+from zarr.codecs import ShardingCodec, TransposeCodec
 from zarr.codecs._v2 import V2Codec
 from zarr.core import BatchedCodecPipeline
 from zarr.core.config import config
@@ -70,6 +74,24 @@ def get_codec_pipeline_impl(
                 "codec_pipeline.chunk_concurrent_maximum", None
             ),
             num_threads=config.get("threading.max_workers", None),
+            uncompressed_split_min_avg_gap_bytes=config.get(
+                "codec_pipeline.uncompressed_split_min_avg_gap_bytes", 64 * 1024
+            ),
+            local_uncompressed_partial_max_gap_bytes=config.get(
+                "codec_pipeline.local_uncompressed_partial_max_gap_bytes", mmap.PAGESIZE
+            ),
+            local_max_coalesced_bytes=config.get(
+                "codec_pipeline.local_max_coalesced_bytes", 1 << 20
+            ),
+            shard_index_cache_size=config.get(
+                "codec_pipeline.shard_index_cache_size", 0
+            ),
+            read_workers=config.get("codec_pipeline.read_workers", None),
+            decode_workers=config.get("codec_pipeline.decode_workers", None),
+            read_ahead_bytes=config.get("codec_pipeline.read_ahead_bytes", 512 << 20),
+            kept_decode_buffer_bytes=config.get(
+                "codec_pipeline.kept_decode_buffer_bytes", 512 << 20
+            ),
             direct_io=config.get("codec_pipeline.direct_io", False),
             file_handle_cache_size=config.get(
                 "codec_pipeline.file_handle_cache_size", 0
@@ -176,6 +198,22 @@ class ZarrsCodecPipeline(CodecPipeline):
     ) -> Iterable[Buffer | None]:
         raise NotImplementedError("encode")
 
+    @cached_property
+    def _has_transpose(self) -> bool:
+        def contains_transpose(codecs: Iterable[Codec]) -> bool:
+            return any(
+                isinstance(codec, TransposeCodec)
+                or (
+                    isinstance(codec, ShardingCodec)
+                    and contains_transpose(codec.codecs)
+                )
+                for codec in codecs
+            )
+
+        return isinstance(self.metadata, ArrayV3Metadata) and contains_transpose(
+            self.metadata.codecs
+        )
+
     async def read(
         self,
         batch_info: Iterable[
@@ -193,8 +231,20 @@ class ZarrsCodecPipeline(CodecPipeline):
             if self.impl is None:
                 raise UnsupportedMetadataError()
             output = out.as_ndarray_like()
-            if not isinstance(output, np.ndarray) or not output.flags.c_contiguous:
+            # A byte write cannot update a MaskedArray's separate mask.
+            if (
+                not isinstance(output, np.ndarray)
+                or not output.flags.c_contiguous
+                or isinstance(output, np.ma.MaskedArray)
+            ):
                 raise UnsupportedBufferError()
+            # NumPy can index a transposed view. Rust materializes the entire
+            # transposed chunk before gathering even a few rows.
+            if self.python_impl is not None and not drop_axes and self._has_transpose:
+                for _, _, selection, _, _ in batch_info:
+                    axes = selection if isinstance(selection, tuple) else (selection,)
+                    if sum(isinstance(axis, np.ndarray) for axis in axes) == 1:
+                        raise UnsupportedMetadataError("indexed read with transpose")
             self._raise_error_on_unsupported_batch_dtype(batch_info)
             # Rust writes native chunk bytes. Let NumPy handle dtype conversion.
             if (
@@ -204,7 +254,10 @@ class ZarrsCodecPipeline(CodecPipeline):
             ):
                 raise UnsupportedDataTypeError()
             chunks_desc = make_chunk_info_for_rust_with_indices(
-                batch_info, drop_axes, out.shape
+                batch_info,
+                drop_axes,
+                out.shape,
+                indexed_reads=True,
             )
         except (
             UnsupportedMetadataError,
@@ -219,26 +272,31 @@ class ZarrsCodecPipeline(CodecPipeline):
             await self.python_impl.read(batch_info, out, drop_axes)
             return None
         else:
-            task = asyncio.get_running_loop().run_in_executor(
-                None,
-                self.impl.retrieve_chunks_and_apply_index,
-                chunks_desc.chunk_info_with_indices,
-                output,
-            )
-            # Cancelling an executor await otherwise leaves Rust writing to the
-            # caller's output after the awaiter regains access to it.
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                while not task.done():
+            # Cancellation must either prevent the write or wait until Rust
+            # releases the output. Only cancelled reads need another async wait.
+            writer: Future[None] = Future()
+
+            def read_into() -> None:
+                if writer.set_running_or_notify_cancel():
                     try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if not task.cancelled():
-                    task.exception()
+                        self.impl.retrieve_chunks_and_apply_index(
+                            chunks_desc.chunk_info_with_indices,
+                            output,
+                            chunks_desc.coalescing,
+                        )
+                    finally:
+                        writer.set_result(None)
+
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, read_into)
+            except asyncio.CancelledError:
+                if not writer.cancel():
+                    finished = asyncio.wrap_future(writer)
+                    while not finished.done():
+                        try:
+                            await asyncio.shield(finished)
+                        except asyncio.CancelledError:
+                            continue
                 raise
             return None
 

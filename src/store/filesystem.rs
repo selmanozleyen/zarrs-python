@@ -1,10 +1,5 @@
-use std::sync::Arc;
-
 use pyo3::{PyErr, exceptions::PyRuntimeError};
-use zarrs::{
-    filesystem::{FilesystemStore, FilesystemStoreOptions},
-    storage::SyncReadableWritableListableStorage,
-};
+use zarrs::filesystem::{FilesystemStore, FilesystemStoreOptions};
 
 use crate::utils::PyErrExt;
 
@@ -29,16 +24,9 @@ impl FilesystemStoreConfig {
     pub fn file_handle_cache_size(&mut self, size: usize) {
         self.opts.file_handle_cache_size(size);
     }
-}
 
-impl TryInto<SyncReadableWritableListableStorage> for &FilesystemStoreConfig {
-    type Error = PyErr;
-
-    fn try_into(self) -> Result<SyncReadableWritableListableStorage, Self::Error> {
-        let store = Arc::new(
-            FilesystemStore::new_with_options(self.root.clone(), self.opts.clone())
-                .map_py_err::<PyRuntimeError>()?,
-        );
-        Ok(store)
+    pub(super) fn open(&self) -> Result<FilesystemStore, PyErr> {
+        FilesystemStore::new_with_options(self.root.clone(), self.opts.clone())
+            .map_py_err::<PyRuntimeError>()
     }
 }

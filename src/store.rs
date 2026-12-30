@@ -1,17 +1,17 @@
 use std::{collections::HashMap, sync::Arc};
 
-use opendal::Builder;
 use pyo3::{
     Borrowed, Bound, FromPyObject, PyAny, PyErr, PyResult,
-    exceptions::{PyNotImplementedError, PyValueError},
+    exceptions::PyNotImplementedError,
     types::{PyAnyMethods, PyStringMethods, PyTypeMethods},
 };
 use pyo3_object_store::PyExternalObjectStore;
 use zarrs::storage::{
+    AsyncReadableStorage, AsyncReadableWritableListableStorage,
     SyncReadableWritableListableStorage, storage_adapter::async_to_sync::AsyncToSyncStorageAdapter,
 };
 
-use crate::{runtime::tokio_block_on, utils::PyErrExt};
+use crate::runtime::tokio_block_on;
 
 mod filesystem;
 mod http;
@@ -112,25 +112,25 @@ impl pyo3_stub_gen::PyStubType for StoreConfig {
     }
 }
 
-impl TryFrom<&StoreConfig> for SyncReadableWritableListableStorage {
-    type Error = PyErr;
-
-    fn try_from(value: &StoreConfig) -> Result<Self, Self::Error> {
-        match &value.kind {
-            StoreKind::Filesystem(config) => config.try_into(),
-            StoreKind::Http(config) => config.try_into(),
-            StoreKind::ObStore(config) => config.try_into(),
-        }
-    }
+pub(crate) enum ReadBackend {
+    Local(Option<zarrs::filesystem::FilesystemReader>),
+    Async(AsyncReadableStorage),
 }
 
-fn opendal_builder_to_sync_store<B: Builder>(
-    builder: B,
-) -> PyResult<SyncReadableWritableListableStorage> {
-    let operator = opendal::Operator::new(builder)
-        .map_py_err::<PyValueError>()?
-        .finish();
-    let store = Arc::new(zarrs_opendal::AsyncOpendalStore::new(operator));
-    let store = Arc::new(AsyncToSyncStorageAdapter::new(store, tokio_block_on()));
-    Ok(store)
+impl StoreConfig {
+    // Use the same client for native async reads and the synchronous write adapter.
+    pub fn open(&self) -> PyResult<(SyncReadableWritableListableStorage, ReadBackend)> {
+        let remote: AsyncReadableWritableListableStorage = match &self.kind {
+            StoreKind::Filesystem(config) => {
+                let store = Arc::new(config.open()?);
+                let reader = store.positioned_reader();
+                return Ok((store, ReadBackend::Local(reader)));
+            }
+            StoreKind::Http(config) => config.open()?,
+            StoreKind::ObStore(config) => config.open(),
+        };
+        let reader = remote.clone().readable();
+        let adapter = Arc::new(AsyncToSyncStorageAdapter::new(remote, tokio_block_on()));
+        Ok((adapter, ReadBackend::Async(reader)))
+    }
 }

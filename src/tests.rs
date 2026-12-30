@@ -1,15 +1,15 @@
 use pyo3::ffi::c_str;
 
-use numpy::PyUntypedArray;
+use numpy::{PyArrayDyn, PyArrayMethods};
 use pyo3::prelude::*;
 
 use crate::CodecPipelineImpl;
 
 #[test]
-fn test_nparray_to_unsafe_cell_slice_empty() -> PyResult<()> {
+fn test_output_bytes_empty() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
-        let arr: Bound<'_, PyUntypedArray> = PyModule::from_code(
+        let arr: Bound<'_, PyArrayDyn<u8>> = PyModule::from_code(
             py,
             c_str!(
                 "def empty_array():
@@ -23,7 +23,8 @@ fn test_nparray_to_unsafe_cell_slice_empty() -> PyResult<()> {
         .call0()?
         .extract()?;
 
-        let slice = CodecPipelineImpl::nparray_to_unsafe_cell_slice(&arr)?;
+        let mut borrow = arr.try_readwrite().unwrap();
+        let slice = CodecPipelineImpl::output_bytes(&mut borrow)?;
         assert!(slice.is_empty());
         Ok(())
     })

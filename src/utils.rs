@@ -3,8 +3,6 @@ use std::fmt::Display;
 use pyo3::{PyErr, PyResult, PyTypeInfo};
 use zarrs::array::CodecError;
 
-use crate::ChunkItem;
-
 pub(crate) trait PyErrExt<T> {
     fn map_py_err<PE: PyTypeInfo>(self) -> PyResult<T>;
 }
@@ -35,9 +33,4 @@ impl<T> PyCodecErrExt<T> for Result<T, CodecError> {
             e => PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{e}")),
         })
     }
-}
-
-pub fn is_whole_chunk(item: &ChunkItem) -> bool {
-    item.chunk_subset.start().iter().all(|&o| o == 0)
-        && item.chunk_subset.shape() == bytemuck::must_cast_slice::<_, u64>(&item.shape)
 }
