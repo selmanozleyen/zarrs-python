@@ -28,6 +28,7 @@ use zarrs::convert::array_metadata_v2_to_v3;
 use zarrs::plugin::ZarrVersion;
 use zarrs::storage::{ReadableStorage, ReadableWritableListableStorage, StorageHandle, StoreKey};
 
+mod axis;
 mod chunk_item;
 mod concurrency;
 mod runtime;

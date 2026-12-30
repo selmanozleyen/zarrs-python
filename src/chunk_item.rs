@@ -38,6 +38,16 @@ pub(crate) struct ChunkItem {
 #[gen_stub_pymethods]
 #[pymethods]
 impl ChunkItem {
+    #[staticmethod]
+    fn paired_runs(
+        source: numpy::PyReadonlyArray1<'_, i64>,
+        destination: &Bound<'_, pyo3::PyAny>,
+        source_len: u64,
+        output_len: isize,
+    ) -> Option<Vec<(u64, u64, u64)>> {
+        crate::axis::paired_runs(&source, destination, source_len, output_len)
+    }
+
     #[new]
     #[allow(clippy::needless_pass_by_value)]
     fn new(
@@ -71,7 +81,10 @@ impl ChunkItem {
     }
 }
 
-fn slice_to_range(slice: &Bound<'_, PySlice>, length: isize) -> PyResult<std::ops::Range<u64>> {
+pub(crate) fn slice_to_range(
+    slice: &Bound<'_, PySlice>,
+    length: isize,
+) -> PyResult<std::ops::Range<u64>> {
     let indices = slice.indices(length)?;
     if indices.start < 0 {
         Err(PyErr::new::<PyValueError, _>(
