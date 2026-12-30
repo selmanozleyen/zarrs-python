@@ -4,6 +4,7 @@
 import builtins
 import typing
 
+import numpy
 import numpy.typing
 import zarr.abc.store
 

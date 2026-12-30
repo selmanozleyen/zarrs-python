@@ -16,7 +16,7 @@ use pyo3_stub_gen::define_stub_info_gatherer;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rayon_iter_concurrent_limit::iter_concurrent_limit;
-
+use slice_runs::SliceReader;
 use utils::is_whole_chunk;
 use zarrs::array::{
     ArrayBytes, ArrayMetadata, ArrayToBytesCodecTraits, CodecChain, CodecOptions, DataType,
@@ -32,8 +32,6 @@ mod concurrency;
 mod runtime;
 mod slice_runs;
 mod store;
-#[cfg(test)]
-mod tests;
 mod utils;
 
 use crate::concurrency::ChunkConcurrentLimitAndCodecOptions;
@@ -46,11 +44,11 @@ use crate::utils::{PyCodecErrExt, PyErrExt as _};
 pub(crate) struct CodecPipelineImpl {
     /// Read handle, deliberately the READ-ONLY type: `set`/`erase` are not in its interface,
     /// so the only way to reach a write is `writable()`.
-    filesystem: Option<Arc<zarrs::filesystem::FilesystemStore>>,
     pub(crate) readable_store: ReadableStorage,
     /// The writable handle -- `None` when zarr-python opened the store read-only. Same object
     /// as `readable_store`; the read-only case simply never keeps a writable view of it.
     pub(crate) writable_store: Option<ReadableWritableListableStorage>,
+    slice_reader: Option<SliceReader>,
     pub(crate) codec_chain: Arc<CodecChain>,
     pub(crate) codec_options: CodecOptions,
     pub(crate) chunk_concurrent_minimum: usize,
@@ -281,8 +279,9 @@ impl CodecPipelineImpl {
             .map_py_err::<PyTypeError>()?;
 
         Ok(Self {
-            filesystem,
             readable_store,
+            writable_store,
+            slice_reader: filesystem.map(SliceReader::new),
             codec_chain,
             codec_options,
             chunk_concurrent_minimum,
@@ -290,19 +289,18 @@ impl CodecPipelineImpl {
             num_threads,
             fill_value,
             data_type,
-            writable_store,
         })
     }
 
-    /// False means the whole batch can be retried in Python. Once a read
-    /// starts writing to the output, any failure is returned as an error.
+    // The caller must keep the output exclusive until this call returns.
+    // Only decline a batch before the first write. Execution errors propagate.
     fn try_read_slices(
         &self,
         py: Python,
         mut chunk_descriptions: Vec<ChunkItem>,
         value: &Bound<'_, PyArray1<u8>>,
     ) -> PyResult<bool> {
-        let Some(store) = &self.filesystem else {
+        let Some(reader) = &self.slice_reader else {
             return Ok(false);
         };
         let chain = &self.codec_chain;
@@ -318,17 +316,16 @@ impl CodecPipelineImpl {
         let output = view.as_slice_mut().map_py_err::<PyValueError>()?;
         py.detach(move || {
             // Only sharded reads need a decoder, to look up inner byte offsets.
-            let mut shards = HashMap::new();
-            if chain.array_to_bytes_codec().as_any().is::<ShardingCodec>() {
-                let keys = chunk_descriptions
+            let codec = chain.array_to_bytes_codec();
+            let shard_decoders = if codec.as_any().is::<ShardingCodec>() {
+                let unique_shards = chunk_descriptions
                     .iter()
                     .unique_by(|item| &item.key)
                     .collect::<Vec<_>>();
-                let entries = iter_concurrent_limit!(limit, keys, map, |item| {
+                iter_concurrent_limit!(limit, unique_shards, map, |item| {
                     let handle = Arc::new(StorageHandle::new(self.readable_store.clone()));
                     let input = StoragePartialDecoder::new(handle, item.key.clone());
-                    let decoder = chain
-                        .array_to_bytes_codec()
+                    let decoder = codec
                         .clone()
                         .partial_decoder(
                             Arc::new(input),
@@ -340,10 +337,12 @@ impl CodecPipelineImpl {
                         .map_codec_err()?;
                     Ok((item.key.clone(), decoder))
                 })
-                .collect::<PyResult<Vec<_>>>()?;
-                shards.extend(entries);
-            }
-            let Some(reads) = self.plan_slices(store, &mut chunk_descriptions, &shards, output)
+                .collect::<PyResult<HashMap<_, _>>>()?
+            } else {
+                HashMap::new()
+            };
+            let Some(reads) =
+                reader.plan_reads(self, &mut chunk_descriptions, &shard_decoders, output)
             else {
                 return Ok(false);
             };

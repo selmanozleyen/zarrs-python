@@ -8,6 +8,16 @@ from zarrs._internal import ChunkItem
 from zarrs.pipeline import UnsupportedReadError
 
 
+def test_dropped_axis_across_chunks(tmp_path):
+    # Regression #208. Dropping the leading axis leaves two output slices.
+    data = np.arange(100).reshape(10, 10)
+    with zarr.config.set({"codec_pipeline.strict": True}):
+        a = zarr.create_array(
+            tmp_path / "rows", data=data, chunks=(5, 5), compressors=None
+        )
+    np.testing.assert_array_equal(a[5], data[5])
+
+
 @pytest.mark.parametrize("sharded", [False, True])
 def test_raw_slice_batch(tmp_path, sharded):
     data = np.arange(64 * 8, dtype=np.int32).reshape(64, 8)
@@ -19,6 +29,8 @@ def test_raw_slice_batch(tmp_path, sharded):
             shards=(64, 8) if sharded else None,
             compressors=None,
         )
+        read = a._async_array.codec_pipeline.impl.try_read_slices
+        assert read([], np.empty(0, dtype=np.uint8))
         for start, stop in ((2, 8), (14, 19), (0, 64)):
             np.testing.assert_array_equal(a[start:stop, :], data[start:stop])
             np.testing.assert_array_equal(a[start:stop, 1:4], data[start:stop, 1:4])
@@ -36,9 +48,7 @@ def test_raw_slice_batch(tmp_path, sharded):
                 )
                 for x, y in zip(starts, (0, 8), strict=True)
             ]
-            assert a._async_array.codec_pipeline.impl.try_read_slices(
-                items, output.reshape(-1).view(np.uint8)
-            )
+            assert read(items, output.reshape(-1).view(np.uint8))
             expected = np.concatenate([data[x : x + 8] for x in starts])
             np.testing.assert_array_equal(output, expected)
 
@@ -113,8 +123,7 @@ def test_output_borrow_and_overlap(tmp_path):
     read = a._async_array.codec_pipeline.impl.try_read_slices
     key = a.metadata.encode_chunk_key((0,))
     items = [
-        ChunkItem(key, [slice(i, i + 4)], (8,), [slice(1, 5)], (8,))
-        for i in (0, 4)
+        ChunkItem(key, [slice(i, i + 4)], (8,), [slice(1, 5)], (8,)) for i in (0, 4)
     ]
     out = np.full(8, 99, dtype=np.uint8)
     assert not read(items, out)

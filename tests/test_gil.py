@@ -45,7 +45,7 @@ def served_dir(tmp_path: Path) -> Generator[tuple[Path, str]]:
 
 
 @pytest.mark.filterwarnings("ignore:Successfully reconstructed a store:RuntimeWarning")
-def test_partial_shard_read_releases_gil(served_dir: tuple[Path, str]) -> None:
+def test_http_shard_read_falls_back_to_python(served_dir: tuple[Path, str]) -> None:
     path, url = served_dir
     data = np.arange(64).reshape(8, 8)
     zarr.create_array(path, data=data, shards=(8, 2), chunks=(1, 1))

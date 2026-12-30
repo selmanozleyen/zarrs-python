@@ -46,7 +46,7 @@ class UnsupportedReadError(Exception):
 
 
 class UnsupportedBufferError(Exception):
-    """The buffer is not in host memory (e.g. a CuPy array)."""
+    """The native pipeline cannot use this buffer directly."""
 
 
 def _raise_error_on_non_host_buffer(buf: NDBuffer) -> None:
@@ -190,17 +190,18 @@ class ZarrsCodecPipeline(CodecPipeline):
     ) -> None:
         if not out.dtype.isnative:
             raise RuntimeError("Non-native byte order not supported")
-        # Validation, translation and a possible fallback share the original batch.
-        batch_info = tuple(batch_info)
         try:
             if self.impl is None:
                 raise UnsupportedMetadataError()
-            _raise_error_on_non_host_buffer(out)
+            array = out.as_ndarray_like()
+            if not isinstance(array, np.ndarray):
+                raise UnsupportedBufferError()
+            # Validation, translation and a possible fallback share the batch.
+            batch_info = tuple(batch_info)
             self._raise_error_on_unsupported_batch_dtype(batch_info)
             chunks_desc = make_chunk_info_for_rust_with_indices(
                 batch_info, drop_axes, out.shape
             )
-            array = out.as_ndarray_like()
             if type(array) is not np.ndarray or not array.flags.c_contiguous:
                 raise UnsupportedBufferError()
             # C order makes this a view, including for a zero-dimensional output.
