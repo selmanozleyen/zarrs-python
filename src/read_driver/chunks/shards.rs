@@ -230,7 +230,7 @@ impl Read<Destination<'_>> {
     fn read_into_output(&mut self, file: &FilesystemReadHandle) -> Result<()> {
         // A hole also consumes an iovec, except at the start of a call.
         // Count only enough full calls to justify staging this many bytes.
-        const BYTES_PER_CALL: u64 = 512 << 10;
+        const BYTES_PER_CALL: u64 = 2 << 20;
         let len = self.range.end - self.range.start;
         let mut needed = len.div_ceil(BYTES_PER_CALL).max(1);
         let mut end = self.range.start;
