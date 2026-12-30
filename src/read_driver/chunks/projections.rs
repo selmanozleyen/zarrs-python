@@ -3,13 +3,13 @@ use super::{ChunkReader, ReadSession, Result};
 use std::{collections::BTreeMap, mem::MaybeUninit};
 use unsafe_cell_slice::UnsafeCellSlice;
 use zarrs::array::{
-    ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayIndices, ArraySubset, ChunkShape,
-    CodecChainBound,
+    ArrayBytesFixedDisjointView, ArrayBytesTarget, ArrayCodecTraits, ArrayIndices, ArraySubset,
+    ChunkShape, CodecChainBound, copy_fill_value_into,
 };
 use zarrs::storage::StoreKey;
 
 mod projection;
-use projection::Projection;
+use projection::{Projection, Run};
 
 // Check the entire output partition before splitting it into worker jobs.
 fn validate_output_partition(
@@ -117,7 +117,7 @@ fn validate_output_partition(
 }
 
 #[derive(Clone, Copy)]
-struct Output<'a> {
+pub(super) struct Output<'a> {
     data: UnsafeCellSlice<'a, MaybeUninit<u8>>,
     shape: &'a [u64],
     size: usize,
@@ -128,8 +128,83 @@ pub(super) struct Destination<'a> {
     /// The part of the chunk held by the decoded bytes. It contains every run.
     inner: ArraySubset,
     parts: Vec<Projection>,
+    /// Read each run of this axis on its own. There is a single part.
+    split_rows: Option<usize>,
 }
+
+/// The cost of describing one raw range. Skipping fewer bytes is not worth it.
+const DESCRIPTION_BYTES: u64 = size_of::<(std::ops::Range<u64>, RawRead<'_>)>() as u64;
+
+/// What to do with the bytes of one raw range.
+pub(super) enum RawRead<'a> {
+    /// They are contiguous in the output, from this byte. A selection can have
+    /// millions of these, so nothing else is kept.
+    Copy(Output<'a>, u64),
+    Gather(Destination<'a>),
+}
+
+impl<'a> RawRead<'a> {
+    fn new(dest: Destination<'a>) -> Result<Self> {
+        if !dest.contiguous_slice() {
+            return Ok(Self::Gather(dest));
+        }
+        let start = dest.parts[0].output_start().ok_or("not a slice")?;
+        let offset = dest.out.byte_offset(&start)?;
+        Ok(Self::Copy(dest.out, offset))
+    }
+
+    pub(super) fn destination(self) -> Result<Destination<'a>> {
+        match self {
+            Self::Gather(dest) => Ok(dest),
+            Self::Copy(..) => Err("not a decoded chunk".into()),
+        }
+    }
+
+    /// The output of `len` contiguous bytes.
+    pub(super) fn target(&mut self, len: usize) -> Option<&mut [MaybeUninit<u8>]> {
+        let Self::Copy(out, start) = self else {
+            return None;
+        };
+        let start = usize::try_from(*start).ok()?;
+        // SAFETY: validate_output_partition proves disjointness before submission.
+        // Every selected element belongs to a single raw read.
+        unsafe { out.data.get_mut(start..start.checked_add(len)?) }
+    }
+
+    /// Consume the bytes of the range, or `len` bytes of missing data.
+    pub(super) fn consume(mut self, len: u64, bytes: Option<&[u8]>) -> Result<()> {
+        let (out, start) = match self {
+            Self::Gather(dest) => return dest.consume_decoded_chunk(bytes),
+            Self::Copy(out, start) => (out, start),
+        };
+        if let Some(bytes) = bytes {
+            let target = self.target(bytes.len()).ok_or("invalid result size")?;
+            zarrs_codec::write_copy_of_slice(target, bytes);
+            return Ok(());
+        }
+        let shape = [(out.data.len() / out.size) as u64];
+        let elements = ArraySubset::new_with_start_shape(
+            vec![start / out.size as u64],
+            vec![len / out.size as u64],
+        )?;
+        // SAFETY: as in `target`.
+        let view =
+            unsafe { ArrayBytesFixedDisjointView::new(out.data, out.size, &shape, elements) }?;
+        copy_fill_value_into(
+            out.codec.data_type(),
+            out.codec.fill_value().ok_or("missing fill value")?,
+            &mut ArrayBytesTarget::Fixed(view),
+        )?;
+        Ok(())
+    }
+}
+
 impl<'a> Output<'a> {
+    fn byte_offset(&self, start: &[u64]) -> Result<u64> {
+        let index = zarrs::array::ravel_indices(start, self.shape).ok_or("invalid output")?;
+        Ok(index * self.size as u64)
+    }
+
     fn view(&self, subset: ArraySubset) -> Result<ArrayBytesFixedDisjointView<'a>> {
         // SAFETY: validate_output_partition proves disjointness and coverage before submission.
         // Splitting by inner chunk preserves that partition, and scope drains writers.
@@ -187,6 +262,7 @@ impl ChunkReader {
                         out,
                         inner,
                         parts: vec![part],
+                        split_rows: None,
                     },
                 ));
             }
@@ -194,7 +270,7 @@ impl ChunkReader {
         self.read_chunks(session, requests).await
     }
 }
-impl Destination<'_> {
+impl<'env> Destination<'env> {
     pub(super) fn single_slice_covers_shard(&self) -> Option<bool> {
         match self.parts.as_slice() {
             [part] if part.is_slice() => Some(part.is_whole_slice(&self.inner)),
@@ -222,6 +298,7 @@ impl Destination<'_> {
                             chunk.map(|(i, n)| i * n.get()..(i + 1) * n.get()),
                         ),
                         parts: Vec::new(),
+                        split_rows: self.split_rows,
                     }
                 });
                 group.parts.push(part);
@@ -229,14 +306,16 @@ impl Destination<'_> {
         }
         groups
     }
-    pub(super) fn decode_target(&mut self) -> Result<Option<ArrayBytesTarget<'_>>> {
+    /// The output of a whole inner chunk, if it can be written in place.
+    pub(super) fn whole_chunk_view(&self) -> Result<Option<ArrayBytesFixedDisjointView<'env>>> {
         let [part] = self.parts.as_slice() else {
             return Ok(None);
         };
-        let Some(subset) = part.whole_chunk_destination(&self.inner) else {
-            return Ok(None);
-        };
-        Ok(Some(ArrayBytesTarget::Fixed(self.out.view(subset)?)))
+        let subset = part.whole_chunk_destination(&self.inner);
+        subset.map(|subset| self.out.view(subset)).transpose()
+    }
+    pub(super) fn decode_target(&self) -> Result<Option<ArrayBytesTarget<'env>>> {
+        Ok(self.whole_chunk_view()?.map(ArrayBytesTarget::Fixed))
     }
     pub(super) fn contiguous_slice(&self) -> bool {
         matches!(self.parts.as_slice(), [part] if part.is_whole_slice(&self.inner)
@@ -247,16 +326,70 @@ impl Destination<'_> {
         self.parts.iter().all(Projection::is_slice)
     }
     pub(super) fn split_sparse_rows(&mut self, inner: &ChunkShape, min_avg_gap: u64) {
-        if let [part] = self.parts.as_slice()
-            && let Some(parts) = part.sparse_slices(
-                &self.inner,
-                bytemuck::must_cast_slice(inner),
-                self.out.size,
-                min_avg_gap,
-            )
-        {
-            self.parts = parts;
+        if let [part] = self.parts.as_slice() {
+            let tile = bytemuck::must_cast_slice(inner);
+            // Two separate limits. The setting trades requests for bytes.
+            let min_gap = min_avg_gap.max(DESCRIPTION_BYTES);
+            self.split_rows = part.sparse_axis(&self.inner, tile, self.out.size, min_gap);
         }
+    }
+
+    fn row_slice(&self, axis: usize, run: Run) -> Self {
+        let part = self.parts[0].with_run(axis, run);
+        Self {
+            out: self.out,
+            inner: part.source(),
+            parts: vec![part],
+            split_rows: None,
+        }
+    }
+
+    /// The byte ranges of a raw inner chunk, relative to its start.
+    pub(super) fn raw_reads(self) -> Result<Vec<(std::ops::Range<u64>, RawRead<'env>)>> {
+        let Some(axis) = self.split_rows else {
+            let windows = self.raw_read_windows();
+            return windows
+                .map(|window| window.and_then(|(range, dest)| Ok((range, RawRead::new(dest)?))))
+                .collect();
+        };
+        let runs = self.parts[0].runs(axis);
+        let longest = *runs.iter().max_by_key(|run| run.len).ok_or("empty rows")?;
+        let dims = self.inner.shape();
+        let first = self.inner.start()[axis];
+        let stride = dims[axis + 1..].iter().product::<u64>() * self.out.size as u64;
+        // The leading axes select a single coordinate. Find its offset once.
+        let corner = self
+            .row_slice(
+                axis,
+                Run {
+                    source: first,
+                    ..longest
+                },
+            )
+            .inner;
+        let corner = corner.relative_to(self.inner.start())?;
+        let start = zarrs::array::ravel_indices(corner.start(), dims)
+            .ok_or("invalid raw window")?
+            * self.out.size as u64;
+        // If the longest run is contiguous in the output, then all of them are.
+        let slice = self.row_slice(axis, longest);
+        let contiguous = slice.contiguous_slice();
+        let out = self.out;
+        let origin = slice.parts[0].output_start().ok_or("not a slice")?;
+        let output_stride = out.shape[axis + 1..].iter().product::<u64>() * out.size as u64;
+        let origin = out.byte_offset(&origin)?;
+        runs.into_iter()
+            .map(|run| {
+                let start = start + (run.source - first) * stride;
+                let range = start..start + run.len * stride;
+                if !contiguous {
+                    return Ok((range, RawRead::new(self.row_slice(axis, run))?));
+                }
+                let offset = origin + run.output * output_stride;
+                let offset = offset - longest.output * output_stride;
+                Ok((range, RawRead::Copy(out, offset)))
+            })
+            .collect()
     }
 
     pub(super) fn should_split_slice_at_gaps(&self, max_gap: u64) -> bool {
@@ -279,6 +412,7 @@ impl Destination<'_> {
                 out: self.out,
                 inner: self.inner.clone(),
                 parts: vec![self.parts[0].single_steps(&offset)],
+                split_rows: None,
             }
             .raw_read_windows()
         })
@@ -347,6 +481,7 @@ impl Destination<'_> {
                 out: self.out,
                 inner: self.inner.clone(),
                 parts: vec![part],
+                split_rows: None,
             }))
         } else {
             Either::Right(std::iter::once(self))

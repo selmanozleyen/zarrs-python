@@ -12,10 +12,10 @@ use zarrs::array::{
 
 /// Consecutive chunk coordinates that go to consecutive output coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Run {
-    source: u64,
-    output: u64,
-    len: u64,
+pub(in crate::read_driver::chunks) struct Run {
+    pub(super) source: u64,
+    pub(super) output: u64,
+    pub(super) len: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -270,7 +270,7 @@ impl Projection {
         ranges.collect::<Option<Vec<_>>>().map(ArraySubset::from)
     }
 
-    fn with_run(&self, axis: usize, run: Run) -> Self {
+    pub(super) fn with_run(&self, axis: usize, run: Run) -> Self {
         let mut part = self.clone();
         part.axes[axis] = Axis::One(run);
         part
@@ -289,14 +289,15 @@ impl Projection {
         part
     }
 
-    // Decide how to represent the selection before coalescing physical reads.
-    pub(super) fn sparse_slices(
+    /// The axis of the rows, if the average gap between runs of them exceeds
+    /// this many bytes.
+    pub(super) fn sparse_axis(
         &self,
         inner: &ArraySubset,
         tile: &[u64],
         size: usize,
-        min_avg_gap: u64,
-    ) -> Option<Vec<Self>> {
+        min_gap: u64,
+    ) -> Option<usize> {
         let axis = self.axes.iter().position(|axis| axis.len() != 1)?;
         let Axis::Many(rows) = &self.axes[axis] else {
             return None;
@@ -307,24 +308,25 @@ impl Projection {
         let bounds = rows.bounds();
         // Repeated rows can only make the gaps look smaller than they are.
         let skipped = (bounds.end - bounds.start).checked_sub(rows.len())?;
-        // Each trailing tile gets a projection. Measure the gaps in one tile.
+        // Every run is read once per trailing tile. Measure the gaps in one tile.
         let skipped_bytes = skipped
             .checked_mul(tile[axis + 1..].iter().product())?
             .checked_mul(size as u64)?;
-        // Bound descriptor overhead even when the split threshold is zero.
-        let descriptor_size = size_of::<Self>() + self.axes.len() * size_of::<Axis>();
-        let min_gap = min_avg_gap.max(descriptor_size as u64);
         // Stop at the first run that brings the average gap down to the limit.
-        let max_runs = skipped_bytes.div_ceil(min_gap);
+        let max_runs = skipped_bytes.div_ceil(min_gap.max(1));
         let mut runs = 0;
         rows.try_for_each_run(|_| {
             runs += 1;
             if runs > max_runs { Err(()) } else { Ok(()) }
         })
         .ok()?;
-        let mut parts = Vec::with_capacity(position(runs));
-        self.axes[axis].for_each_run(|run| parts.push(self.with_run(axis, run)));
-        Some(parts)
+        Some(axis)
+    }
+
+    pub(super) fn runs(&self, axis: usize) -> Vec<Run> {
+        let mut runs = Vec::new();
+        self.axes[axis].for_each_run(|run| runs.push(run));
+        runs
     }
 
     // Work outwards in C order. Once a gap exceeds the limit, all outer
@@ -373,6 +375,10 @@ impl Projection {
             self.with_run(axis, part)
         });
         Some(parts.collect())
+    }
+
+    pub(super) fn output_start(&self) -> Option<Vec<u64>> {
+        self.output().map(|output| output.start().to_vec())
     }
 
     pub(super) fn is_whole_slice(&self, inner: &ArraySubset) -> bool {
@@ -713,24 +719,18 @@ mod tests {
             let axes = vec![slice(2..3, 3), rows(7, &sources, None), slice(0..width, 0)];
             Projection { axes }
         };
-        let split = |sources: &[Range<u64>], min_avg_gap| {
-            make(sources, 1024)
-                .sparse_slices(&chunk(&[4, 100, 1024]), &[4, 100, 1024], 4, min_avg_gap)
-                .map(|parts| parts.len())
+        let sparse = |part: &Projection, tile: &[u64], gap| {
+            let axis = part.sparse_axis(&chunk(&[4, 100, 1024]), tile, 4, gap)?;
+            Some(part.runs(axis).len())
         };
         let full = &[4, 100, 1024];
-        let inner = &chunk(full);
-        let runs = make(&[2..4, 80..81], 1024)
-            .sparse_slices(inner, full, 4, 0)
-            .unwrap();
-        assert!(runs.iter().all(Projection::is_slice));
-        assert_eq!(runs[0].source().to_ranges(), [2..3, 2..4, 0..1024]);
-        assert_eq!(runs[0].output().unwrap().to_ranges(), [3..4, 7..9, 0..1024]);
-        assert_eq!(runs[1].source().to_ranges(), [2..3, 80..81, 0..1024]);
-        assert_eq!(
-            runs[1].output().unwrap().to_ranges(),
-            [3..4, 9..10, 0..1024]
-        );
+        let split = |sources: &[Range<u64>], gap| sparse(&make(sources, 1024), full, gap);
+        let part = make(&[2..4, 80..81], 1024);
+        assert_eq!(part.runs(1), [run(2, 7, 2), run(80, 9, 1)]);
+        let last = part.with_run(1, run(80, 9, 1));
+        assert!(last.is_slice());
+        assert_eq!(last.source().to_ranges(), [2..3, 80..81, 0..1024]);
+        assert_eq!(last.output().unwrap().to_ranges(), [3..4, 9..10, 0..1024]);
         // One 96 KiB gap, whatever the length and the order of the runs.
         for pair in [[2..4, 28..30], [28..30, 2..4], [2..6, 30..34]] {
             assert_eq!(split(&pair, 65536), Some(2));
@@ -742,23 +742,18 @@ mod tests {
         assert_eq!(split(&uneven, 65535), Some(3));
         // Adjacent runs in another order have no gap to skip.
         assert_eq!(split(&[9..10, 8..9, 7..8], 0), None);
-        // A single missing 4-byte value cannot pay for a descriptor.
-        assert!(
-            make(&[2..3, 4..5], 1)
-                .sparse_slices(&chunk(&[4, 100, 1]), &[4, 100, 1], 4, 0)
-                .is_none()
+        // A missing 4-byte value costs less than planning another read.
+        let near = make(&[2..3, 4..5], 1024);
+        assert_eq!(
+            sparse(&near, &[4, 100, 1], super::super::DESCRIPTION_BYTES),
+            None
         );
         // The same outer rows span just one element in each column tile.
-        let columns = make(&[2..4, 80..81], 1024);
-        assert!(columns.sparse_slices(inner, full, 4, 4096).is_some());
-        assert!(
-            columns
-                .sparse_slices(inner, &[4, 100, 1], 4, 4096)
-                .is_none()
-        );
+        assert_eq!(sparse(&part, full, 4096), Some(2));
+        assert_eq!(sparse(&part, &[4, 100, 1], 4096), None);
         // A narrow slice leaves gaps in every row.
         let mut narrow = make(&[2..4, 80..81], 1024);
         narrow.axes[2] = slice(0..1023, 0);
-        assert!(narrow.sparse_slices(inner, full, 4, 0).is_none());
+        assert_eq!(sparse(&narrow, full, 0), None);
     }
 }

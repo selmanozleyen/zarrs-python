@@ -536,3 +536,28 @@ def test_output_view_must_alias_original(tmp_path):
     with pytest.raises(ValueError, match="share the contiguous output"):
         a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index([item], out)
     assert (out == -1).all()
+
+
+@pytest.mark.parametrize("shards", [None, (4096, 64)])
+def test_scattered_rows_in_any_order(tmp_path, shards):
+    data = np.random.default_rng().integers(0, 1 << 16, (4096, 64), dtype="u2")
+    settings = {
+        "uncompressed_split_min_avg_gap_bytes": 0,
+        "local_uncompressed_partial_max_gap_bytes": 0,
+        "strict": True,
+    }
+    with zarr.config.set({f"codec_pipeline.{k}": v for k, v in settings.items()}):
+        a = zarr.create_array(
+            tmp_path,
+            data=data,
+            chunks=(256, 32) if shards else (4096, 32),
+            shards=shards,
+            compressors=None,
+        )
+        rows = np.random.default_rng().permutation(4096)[:200]
+        repeated = np.concatenate([rows, rows[:3], [7, 8, 9, 7, 8]])
+        for index in (rows, np.sort(rows), np.sort(rows)[::-1], repeated):
+            for columns in (slice(None), slice(32, 64), slice(3, 40)):
+                np.testing.assert_array_equal(
+                    a.oindex[index, columns], data[index, columns]
+                )

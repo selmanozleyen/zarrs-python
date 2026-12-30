@@ -1,6 +1,6 @@
 //! Fixed-size reads for one codec pipeline.
 mod projections;
-use projections::Destination;
+use projections::{Destination, RawRead};
 mod scratch;
 mod shards;
 use super::{ReadSession, Result};
@@ -130,9 +130,9 @@ impl ChunkReader {
             {
                 selection.partition_slice_across_readers(session.driver.readers);
             }
-            selection.raw_read_windows().collect::<Result<_>>()?
+            selection.raw_reads()?
         } else {
-            vec![(0..len as u64, selection)]
+            vec![(0..len as u64, RawRead::Gather(selection))]
         };
         group
             .read_coalesced_ranges(session, key, parts, Some(len as u64))
@@ -151,7 +151,7 @@ impl ChunkReader {
     fn decode_chunk(
         &self,
         shape: &ChunkShape,
-        mut selection: Destination<'_>,
+        selection: Destination<'_>,
         bytes: Bytes,
         compute: &ComputeResources,
     ) -> Result<()> {

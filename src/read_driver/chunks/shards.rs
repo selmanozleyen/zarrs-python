@@ -1,7 +1,9 @@
 //! Plan local shard payloads from the index, including on the first read.
 //! Remote stores can serve a fully covered shard in a single request.
 use super::super::{Consumer, ReadBlock, ReadSource, Workers};
-use super::{ChunkReader, ChunkShape, ComputeResources, Destination, ReadSession, Result, WHOLE};
+use super::{
+    ChunkReader, ChunkShape, ComputeResources, Destination, RawRead, ReadSession, Result, WHOLE,
+};
 use futures::{TryStreamExt, stream};
 use rayon::prelude::*;
 use zarrs::array::{
@@ -127,15 +129,14 @@ impl Group {
                 continue;
             };
             if self.raw && whole_block.is_none() && (local || unit.slices_only()) {
-                for part in unit.raw_read_windows() {
-                    let (window, dest) = part?;
+                for (window, dest) in unit.raw_reads()? {
                     if window.end > bounds.end - bounds.start {
                         return Err("raw window outside inner chunk".into());
                     }
                     present.push((bounds.start + window.start..bounds.start + window.end, dest));
                 }
             } else {
-                present.push((bounds, unit));
+                present.push((bounds, RawRead::Gather(unit)));
             }
         }
         if let (Some(guard), Some(index)) = (guard, loaded) {
@@ -201,27 +202,22 @@ impl<'s, 'env> ReadSession<'s, 'env> {
     }
 }
 
-impl Read<Destination<'_>> {
+impl Read<RawRead<'_>> {
+    fn is_direct(&self) -> bool {
+        let copied = |part| matches!(part, &RawRead::Copy(..));
+        self.parts.iter().all(|(_, part)| copied(part))
+            && self.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
+    }
+
     fn read_into_output(&mut self, file: &FilesystemReadHandle) -> Result<()> {
-        let mut views = Vec::with_capacity(self.parts.len());
+        let mut buffers = Vec::with_capacity(self.parts.len());
         let mut gaps = Vec::with_capacity(self.parts.len());
         let mut end = self.range.start;
-        for (range, dest) in &mut self.parts {
-            let Some(zarrs::array::ArrayBytesTarget::Fixed(view)) = dest.decode_target()? else {
-                return Err("invalid direct target".into());
-            };
-            if view.contiguous_bytes_len() as u64 != range.end - range.start {
-                return Err("unexpected direct read length".into());
-            }
-            views.push(view);
+        for (range, part) in &mut self.parts {
+            let len = usize::try_from(range.end - range.start).map_err(|_| "range too large")?;
+            buffers.push(part.target(len).ok_or("invalid direct target")?);
             gaps.push(usize::try_from(range.start - end).map_err(|_| "gap too large")?);
             end = range.end;
-        }
-        let mut buffers = Vec::with_capacity(views.len());
-        for view in &mut views {
-            // SAFETY: views form a validated disjoint partition. A successful direct
-            // read must fill every buffer.
-            buffers.push(unsafe { view.as_mut_slice() }.ok_or("non-contiguous output")?);
         }
         // Only gaps already approved by the coalescer occur here.
         file.read_exact_vectored_at(self.range.start, &mut buffers, &gaps)?;
@@ -291,15 +287,19 @@ impl Group {
         self,
         session: ReadSession<'_, 'env>,
         key: StoreKey,
-        mut present: Vec<(Range<u64>, Destination<'env>)>,
+        mut present: Vec<(Range<u64>, RawRead<'env>)>,
         raw_object_size: Option<u64>,
     ) -> Result<()> {
         let raw = self.raw;
         let (gap, limit) = session.coalescing;
         // Leave ordinary ranges together for cross-chunk coalescing.
         let direct = session.read_into_storage().is_some();
-        let mut wide = Vec::new();
-        wide.extend(present.extract_if(.., |(_, dest)| self.reads_slice_runs(session, dest)));
+        let splits = present.extract_if(.., |(_, part)| {
+            matches!(part, RawRead::Gather(dest) if self.reads_slice_runs(session, dest))
+        });
+        let mut wide: Vec<_> = splits
+            .map(|(window, part)| Ok((window, part.destination()?)))
+            .collect::<Result<_>>()?;
         if direct && !wide.is_empty() {
             session
                 .read_slice_runs(key.clone(), raw_object_size, std::mem::take(&mut wide))
@@ -313,24 +313,22 @@ impl Group {
         let mut reads = coalesce_byte_ranges(present, gap, limit, partial);
         // A direct read needs no per-range handoff to a decoder. When the
         // request fits the budget, dispatch the independent reads together.
+        // Only reads that repeat some rows need a buffer.
         if raw
             && let Some((store, read)) = session.read_into_storage()
-            && let Some(bytes) = reads.iter().try_fold(0usize, |n, read| {
-                n.checked_add(usize::try_from(read.range.end - read.range.start).ok()?)
-            })
-            && bytes <= session.driver.ahead
-            && reads.iter().all(|read| {
-                read.parts.iter().all(|(_, d)| d.contiguous_slice())
-                    && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
-            })
+            && total_bytes(&reads).is_some_and(|n| n <= session.driver.ahead)
+            && let mut direct = reads
+                .extract_if(.., |read| read.is_direct())
+                .collect::<Vec<_>>()
+            && !direct.is_empty()
+            && let Some(bytes) = total_bytes(&direct)
         {
-            let reads_per_group = reads.len().div_ceil(session.driver.readers).max(1);
+            let sole = session.sole && reads.is_empty() && direct.len() == 1;
+            let reads_per_group = direct.len().div_ceil(session.driver.readers).max(1);
             let permit = session.budget.reserve_bytes(bytes).await;
-            let session = ReadSession {
-                sole: session.sole && reads.len() == 1,
-                ..session
-            };
-            return session
+            let session = ReadSession { sole, ..session };
+            let key = key.clone();
+            session
                 .run_on_reader(read, move || {
                     let _permit = permit;
                     // All ranges in this group use one key and one positioned-read handle.
@@ -339,22 +337,27 @@ impl Group {
                             return Err("shard vanished during read".into());
                         }
                         // Keep the fill work on the same bounded readers as present ranges.
-                        return reads
+                        return direct
                             .into_par_iter()
                             .with_min_len(reads_per_group)
                             .flat_map_iter(|read| read.parts)
-                            .try_for_each(|(_, unit)| unit.consume_decoded_chunk(None));
+                            .try_for_each(|(range, part)| {
+                                part.consume(range.end - range.start, None)
+                            });
                     };
                     if raw_object_size.is_some_and(|size| size != file.size()) {
                         return Err("unexpected raw chunk size".into());
                     }
                     // Keep neighbouring file offsets together on each blocking reader.
-                    reads.par_chunks_mut(reads_per_group).try_for_each(|work| {
+                    direct.par_chunks_mut(reads_per_group).try_for_each(|work| {
                         work.iter_mut()
                             .try_for_each(|read| read.read_into_output(file.as_ref()))
                     })
                 })
-                .await;
+                .await?;
+        }
+        if reads.is_empty() && wide.is_empty() {
+            return Ok(());
         }
         let session = ReadSession {
             sole: session.sole && matches!(&reads[..], [read] if read.parts.len() == 1),
@@ -367,7 +370,7 @@ impl Group {
                 let range = window.start + local.start..window.start + local.end;
                 Ok(Read {
                     range: range.clone(),
-                    parts: vec![(range, dest)],
+                    parts: vec![(range, RawRead::Gather(dest))],
                 })
             })
         });
@@ -387,9 +390,9 @@ impl Group {
                         if raw_object_size.is_none() {
                             return Err("shard vanished during read".into());
                         }
-                        return parts
-                            .into_iter()
-                            .try_for_each(|(_, unit)| unit.consume_decoded_chunk(None));
+                        return parts.into_iter().try_for_each(|(range, part)| {
+                            part.consume(range.end - range.start, None)
+                        });
                     };
                     if let Some(size) = raw_object_size
                         && block.size.is_some_and(|n| n != size)
@@ -405,7 +408,7 @@ impl Group {
         &self,
         block: &ReadBlock<'_>,
         start: u64,
-        chunk_slices: Vec<(Range<u64>, Destination<'_>)>,
+        chunk_slices: Vec<(Range<u64>, RawRead<'_>)>,
     ) -> Result<()> {
         let resources = ComputeResources::new(
             (self.compute.compute_target() / chunk_slices.len().max(1)).max(1),
@@ -417,11 +420,11 @@ impl Group {
                 ..usize::try_from(range.end - start).map_err(|_| "invalid end")?;
             if self.raw {
                 let bytes = block.bytes.get(bounds).ok_or("unexpected raw chunk size")?;
-                return unit.consume_decoded_chunk(Some(bytes));
+                return unit.consume(bytes.len() as u64, Some(bytes));
             }
             let bytes = block.bytes.slice(bounds);
             self.reader
-                .decode_chunk(&self.shape, unit, bytes, &resources)
+                .decode_chunk(&self.shape, unit.destination()?, bytes, &resources)
         })
     }
 }
@@ -442,6 +445,12 @@ struct Read<S> {
     range: Range<u64>,
     parts: Vec<(Range<u64>, S)>,
 }
+fn total_bytes<S>(reads: &[Read<S>]) -> Option<usize> {
+    reads.iter().try_fold(0usize, |n, read| {
+        n.checked_add(usize::try_from(read.range.end - read.range.start).ok()?)
+    })
+}
+
 fn coalesce_byte_ranges<S>(
     mut parts: Vec<(Range<u64>, S)>,
     gap: u64,
