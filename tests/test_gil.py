@@ -152,3 +152,57 @@ def test_remote_shard_requests(
             np.testing.assert_array_equal(a[:8], data[:8])
             index = [] if cache_size and attempt else [index_bytes]
             assert lengths == [*index, 8]
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize(
+    ("indices", "gap", "limit", "expected"),
+    [
+        ([2, 3, 18, 19], 16384, 1 << 20, [8192, 8192]),
+        ([19, 18, 18, 3, 2], 16384, 1 << 20, [8192, 8192]),
+        ([19, 2, 18, 3, 2], 57344, 1 << 20, [73728]),
+        ([19, 2, 18, 3, 2], 57344, 16384, [8192, 8192]),
+        # File order matters. Rows 31 and 32 merge before row 34.
+        ([31, 32, 34], 4096, 12288, [4096, 8192]),
+    ],
+)
+@pytest.mark.filterwarnings("ignore:Successfully reconstructed a store:RuntimeWarning")
+def test_indexed_raw_windows(
+    served_dir: tuple[Path, str, list[int]],
+    indices: list[int],
+    gap: int,
+    limit: int,
+    expected: list[int],
+    *,
+    sharded: bool,
+) -> None:
+    from zarrs._internal import ChunkItem
+
+    path, url, lengths = served_dir
+    data = np.arange(64 * 1024, dtype="i4").reshape(64, 1024)
+    zarr.create_array(
+        path,
+        data=data,
+        chunks=(32, 1024) if sharded else data.shape,
+        shards=data.shape if sharded else None,
+        compressors=None,
+    )
+    store = HTTPStore.from_url(url, client_options={"allow_http": True})
+    with zarr.config.set(
+        {
+            "codec_pipeline.strict": True,
+            "codec_pipeline.local_uncompressed_partial_max_gap_bytes": 0,
+            "codec_pipeline.shard_index_cache_size": 0,
+        }
+    ):
+        a = zarr.open_array(ObjectStore(store, read_only=True), mode="r")
+        read = a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index
+        rows = np.array(indices)
+        dest = np.roll(np.arange(len(rows)), 1)
+        out = np.empty((len(rows), 1024), dtype=data.dtype)
+        item = ChunkItem(
+            "c/0/0", [rows, slice(None)], data.shape, [dest, slice(None)], out.shape
+        )
+        read([item], out, (gap, limit))
+        np.testing.assert_array_equal(out[dest], data[rows])
+        assert sorted(lengths) == ([36] if sharded else []) + expected

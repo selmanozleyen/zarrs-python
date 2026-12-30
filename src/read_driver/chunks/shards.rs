@@ -46,7 +46,7 @@ impl Group {
         let mut planned = None;
         let whole = if !session.source.supports_get_partial() {
             true
-        } else if local {
+        } else if local || (raw && !selection.slices_only()) {
             false
         } else if let Some(whole) = selection.single_slice_covers_shard() {
             whole
@@ -120,7 +120,7 @@ impl Group {
                 missing.push(unit);
                 continue;
             };
-            if raw && whole_block.is_none() && (local || unit.slices_only()) {
+            if raw && whole_block.is_none() {
                 if direct
                     && unit.should_split_slice_at_gaps(
                         self.reader.effective_raw_gap(session.coalescing.0),
@@ -267,7 +267,11 @@ impl Group {
         if raw && matches!(session.source, ReadSource::Async(..)) {
             wide.extend(present.extract_if(.., |(_, dest)| dest.should_split_slice_at_gaps(gap)));
         }
-        let mut reads = coalesce_byte_ranges(present, gap, limit, partial);
+        let mut reads = if raw && present.iter().any(|(_, d)| !d.slices_only()) {
+            coalesce_indexed(present, gap, limit, partial)
+        } else {
+            coalesce_byte_ranges(present, gap, limit, partial)
+        };
         // A direct read needs no per-range handoff to a decoder. When the
         // request fits the budget, dispatch the independent reads together.
         if raw
@@ -395,7 +399,68 @@ fn coalesce_byte_ranges<S>(
     partial: Option<(u64, u64)>,
 ) -> Vec<Read<S>> {
     parts.sort_by_key(|(r, _)| r.start);
-    let mut reads = Vec::<Read<S>>::new();
+    coalesce_ordered(parts, gap, limit, partial, |_, read, r, part| {
+        read.parts.push((r, part));
+    })
+}
+
+// Merge all source runs in file order. Even runs in different inner chunks
+// compete for the same merge budget. Keep one mapping per projection per read.
+fn coalesce_indexed(
+    present: Vec<(Range<u64>, Destination<'_>)>,
+    gap: u64,
+    limit: u64,
+    partial: Option<(u64, u64)>,
+) -> Vec<Read<Destination<'_>>> {
+    use super::projections::RowWindow;
+    use itertools::Itertools;
+    let single =
+        (present.len() == 1).then_some((partial.map_or(gap, |(_, raw)| raw.min(gap)), limit));
+    let sources = present.iter().enumerate().map(|(i, (range, d))| {
+        d.raw_runs(range.end - range.start, single).map(move |w| {
+            (
+                range.start + w.bytes.start..range.start + w.bytes.end,
+                (i, w),
+            )
+        })
+    });
+    let pieces = sources.kmerge_by(|a, b| (a.0.start, a.1.0) < (b.0.start, b.1.0));
+    let mut plans: Vec<Vec<(usize, RowWindow)>> = (0..present.len()).map(|_| Vec::new()).collect();
+    let mut reads = coalesce_ordered(pieces, gap, limit, partial, |id, _, _, (i, w)| {
+        if let Some((last, prev)) = plans[i].last_mut()
+            && *last == id
+        {
+            prev.bytes.end = w.bytes.end;
+            if let (Some(a), Some(b)) = (&mut prev.positions, w.positions) {
+                a.start = a.start.min(b.start);
+                a.end = a.end.max(b.end);
+            }
+        } else {
+            plans[i].push((id, w));
+        }
+    });
+    for ((range, dest), plan) in present.into_iter().zip(plans) {
+        if let [(id, _)] = plan.as_slice() {
+            reads[*id].parts.push((range, dest));
+        } else {
+            for (dest, (id, w)) in dest.split_raw_rows(&plan).zip(plan) {
+                reads[id]
+                    .parts
+                    .push((range.start + w.bytes.start..range.start + w.bytes.end, dest));
+            }
+        }
+    }
+    reads
+}
+
+fn coalesce_ordered<S, T>(
+    parts: impl IntoIterator<Item = (Range<u64>, S)>,
+    gap: u64,
+    limit: u64,
+    partial: Option<(u64, u64)>,
+    mut add: impl FnMut(usize, &mut Read<T>, Range<u64>, S),
+) -> Vec<Read<T>> {
+    let mut reads = Vec::<Read<T>>::new();
     // A contained window does not change the right boundary of a merged read.
     let mut tail_partial = false;
     for (range, part) in parts {
@@ -413,14 +478,14 @@ fn coalesce_byte_ranges<S>(
                 last.range.end = range.end;
                 tail_partial = is_partial;
             }
-            last.parts.push((range, part));
         } else {
             tail_partial = is_partial;
             reads.push(Read {
                 range: range.clone(),
-                parts: vec![(range, part)],
+                parts: Vec::new(),
             });
         }
+        add(reads.len() - 1, reads.last_mut().unwrap(), range, part);
     }
     reads
 }

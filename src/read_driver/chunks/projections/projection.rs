@@ -1,6 +1,6 @@
 //! A slice or one shared integer vector per projection. Keep source and output
 //! regions paired while splitting at inner chunk boundaries.
-use super::{Output, Result};
+use super::{Output, Result, RowWindow};
 use crate::chunk_item::Indexed;
 use itertools::{Either, Itertools};
 use std::sync::Arc;
@@ -127,6 +127,148 @@ impl Projection {
             cut(&self.source, source),
             cut(&self.output, self.output.start()[axis] + position),
         )
+    }
+
+    // raw_read_window has already clipped the projection to its inner chunk.
+    // A row must be contiguous and all leading coordinates fixed.
+    fn row_stride(&self, size: usize) -> Option<u64> {
+        let axis = self.indexed.as_ref()?.0.axis;
+        if self.inner.shape()[..axis].iter().any(|&n| n != 1)
+            || (axis + 1..self.source.shape().len()).any(|d| {
+                self.source.start()[d] > self.inner.start()[d]
+                    || self.source.start()[d] + self.source.shape()[d]
+                        < self.inner.start()[d] + self.inner.shape()[d]
+            })
+        {
+            return None;
+        }
+        Some(self.inner.shape()[axis + 1..].iter().product::<u64>() * size as u64)
+    }
+
+    pub(super) fn raw_runs(
+        &self,
+        len: u64,
+        size: usize,
+        single: Option<(u64, u64)>,
+    ) -> Box<dyn Iterator<Item = RowWindow> + '_> {
+        let Some(stride) = self.row_stride(size) else {
+            return Box::new(std::iter::once(RowWindow {
+                bytes: 0..len,
+                positions: None,
+            }));
+        };
+        let (index, rows) = self.indexed.as_ref().unwrap();
+        let origin = self.inner.start()[index.axis];
+        if let OrthogonalIndex::Range(r) = rows {
+            let input = &index.indices[row_position(r.start)..row_position(r.end)];
+            // A walk visiting every requested row must cross every hole.
+            // This proof is local to a single projection with the full cap.
+            if let Some((gap, limit)) = single
+                && len <= limit
+                && input
+                    .windows(2)
+                    .all(|p| p[0].abs_diff(p[1]).saturating_sub(1) <= gap / stride)
+            {
+                return Box::new(std::iter::once(RowWindow {
+                    bytes: 0..len,
+                    positions: None,
+                }));
+            }
+            let reverse = input[0] > input[input.len() - 1];
+            if input.is_sorted_by(|a, b| if reverse { a >= b } else { a <= b }) {
+                let runs = input.chunk_by(|a, b| a.abs_diff(*b) <= 1);
+                let mut pos = if reverse { r.end } else { r.start };
+                let ordered = if reverse {
+                    Either::Left(runs.rev())
+                } else {
+                    Either::Right(runs)
+                };
+                return Box::new(ordered.map(move |run| {
+                    let first = run[0];
+                    let last = run[run.len() - 1];
+                    let start = pos;
+                    if reverse {
+                        pos -= run.len() as u64;
+                    } else {
+                        pos += run.len() as u64;
+                    }
+                    RowWindow {
+                        bytes: (first.min(last) - origin) * stride
+                            ..(first.max(last) - origin + 1) * stride,
+                        positions: Some(start.min(pos)..start.max(pos)),
+                    }
+                }));
+            }
+        }
+        let values = Self::row_positions(rows).map(move |p| index.indices[p] - origin);
+        // The occupancy bitmap never costs more than sorting a copy.
+        let words = (self.inner.shape()[index.axis] - 1) / 64 + 1;
+        let ordered = if words <= values.len() as u64 {
+            let mut bits = vec![0u64; row_position(words)];
+            for v in values {
+                bits[row_position(v / 64)] |= 1 << (v % 64);
+            }
+            Either::Left(bits.into_iter().enumerate().flat_map(|(i, mut word)| {
+                std::iter::from_fn(move || {
+                    if word == 0 {
+                        return None;
+                    }
+                    let bit = word.trailing_zeros();
+                    word &= word - 1;
+                    Some(i as u64 * 64 + u64::from(bit))
+                })
+            }))
+        } else {
+            let mut sorted = values.collect::<Vec<_>>();
+            sorted.sort_unstable();
+            Either::Right(sorted.into_iter())
+        };
+        // Repeated coordinates and neighbours form one indivisible run.
+        let mut values = ordered.peekable();
+        Box::new(std::iter::from_fn(move || {
+            let first = values.next()?;
+            let mut last = first;
+            while let Some(value) = values.next_if(|&v| v - last <= 1) {
+                last = value;
+            }
+            Some(RowWindow {
+                bytes: first * stride..(last + 1) * stride,
+                positions: None,
+            })
+        }))
+    }
+
+    // Only partition a mapping when it spans more than one physical read.
+    pub(super) fn split_raw_rows(&self, size: usize, plan: &[(usize, RowWindow)]) -> Vec<Self> {
+        let (index, rows) = self.indexed.as_ref().unwrap();
+        let stride = self.row_stride(size).unwrap();
+        let origin = self.inner.start()[index.axis];
+        let mut groups = Vec::new();
+        if plan[0].1.positions.is_none() {
+            groups.resize_with(plan.len(), Vec::new);
+            for p in Self::row_positions(rows) {
+                let offset = (index.indices[p] - origin) * stride;
+                groups[plan.partition_point(|(_, w)| w.bytes.end <= offset)].push(p as u64);
+            }
+        }
+        let mut groups = groups.into_iter();
+        let mut bounds = self.inner.to_ranges();
+        plan.iter()
+            .map(|(_, window)| {
+                let positions = match &window.positions {
+                    Some(range) => OrthogonalIndex::Range(range.clone()),
+                    None => OrthogonalIndex::Indices(groups.next().unwrap().into()),
+                };
+                bounds[index.axis] =
+                    origin + window.bytes.start / stride..origin + window.bytes.end / stride;
+                Self {
+                    inner: ArraySubset::new_with_ranges(&bounds),
+                    indexed: Some((Arc::clone(index), positions)),
+                    source: self.source.clone(),
+                    output: self.output.clone(),
+                }
+            })
+            .collect()
     }
 
     // Decide how to represent the selection before coalescing physical reads.

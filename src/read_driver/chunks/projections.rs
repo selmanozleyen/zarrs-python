@@ -10,6 +10,14 @@ use zarrs::storage::StoreKey;
 
 mod projection;
 use projection::Projection;
+use std::ops::Range;
+
+// Offsets relative to the projection's bounding window. Monotone input
+// also gives one interval of original vector positions, in either direction.
+pub(super) struct RowWindow {
+    pub bytes: Range<u64>,
+    pub positions: Option<Range<u64>>,
+}
 
 // Check the entire output partition before splitting it into worker jobs.
 fn validate_output_partition(
@@ -240,9 +248,27 @@ impl<'env> Destination<'env> {
     pub(super) fn slices_only(&self) -> bool {
         self.parts.iter().all(Projection::is_slice)
     }
-    fn separate_windows(&self) -> bool {
-        self.parts.len() > 1 && self.slices_only()
+    pub(super) fn raw_runs(
+        &self,
+        len: u64,
+        single: Option<(u64, u64)>,
+    ) -> impl Iterator<Item = RowWindow> + '_ {
+        self.parts[0].raw_runs(len, self.out.size, single)
     }
+
+    pub(super) fn split_raw_rows(
+        self,
+        plan: &[(usize, RowWindow)],
+    ) -> impl Iterator<Item = Self> + use<'env> {
+        self.parts[0]
+            .split_raw_rows(self.out.size, plan)
+            .into_iter()
+            .map(move |part| Self {
+                out: self.out,
+                parts: vec![part],
+            })
+    }
+
     pub(super) fn split_sparse_indices(&mut self, inner: &ChunkShape, min_avg_gap: u64) {
         if let [part] = self.parts.as_slice()
             && let Some(parts) =
@@ -339,12 +365,12 @@ impl<'env> Destination<'env> {
         }
     }
 
-    // A raw slice can have its own range. Indexed destinations share a single window.
+    // Keep each projection separate until physical coalescing.
     pub(super) fn raw_read_windows(
         self,
     ) -> impl ExactSizeIterator<Item = Result<(std::ops::Range<u64>, Self)>> {
         use itertools::Either;
-        let windows = if self.separate_windows() {
+        let windows = if self.parts.len() > 1 {
             Either::Left(self.parts.into_iter().map(move |part| Self {
                 out: self.out,
                 parts: vec![part],
