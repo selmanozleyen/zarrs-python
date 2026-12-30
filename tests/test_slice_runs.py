@@ -36,7 +36,9 @@ def test_raw_slice_batch(tmp_path, sharded):
                 )
                 for x, y in zip(starts, (0, 8), strict=True)
             ]
-            assert a._async_array.codec_pipeline.impl.try_read_slices(items, output)
+            assert a._async_array.codec_pipeline.impl.try_read_slices(
+                items, output.reshape(-1).view(np.uint8)
+            )
             expected = np.concatenate([data[x : x + 8] for x in starts])
             np.testing.assert_array_equal(output, expected)
 
@@ -98,6 +100,26 @@ def test_missing_chunk_declines_before_writing(tmp_path):
         for i in range(2)
     ]
     out = np.full(8, 99, dtype=np.int32)
-    assert not a._async_array.codec_pipeline.impl.try_read_slices(items, out)
+    assert not a._async_array.codec_pipeline.impl.try_read_slices(
+        items, out.view(np.uint8)
+    )
     np.testing.assert_array_equal(out, 99)
     np.testing.assert_array_equal(a[:], [0, 1, 2, 3, -1, -1, -1, -1])
+
+
+def test_output_borrow_and_overlap(tmp_path):
+    data = np.arange(8, dtype=np.uint8)
+    a = zarr.create_array(tmp_path / "overlap", data=data, compressors=None)
+    read = a._async_array.codec_pipeline.impl.try_read_slices
+    key = a.metadata.encode_chunk_key((0,))
+    items = [
+        ChunkItem(key, [slice(i, i + 4)], (8,), [slice(1, 5)], (8,))
+        for i in (0, 4)
+    ]
+    out = np.full(8, 99, dtype=np.uint8)
+    assert not read(items, out)
+    np.testing.assert_array_equal(out, 99)
+    out.flags.writeable = False
+    with pytest.raises(ValueError, match="not writeable"):
+        read(items[:1], out)
+    np.testing.assert_array_equal(out, 99)

@@ -35,7 +35,7 @@ class CodecPipelineImpl:
     def try_read_slices(
         self,
         chunk_descriptions: typing.Sequence[ChunkItem],
-        value: numpy.typing.NDArray[typing.Any],
+        value: numpy.typing.NDArray[numpy.uint8],
     ) -> builtins.bool: ...
     def store_chunks_with_indices(
         self,

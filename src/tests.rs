@@ -1,15 +1,13 @@
 use pyo3::ffi::c_str;
 
-use numpy::PyUntypedArray;
+use numpy::{PyArray1, PyArrayMethods};
 use pyo3::prelude::*;
 
-use crate::CodecPipelineImpl;
-
 #[test]
-fn test_nparray_to_unsafe_cell_slice_empty() -> PyResult<()> {
+fn test_empty_output_view() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
-        let arr: Bound<'_, PyUntypedArray> = PyModule::from_code(
+        let arr: Bound<'_, PyArray1<u8>> = PyModule::from_code(
             py,
             c_str!(
                 "def empty_array():
@@ -23,7 +21,8 @@ fn test_nparray_to_unsafe_cell_slice_empty() -> PyResult<()> {
         .call0()?
         .extract()?;
 
-        let slice = CodecPipelineImpl::nparray_to_unsafe_cell_slice(&arr)?;
+        let mut view = arr.try_readwrite().unwrap();
+        let slice = view.as_slice_mut().unwrap();
         assert!(slice.is_empty());
         Ok(())
     })

@@ -9,14 +9,14 @@ use std::sync::Arc;
 use chunk_item::ChunkItem;
 use itertools::Itertools;
 use numpy::npyffi::PyArrayObject;
-use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_stub_gen::define_stub_info_gatherer;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use rayon_iter_concurrent_limit::iter_concurrent_limit;
-use unsafe_cell_slice::UnsafeCellSlice;
+
 use utils::is_whole_chunk;
 use zarrs::array::{
     ArrayBytes, ArrayMetadata, ArrayToBytesCodecTraits, CodecChain, CodecOptions, DataType,
@@ -203,25 +203,6 @@ impl CodecPipelineImpl {
         };
         Ok(slice)
     }
-
-    fn nparray_to_unsafe_cell_slice<'a>(
-        value: &'a Bound<'_, PyUntypedArray>,
-    ) -> Result<UnsafeCellSlice<'a, u8>, PyErr> {
-        if !value.is_c_contiguous() {
-            return Err(PyErr::new::<PyValueError, _>(
-                "input array must be a C contiguous array".to_string(),
-            ));
-        }
-        let array_object: &PyArrayObject = Self::py_untyped_array_to_array_object(value);
-        let array_data = array_object.data.cast::<u8>();
-        let array_len = value.len() * value.dtype().itemsize();
-        let output = unsafe {
-            // SAFETY: array_data is a valid pointer to a u8 array of length array_len
-            debug_assert!(!array_data.is_null());
-            std::slice::from_raw_parts_mut(array_data, array_len)
-        };
-        Ok(UnsafeCellSlice::new(output))
-    }
 }
 
 #[gen_stub_pymethods]
@@ -319,7 +300,7 @@ impl CodecPipelineImpl {
         &self,
         py: Python,
         mut chunk_descriptions: Vec<ChunkItem>,
-        value: &Bound<'_, PyUntypedArray>,
+        value: &Bound<'_, PyArray1<u8>>,
     ) -> PyResult<bool> {
         let Some(store) = &self.filesystem else {
             return Ok(false);
@@ -333,7 +314,8 @@ impl CodecPipelineImpl {
         else {
             return Ok(true);
         };
-        let output = Self::nparray_to_unsafe_cell_slice(value)?;
+        let mut view = value.try_readwrite().map_py_err::<PyValueError>()?;
+        let output = view.as_slice_mut().map_py_err::<PyValueError>()?;
         py.detach(move || {
             // Only sharded reads need a decoder, to look up inner byte offsets.
             let mut shards = HashMap::new();
@@ -361,15 +343,11 @@ impl CodecPipelineImpl {
                 .collect::<PyResult<Vec<_>>>()?;
                 shards.extend(entries);
             }
-            let Some(reads) =
-                self.plan_slices(store, &mut chunk_descriptions, &shards, output.len())
+            let Some(reads) = self.plan_slices(store, &mut chunk_descriptions, &shards, output)
             else {
                 return Ok(false);
             };
-            let output = UnsafeCellSlice::<std::mem::MaybeUninit<u8>>::from(output);
-            iter_concurrent_limit!(limit, reads, try_for_each, |read: slice_runs::SliceRead| {
-                read.execute(output)
-            })?;
+            iter_concurrent_limit!(limit, reads, try_for_each, slice_runs::SliceRead::execute)?;
             Ok(true)
         })
     }

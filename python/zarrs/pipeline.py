@@ -200,10 +200,14 @@ class ZarrsCodecPipeline(CodecPipeline):
             chunks_desc = make_chunk_info_for_rust_with_indices(
                 batch_info, drop_axes, out.shape
             )
+            array = out.as_ndarray_like()
+            if type(array) is not np.ndarray or not array.flags.c_contiguous:
+                raise UnsupportedBufferError()
+            # C order makes this a view, including for a zero-dimensional output.
             if not await asyncio.to_thread(
                 self.impl.try_read_slices,
                 chunks_desc.chunk_info_with_indices,
-                out.as_ndarray_like(),
+                array.reshape(-1).view(np.uint8),
             ):
                 raise UnsupportedReadError("Batch requires the Python reader")
         except (
