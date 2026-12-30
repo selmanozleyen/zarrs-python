@@ -1,6 +1,7 @@
 //! Plan local shard payloads from the index, including on the first read.
 //! Remote stores can serve a fully covered shard in a single request.
 use super::super::{ReadBlock, ReadSource, run_on_worker};
+use super::projections::RowWindow;
 use super::{ChunkReader, ChunkShape, ComputeResources, Destination, ReadSession, Result, WHOLE};
 use futures::{TryStreamExt, stream};
 use rayon::prelude::*;
@@ -267,11 +268,7 @@ impl Group {
         if raw && matches!(session.source, ReadSource::Async(..)) {
             wide.extend(present.extract_if(.., |(_, dest)| dest.should_split_slice_at_gaps(gap)));
         }
-        let mut reads = if raw && present.iter().any(|(_, d)| !d.slices_only()) {
-            coalesce_indexed(present, gap, limit, partial)
-        } else {
-            coalesce_byte_ranges(present, gap, limit, partial)
-        };
+        let reads = plan_reads(present, raw, gap, limit, partial);
         // A direct read needs no per-range handoff to a decoder. When the
         // request fits the budget, dispatch the independent reads together.
         if raw
@@ -281,10 +278,13 @@ impl Group {
             })
             && bytes <= session.driver.ahead
             && reads.iter().all(|read| {
-                read.parts.iter().all(|(_, d)| d.contiguous_slice())
+                read.parts
+                    .iter()
+                    .all(|(_, d)| matches!(d, Mapping::Whole(dest) if dest.contiguous_slice()))
                     && read.parts.windows(2).all(|p| p[0].0.end <= p[1].0.start)
             })
         {
+            let mut reads: Vec<_> = reads.into_iter().map(Read::resolve).collect();
             let reads_per_group = reads.len().div_ceil(session.driver.readers).max(1);
             let permit = session.budget.reserve_bytes(bytes).await;
             return run_on_worker(scope, move || {
@@ -312,7 +312,7 @@ impl Group {
             })
             .await;
         }
-        let reads = interleave_reads(reads, session.driver.readers);
+        let reads = interleave_reads(reads, session.driver.readers).map(Read::resolve);
         let split = wide.into_iter().flat_map(|(window, dest)| {
             dest.split_slice_windows(gap).map(move |part| {
                 let (local, dest) = part?;
@@ -392,6 +392,117 @@ struct Read<S> {
     range: Range<u64>,
     parts: Vec<(Range<u64>, S)>,
 }
+// Keep the full projection once. Only active reads need clipped array subsets.
+enum Mapping<'env> {
+    Whole(Destination<'env>),
+    Rows(Arc<Destination<'env>>, RowWindow, Option<Vec<u64>>),
+}
+
+impl<'env> Read<Mapping<'env>> {
+    fn resolve(self) -> Read<Destination<'env>> {
+        Read {
+            range: self.range,
+            parts: self
+                .parts
+                .into_iter()
+                .map(|(range, part)| {
+                    let dest = match part {
+                        Mapping::Whole(dest) => dest,
+                        Mapping::Rows(source, window, scattered) => {
+                            source.select_rows(window, scattered)
+                        }
+                    };
+                    (range, dest)
+                })
+                .collect(),
+        }
+    }
+}
+
+// Slices and encoded chunks each supply one run. Only raw row vectors can
+// supply multiple runs, which must compete in the same file order.
+fn source_runs<'a>(
+    present: &'a mut [(Range<u64>, Destination<'_>)],
+    raw: bool,
+    single: Option<(u64, u64)>,
+) -> impl Iterator<Item = (Range<u64>, (usize, Option<RowWindow>))> + 'a {
+    use itertools::{Either, Itertools};
+    if !raw || present.iter().all(|(_, d)| d.slices_only()) {
+        present.sort_by_key(|(r, _)| r.start);
+        return Either::Left(
+            present
+                .iter()
+                .enumerate()
+                .map(|(i, (r, _))| (r.clone(), (i, None))),
+        );
+    }
+    let streams = present.iter().enumerate().map(|(i, (range, d))| {
+        d.raw_runs(range.end - range.start, single).map(move |w| {
+            let bytes = range.start + w.bytes.start..range.start + w.bytes.end;
+            let split = bytes != *range;
+            (bytes, (i, split.then_some(w)))
+        })
+    });
+    Either::Right(streams.kmerge_by(|a, b| (a.0.start, a.1.0) < (b.0.start, b.1.0)))
+}
+
+fn plan_reads(
+    mut present: Vec<(Range<u64>, Destination<'_>)>,
+    raw: bool,
+    gap: u64,
+    limit: u64,
+    partial: Option<(u64, u64)>,
+) -> Vec<Read<Mapping<'_>>> {
+    enum Plan {
+        Whole(usize),
+        Rows(Vec<(usize, RowWindow)>),
+    }
+    let single =
+        (present.len() == 1).then_some((partial.map_or(gap, |(_, raw)| raw.min(gap)), limit));
+    let mut plans: Vec<_> = (0..present.len()).map(|_| Plan::Rows(Vec::new())).collect();
+    let runs = source_runs(&mut present, raw, single);
+    let mut reads = coalesce_ordered(runs, gap, limit, partial, |id, _, _, (i, window)| {
+        let Some(w) = window else {
+            plans[i] = Plan::Whole(id);
+            return;
+        };
+        let Plan::Rows(windows) = &mut plans[i] else {
+            unreachable!()
+        };
+        if let Some((last, prev)) = windows.last_mut()
+            && *last == id
+        {
+            prev.bytes.end = w.bytes.end;
+            if let (Some(a), Some(b)) = (&mut prev.positions, w.positions) {
+                a.start = a.start.min(b.start);
+                a.end = a.end.max(b.end);
+            }
+        } else {
+            windows.push((id, w));
+        }
+    });
+    for ((range, dest), plan) in present.into_iter().zip(plans) {
+        match plan {
+            Plan::Whole(id) => reads[id].parts.push((range, Mapping::Whole(dest))),
+            Plan::Rows(plan) if plan.len() == 1 => {
+                reads[plan[0].0].parts.push((range, Mapping::Whole(dest)));
+            }
+            Plan::Rows(plan) => {
+                let mut groups = dest.group_positions(&plan).into_iter();
+                let source = Arc::new(dest);
+                for (id, w) in plan {
+                    let bytes = range.start + w.bytes.start..range.start + w.bytes.end;
+                    reads[id]
+                        .parts
+                        .push((bytes, Mapping::Rows(Arc::clone(&source), w, groups.next())));
+                }
+            }
+        }
+    }
+    reads
+}
+
+#[cfg(test)]
 fn coalesce_byte_ranges<S>(
     mut parts: Vec<(Range<u64>, S)>,
     gap: u64,
@@ -402,55 +513,6 @@ fn coalesce_byte_ranges<S>(
     coalesce_ordered(parts, gap, limit, partial, |_, read, r, part| {
         read.parts.push((r, part));
     })
-}
-
-// Merge all source runs in file order. Even runs in different inner chunks
-// compete for the same merge budget. Keep one mapping per projection per read.
-fn coalesce_indexed(
-    present: Vec<(Range<u64>, Destination<'_>)>,
-    gap: u64,
-    limit: u64,
-    partial: Option<(u64, u64)>,
-) -> Vec<Read<Destination<'_>>> {
-    use super::projections::RowWindow;
-    use itertools::Itertools;
-    let single =
-        (present.len() == 1).then_some((partial.map_or(gap, |(_, raw)| raw.min(gap)), limit));
-    let sources = present.iter().enumerate().map(|(i, (range, d))| {
-        d.raw_runs(range.end - range.start, single).map(move |w| {
-            (
-                range.start + w.bytes.start..range.start + w.bytes.end,
-                (i, w),
-            )
-        })
-    });
-    let pieces = sources.kmerge_by(|a, b| (a.0.start, a.1.0) < (b.0.start, b.1.0));
-    let mut plans: Vec<Vec<(usize, RowWindow)>> = (0..present.len()).map(|_| Vec::new()).collect();
-    let mut reads = coalesce_ordered(pieces, gap, limit, partial, |id, _, _, (i, w)| {
-        if let Some((last, prev)) = plans[i].last_mut()
-            && *last == id
-        {
-            prev.bytes.end = w.bytes.end;
-            if let (Some(a), Some(b)) = (&mut prev.positions, w.positions) {
-                a.start = a.start.min(b.start);
-                a.end = a.end.max(b.end);
-            }
-        } else {
-            plans[i].push((id, w));
-        }
-    });
-    for ((range, dest), plan) in present.into_iter().zip(plans) {
-        if let [(id, _)] = plan.as_slice() {
-            reads[*id].parts.push((range, dest));
-        } else {
-            for (dest, (id, w)) in dest.split_raw_rows(&plan).zip(plan) {
-                reads[id]
-                    .parts
-                    .push((range.start + w.bytes.start..range.start + w.bytes.end, dest));
-            }
-        }
-    }
-    reads
 }
 
 fn coalesce_ordered<S, T>(

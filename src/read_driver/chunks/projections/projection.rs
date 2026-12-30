@@ -238,37 +238,44 @@ impl Projection {
         }))
     }
 
-    // Only partition a mapping when it spans more than one physical read.
-    pub(super) fn split_raw_rows(&self, size: usize, plan: &[(usize, RowWindow)]) -> Vec<Self> {
+    pub(super) fn group_positions(
+        &self,
+        size: usize,
+        plan: &[(usize, RowWindow)],
+    ) -> Vec<Vec<u64>> {
         let (index, rows) = self.indexed.as_ref().unwrap();
         let stride = self.row_stride(size).unwrap();
         let origin = self.inner.start()[index.axis];
-        let mut groups = Vec::new();
-        if plan[0].1.positions.is_none() {
-            groups.resize_with(plan.len(), Vec::new);
-            for p in Self::row_positions(rows) {
-                let offset = (index.indices[p] - origin) * stride;
-                groups[plan.partition_point(|(_, w)| w.bytes.end <= offset)].push(p as u64);
-            }
+        let mut groups = vec![Vec::new(); plan.len()];
+        for p in Self::row_positions(rows) {
+            let offset = (index.indices[p] - origin) * stride;
+            groups[plan.partition_point(|(_, w)| w.bytes.end <= offset)].push(p as u64);
         }
-        let mut groups = groups.into_iter();
+        groups
+    }
+
+    pub(super) fn select_rows(
+        &self,
+        size: usize,
+        window: RowWindow,
+        scattered: Option<Vec<u64>>,
+    ) -> Self {
+        let (index, _) = self.indexed.as_ref().unwrap();
+        let stride = self.row_stride(size).unwrap();
+        let origin = self.inner.start()[index.axis];
+        let positions = match window.positions {
+            Some(range) => OrthogonalIndex::Range(range),
+            None => OrthogonalIndex::Indices(scattered.unwrap().into()),
+        };
         let mut bounds = self.inner.to_ranges();
-        plan.iter()
-            .map(|(_, window)| {
-                let positions = match &window.positions {
-                    Some(range) => OrthogonalIndex::Range(range.clone()),
-                    None => OrthogonalIndex::Indices(groups.next().unwrap().into()),
-                };
-                bounds[index.axis] =
-                    origin + window.bytes.start / stride..origin + window.bytes.end / stride;
-                Self {
-                    inner: ArraySubset::new_with_ranges(&bounds),
-                    indexed: Some((Arc::clone(index), positions)),
-                    source: self.source.clone(),
-                    output: self.output.clone(),
-                }
-            })
-            .collect()
+        bounds[index.axis] =
+            origin + window.bytes.start / stride..origin + window.bytes.end / stride;
+        Self {
+            inner: ArraySubset::new_with_ranges(&bounds),
+            indexed: Some((Arc::clone(index), positions)),
+            source: self.source.clone(),
+            output: self.output.clone(),
+        }
     }
 
     // Decide how to represent the selection before coalescing physical reads.

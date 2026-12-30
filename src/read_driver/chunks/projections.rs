@@ -199,7 +199,7 @@ impl ChunkReader {
         self.read_chunks(session, requests).await
     }
 }
-impl<'env> Destination<'env> {
+impl Destination<'_> {
     pub(super) fn single_slice_covers_shard(&self) -> Option<bool> {
         match self.parts.as_slice() {
             [part] if part.is_slice() => Some(part.is_whole_slice()),
@@ -256,17 +256,18 @@ impl<'env> Destination<'env> {
         self.parts[0].raw_runs(len, self.out.size, single)
     }
 
-    pub(super) fn split_raw_rows(
-        self,
-        plan: &[(usize, RowWindow)],
-    ) -> impl Iterator<Item = Self> + use<'env> {
-        self.parts[0]
-            .split_raw_rows(self.out.size, plan)
-            .into_iter()
-            .map(move |part| Self {
-                out: self.out,
-                parts: vec![part],
-            })
+    pub(super) fn group_positions(&self, plan: &[(usize, RowWindow)]) -> Vec<Vec<u64>> {
+        if plan[0].1.positions.is_some() {
+            return Vec::new();
+        }
+        self.parts[0].group_positions(self.out.size, plan)
+    }
+
+    pub(super) fn select_rows(&self, window: RowWindow, scattered: Option<Vec<u64>>) -> Self {
+        Self {
+            out: self.out,
+            parts: vec![self.parts[0].select_rows(self.out.size, window, scattered)],
+        }
     }
 
     pub(super) fn split_sparse_indices(&mut self, inner: &ChunkShape, min_avg_gap: u64) {

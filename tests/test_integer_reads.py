@@ -536,3 +536,27 @@ def test_output_view_must_alias_original(tmp_path):
     with pytest.raises(ValueError, match="share the contiguous output"):
         a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index([item], out)
     assert (out == -1).all()
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_mixed_slice_and_scattered_rows_across_reads(tmp_path, sharded):
+    from zarrs._internal import ChunkItem
+
+    data = np.arange(32 * 8, dtype=np.int32).reshape(32, 8)
+    a = zarr.create_array(
+        tmp_path,
+        data=data,
+        chunks=(8, 8) if sharded else data.shape,
+        shards=data.shape if sharded else None,
+        compressors=None,
+    )
+    rows = np.array([14, 2, 14, 8, 30, 0])
+    positions = np.array([8, 7, 0, 5, 6, 1])
+    out = np.empty((9, 8), dtype=data.dtype)
+    items = [
+        ChunkItem("c/0/0", [src, slice(None)], data.shape, [dst, slice(None)], out.shape)
+        for src, dst in [(rows, positions), (slice(7, 10), slice(2, 5))]
+    ]
+    a._async_array.codec_pipeline.impl.retrieve_chunks_and_apply_index(items, out, (0, 64))
+    np.testing.assert_array_equal(out[positions], data[rows])
+    np.testing.assert_array_equal(out[2:5], data[7:10])
