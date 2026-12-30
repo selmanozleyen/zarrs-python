@@ -68,7 +68,7 @@ impl ChunkReader {
         session: ReadSession<'_, 'env>,
         key: StoreKey,
         shape: ChunkShape,
-        mut selection: Destination<'env>,
+        selection: Destination<'env>,
         compute: ComputeResources,
     ) -> Result<()> {
         // A variable-size edge shard must use the general codec.
@@ -115,11 +115,6 @@ impl ChunkReader {
         }
         // An unsharded raw chunk is read like a shard with a single inner chunk.
         let parts = if partial {
-            if matches!(session.source, super::ReadSource::Sync(..))
-                && !group.reads_slice_runs(session, &selection)
-            {
-                selection.partition_slice_across_readers(session.driver.readers);
-            }
             selection.raw_reads(group.row_merging(session))?
         } else {
             vec![(0..len as u64, RawRead::Gather(selection))]

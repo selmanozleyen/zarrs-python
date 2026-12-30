@@ -106,7 +106,7 @@ The scratch limit applies across all decode workers, regardless of `decode_worke
 
 For example, with 4 KiB rows, `a.oindex[[2, 3, 18, 19], :]` skips 14 rows (56 KiB) between two runs. The default 32 KiB gap limit produces two reads. A 64 KiB limit produces one. The order of the indices does not matter. Rows are only described separately if that takes less memory than the bytes they skip. Compressed chunks are always read whole.
 
-When the array permits a 56 KiB gap and the combined span fits, a 16 KiB partial limit keeps those reads separate and a 64 KiB partial limit combines them. An array gap limit of zero keeps them separate in either case. The reader count does not change either limit. It can still affect the initial windows of a noncontiguous unsharded slice.
+When the array permits a 56 KiB gap and the combined span fits, a 16 KiB partial limit keeps those reads separate and a 64 KiB partial limit combines them. An array gap limit of zero keeps them separate in either case. The reader count does not change either limit.
 
 Local file reads use the smaller of the array's `sharding_coalesce_max_bytes` and the pipeline's `local_max_coalesced_bytes`. With two adjacent 8 MiB chunks, the default 1 MiB local limit keeps both reads independent. A single range can exceed either limit. To let the array alone decide the maximum merged size, configure the pipeline before opening the array.
 

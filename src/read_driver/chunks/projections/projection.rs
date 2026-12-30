@@ -18,6 +18,16 @@ pub(in crate::read_driver::chunks) struct Run {
     pub(super) len: u64,
 }
 
+impl Run {
+    pub(super) fn rows(self) -> impl Iterator<Item = Self> {
+        (0..self.len).map(move |i| Self {
+            source: self.source + i,
+            output: self.output + i,
+            len: 1,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Axis {
     One(Run),
@@ -312,9 +322,6 @@ impl Projection {
         let Axis::Many(rows) = &self.axes[axis] else {
             return None;
         };
-        if self.shape()[axis + 1..] != inner.shape()[axis + 1..] {
-            return None;
-        }
         let bounds = rows.bounds();
         // Repeated rows can only make the gaps look smaller than they are.
         let skipped = (bounds.end - bounds.start).checked_sub(rows.len())?;
@@ -337,6 +344,17 @@ impl Projection {
         Some((axis, runs))
     }
 
+    /// The bytes between consecutive rows of this axis that a slice on the
+    /// other axes leaves out.
+    pub(super) fn row_gap(&self, axis: usize, inner: &ArraySubset, size: usize) -> u64 {
+        let dims = &inner.shape()[axis + 1..];
+        let mut span = 1;
+        for (&n, &width) in self.shape()[axis + 1..].iter().zip(dims) {
+            span = (span - 1) * width + n;
+        }
+        (dims.iter().product::<u64>() - span) * size as u64
+    }
+
     // Work outwards in C order. Once a gap exceeds the limit, all outer
     // transitions are at least as large. Keep the smaller inner gaps together.
     pub(super) fn gap_split_axis(
@@ -357,32 +375,40 @@ impl Projection {
         None
     }
 
-    pub(super) fn partition_across_readers(
-        &self,
+    /// Cut a slice where merging its rows would exceed `limit` bytes. Bytes
+    /// that are contiguous in the chunk stay together.
+    pub(super) fn split_at_limit(
+        self,
         inner: &ArraySubset,
-        readers: usize,
-    ) -> Option<Vec<Self>> {
-        if !self.is_slice() || readers == 1 {
-            return None;
-        }
+        size: usize,
+        limit: u64,
+        parts: &mut Vec<Self>,
+    ) {
         let shape = self.shape();
-        let axis = shape.iter().position(|&n| n > 1)?;
-        if shape[axis + 1..] == inner.shape()[axis + 1..] {
-            return None;
-        }
-        let Axis::One(run) = self.axes[axis] else {
-            return None;
+        let Some(axis) = shape.iter().position(|&n| n > 1) else {
+            return parts.push(self);
         };
-        let step = run.len.div_ceil(readers as u64);
-        let parts = (0..run.len).step_by(position(step)).map(|start| {
+        let Axis::One(run) = self.axes[axis] else {
+            return parts.push(self);
+        };
+        let stride = inner.shape()[axis + 1..].iter().product::<u64>() * size as u64;
+        if run.len * stride <= limit || shape[axis + 1..] == inner.shape()[axis + 1..] {
+            return parts.push(self);
+        }
+        let step = (limit / stride).max(1);
+        for start in (0..run.len).step_by(position(step)) {
             let part = Run {
                 source: run.source + start,
                 output: run.output + start,
                 len: step.min(run.len - start),
             };
-            self.with_run(axis, part)
-        });
-        Some(parts.collect())
+            let part = self.with_run(axis, part);
+            if stride > limit {
+                part.split_at_limit(inner, size, limit, parts);
+            } else {
+                parts.push(part);
+            }
+        }
     }
 
     pub(super) fn output_start(&self) -> Option<Vec<u64>> {
@@ -624,7 +650,10 @@ mod tests {
 
     fn runs(axis: &Axis) -> Vec<Run> {
         let mut runs = Vec::new();
-        axis.for_each_run(|run| runs.push(run));
+        let Ok(()) = axis.try_for_each_run(|run| {
+            runs.push(run);
+            Ok::<_, Infallible>(())
+        });
         runs
     }
 
@@ -647,8 +676,27 @@ mod tests {
         let gap = 2047 * 4;
         assert_eq!(part.gap_split_axis(&ordinary, 4, gap), None);
         assert_eq!(part.gap_split_axis(&ordinary, 4, gap - 1), Some(0));
-        let parts = part.partition_across_readers(&ordinary, 8).unwrap();
-        assert_eq!(parts.len(), 8);
+    }
+
+    #[test]
+    fn merged_rows_of_a_slice_respect_the_limit() {
+        let split = |axes: Vec<Axis>, inner: &[u64], limit| {
+            let mut parts = Vec::new();
+            Projection { axes }.split_at_limit(&chunk(inner), 4, limit, &mut parts);
+            let ranges = parts.iter().map(|part| part.source().to_ranges());
+            ranges.collect::<Vec<_>>()
+        };
+        let column = || vec![slice(1..6, 0), slice(2..3, 0)];
+        assert_eq!(split(column(), &[8, 16], 320), [[1..6, 2..3]]);
+        let halves = [[1..3, 2..3], [3..5, 2..3], [5..6, 2..3]];
+        assert_eq!(split(column(), &[8, 16], 191), halves);
+        assert_eq!(split(column(), &[8, 16], 0).len(), 5);
+        // Whole rows are contiguous, so nothing is merged.
+        let rows = vec![slice(1..6, 0), slice(0..16, 0)];
+        assert_eq!(split(rows, &[8, 16], 0), [[1..6, 0..16]]);
+        // Planes above the limit are cut into rows.
+        let planes = vec![slice(0..2, 0), slice(0..8, 0), slice(0..1, 0)];
+        assert_eq!(split(planes, &[2, 8, 16], 256).len(), 4);
     }
 
     #[test]
@@ -738,7 +786,5 @@ mod tests {
         assert_eq!(split(&[9..10, 8..9, 7..8]), None);
         // A missing 4-byte value costs less than its description.
         assert_eq!(sparse(&[2..3, 4..5], 1, &inner(1)), None);
-        // A narrow slice leaves gaps in every row.
-        assert_eq!(sparse(&[2..4, 80..81], 1023, &inner(1024)), None);
     }
 }

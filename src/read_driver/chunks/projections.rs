@@ -337,7 +337,7 @@ impl<'env> Destination<'env> {
     /// split where a read may not merge them: at gaps above `max_gap`, and
     /// where a range would exceed `limit`.
     pub(super) fn raw_reads(
-        self,
+        mut self,
         merge: Option<(u64, u64)>,
     ) -> Result<Vec<(std::ops::Range<u64>, RawRead<'env>)>> {
         let sparse = match (merge, self.parts.as_slice()) {
@@ -346,13 +346,27 @@ impl<'env> Destination<'env> {
                 .map(|(axis, runs)| (merge, axis, runs)),
             _ => None,
         };
-        let Some(((max_gap, limit), axis, runs)) = sparse else {
+        let Some(((max_gap, limit), axis, mut runs)) = sparse else {
+            // A slice with wide gaps is read run by run instead.
+            if let Some((max_gap, limit)) = merge
+                && !self.should_split_slice_at_gaps(max_gap)
+                && matches!(self.parts.as_slice(), [part] if part.is_slice())
+            {
+                for part in std::mem::take(&mut self.parts) {
+                    part.split_at_limit(&self.inner, self.out.size, limit, &mut self.parts);
+                }
+            }
             let windows = self.raw_read_windows();
             return windows
                 .map(|window| window.and_then(|(range, dest)| Ok((range, RawRead::new(dest)?))))
                 .collect();
         };
         let out = self.out;
+        let row_gap = self.parts[0].row_gap(axis, &self.inner, out.size);
+        if row_gap > max_gap {
+            let rows = runs.into_iter().flat_map(Run::rows);
+            runs = rows.collect();
+        }
         let dims = self.inner.shape();
         let origin = self.inner.start()[axis];
         let stride = dims[axis + 1..].iter().product::<u64>() * out.size as u64;
@@ -384,13 +398,25 @@ impl<'env> Destination<'env> {
             let mut end = first.source + first.len;
             let n = rest[1..].iter().take_while(|run| {
                 let next = end.max(run.source + run.len);
-                let merges = run.source.saturating_sub(end) * stride <= max_gap
+                let merges = run.source.saturating_sub(end) * stride + row_gap <= max_gap
                     && (next == end || (next - first.source) * stride <= limit);
                 end = next;
                 merges
             });
             let (merged, others) = rest.split_at(1 + n.count());
             rest = others;
+            if row_gap > 0 {
+                let dest = Self {
+                    out,
+                    inner: self.inner.clone(),
+                    parts: vec![self.parts[0].with_runs(axis, merged)],
+                };
+                for window in dest.raw_read_windows() {
+                    let (range, dest) = window?;
+                    reads.push((range, RawRead::new(dest)?));
+                }
+                continue;
+            }
             // Scatter a read straight into the output if one system call can.
             if contiguous && merged.len() <= MAX_SCATTERED_RUNS {
                 reads.extend(merged.iter().map(|run| {
@@ -472,14 +498,6 @@ impl<'env> Destination<'env> {
                 start += region.len();
                 Ok(())
             })
-        }
-    }
-
-    pub(super) fn partition_slice_across_readers(&mut self, readers: usize) {
-        if let [part] = self.parts.as_slice()
-            && let Some(parts) = part.partition_across_readers(&self.inner, readers)
-        {
-            self.parts = parts;
         }
     }
 
