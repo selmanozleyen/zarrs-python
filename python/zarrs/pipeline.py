@@ -184,7 +184,7 @@ class ZarrsCodecPipeline(CodecPipeline):
             if self.impl is None:
                 raise UnsupportedMetadataError()
             self._raise_error_on_unsupported_batch_dtype(batch_info)
-            chunks_desc = chunk_info_for_read(batch_info, drop_axes, out.shape)
+            chunks_desc, copies = chunk_info_for_read(batch_info, drop_axes, out.shape)
         except (
             UnsupportedMetadataError,
             DiscontiguousArrayError,
@@ -198,11 +198,14 @@ class ZarrsCodecPipeline(CodecPipeline):
             return None
         else:
             out: NDArrayLike = out.as_ndarray_like()
-            await asyncio.to_thread(
-                self.impl.retrieve_chunks_and_apply_index,
-                chunks_desc.chunk_info_with_indices,
-                out,
-            )
+            retrieve = self.impl.retrieve_chunks_and_apply_index
+
+            def read_into_output() -> None:
+                retrieve(chunks_desc.chunk_info_with_indices, out)
+                for source, target in copies:
+                    out[target] = out[source]
+
+            await asyncio.to_thread(read_into_output)
             return None
 
     async def write(
