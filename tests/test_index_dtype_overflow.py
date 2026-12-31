@@ -80,15 +80,13 @@ def test_unsigned_rows_read_the_same_as_signed(dtype: str, sharded) -> None:
 
 
 @pytest.mark.parametrize("dtype", UNSIGNED)
-def test_unsigned_descending_rows_are_refused(dtype: str, sharded) -> None:
-    """Rows 27 and 3 land in different shards, so each arrives alone and looks orderable.
-
-    What refuses them is the negative bound: zarr makes 3 chunk-relative against shard 1
-    and hands over [-13]. Signed dtypes are unaffected, which is why this is dtype-specific.
-    """
-    path, _ = sharded
-    with zarr.config.set(STRICT), pytest.raises(DiscontiguousArrayError):
-        zarr.open_array(path, mode="r")[np.array([27, 3], dtype=dtype), :]
+def test_unsigned_descending_rows(dtype: str, sharded) -> None:
+    """Newer zarr versions correctly assign descending unsigned rows to shards."""
+    path, values = sharded
+    rows = np.array([27, 3], dtype=dtype)
+    with zarr.config.set(STRICT):
+        array = zarr.open_array(path, mode="r")
+        np.testing.assert_array_equal(array[rows, :], values[rows, :])
 
 
 def test_negative_chunk_relative_index_is_refused() -> None:
@@ -97,7 +95,7 @@ def test_negative_chunk_relative_index_is_refused() -> None:
     with pytest.raises(DiscontiguousArrayError):
         list(
             split_selection_runs(
-                (np.array([-13]), slice(0, 20, 1)), (slice(0, 1), slice(0, 20))
+                (np.array([-13]), slice(0, 20, 1)), (slice(0, 1), slice(0, 20)), []
             )
         )
 
