@@ -166,6 +166,7 @@ def make_chunk_info_for_rust_with_indices(
     drop_axes: tuple[int, ...],
     shape: tuple[int, ...],
 ) -> RustChunkInfo:
+    coordinate_axis: int | None = None
     is_constant = shape == ()
     chunk_info_with_indices: list[ChunkItem] = []
     write_empty_chunks: bool = True
@@ -205,21 +206,22 @@ def make_chunk_info_for_rust_with_indices(
             )
         io_array_shape = list(shape)
         out_selection_expanded = out_selection_as_slices
-        # We need to have io_array_shape and out_selection_expanded with dimensionalities matching that of the underlying array.
-        # `drop_axes`` is only triggered via fancy outer-indexing because applying `chunk_selection_as_slices` to the chunk array would not drop a dimension that the out-array thinks should be dropped, thus that dimension needs to be indicated.
-        # However, other indexing operations can silently drop a dimension on input to match the output, like `z[1, ...]`.
-        # In other words, applying the `chunk_selection_as_slices` to a chunk array would drop a dimension, but `out_selection` already encodes this dropped dimension because zarr-python constructs the out-array missing the dimension.
-        # So if we detect that a dimension has been dropped silently like this after converting to slices, we update to handle the dropped dimension.
-        scs_iter = iter(shape_chunk_selection)
-        scs_current = next(scs_iter, None)
-        for idx_shape, shape_chunk_from_slices in enumerate(
-            shape_chunk_selection_slices
-        ):
-            # Detect if this dimension has been dropped on the io_array i.e., shape_chunk_selection has been exhausted so there is an extra 1-sized dimension at the end or has a mismatch with the "full" chunk shape `shape_chunk_selection_slices`.
-            if shape_chunk_from_slices == 1 != scs_current:
-                chunk_drop_axes += (idx_shape,)
+        # Basic indexing drops scalar axes implicitly. A one-element edge
+        # slice has the same extent as a scalar, so use the selector itself.
+        if len(shape_chunk_selection_slices) > len(shape_chunk_selection):
+            if isinstance(out_selection, slice | np.ndarray):
+                # Coordinate and mask selections have a flat output. A
+                # rectangular piece can vary along at most one source axis.
+                extents = shape_chunk_selection_slices
+                axis = next((i for i, n in enumerate(extents) if n > 1), 0)
+                if coordinate_axis is not None and coordinate_axis != axis:
+                    raise UnsupportedVIndexingError("inconsistent coordinate axes")
+                coordinate_axis = axis
+                chunk_drop_axes = tuple(i for i in range(len(extents)) if i != axis)
             else:
-                scs_current = next(scs_iter, None)
+                chunk_drop_axes += tuple(
+                    i for i, index in enumerate(chunk_selection) if is_integer(index)
+                )
         if chunk_drop_axes:
             for axis in chunk_drop_axes:
                 io_array_shape.insert(axis, 1)
