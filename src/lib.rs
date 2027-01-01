@@ -47,6 +47,7 @@ pub(crate) struct CodecPipelineImpl {
     /// Read handle, deliberately the READ-ONLY type: `set`/`erase` are not in its interface,
     /// so the only way to reach a write is `writable()`.
     pub(crate) readable_store: ReadableStorage,
+    inner_shape: Option<zarrs::array::ChunkShape>,
     /// The writable handle -- `None` when zarr-python opened the store read-only. Same object
     /// as `readable_store`; the read-only case simply never keeps a writable view of it.
     pub(crate) writable_store: Option<ReadableWritableListableStorage>,
@@ -290,6 +291,7 @@ impl CodecPipelineImpl {
 
         Ok(Self {
             readable_store,
+            inner_shape: chunk_item::compressed_inner_shape(&metadata_v3.codecs),
             codec_chain,
             codec_options,
             chunk_concurrent_minimum,
@@ -358,7 +360,17 @@ impl CodecPipelineImpl {
             // FIXME: the `decode_into` methods only support fixed length data types.
             // For variable length data types, need a codepath with non `_into` methods.
             // Collect all the subsets and copy into value on the Python side?
-            let update_chunk_subset = |item: ChunkItem| {
+            let update_chunk_subset = |items: &[ChunkItem]| {
+                let item = &items[0];
+                let destination = if items.len() == 1 {
+                    item.subset.clone()
+                } else {
+                    zarrs::array::ArraySubset::new_with_start_end_exc(
+                        item.subset.start().to_vec(),
+                        items.last().unwrap().subset.end_exc(),
+                    )
+                    .map_py_err::<PyRuntimeError>()?
+                };
                 let mut output_view = unsafe {
                     // TODO: Is the following correct?
                     //       can we guarantee that when this function is called from Python with arbitrary arguments?
@@ -371,13 +383,13 @@ impl CodecPipelineImpl {
                             .ok_or("variable length data type not supported")
                             .map_py_err::<PyTypeError>()?,
                         bytemuck::must_cast_slice(&item.array_shape),
-                        item.subset.clone(),
+                        destination,
                     )
                     .map_py_err::<PyRuntimeError>()?
                 };
                 let target = ArrayBytesDecodeIntoTarget::Fixed(&mut output_view);
                 // See zarrs::array::Array::retrieve_chunk_subset_into
-                if is_whole_chunk(&item) {
+                if is_whole_chunk(item) {
                     // See zarrs::array::Array::retrieve_chunk_into
                     if let Some(chunk_encoded) = self
                         .readable_store
@@ -403,18 +415,37 @@ impl CodecPipelineImpl {
                     let partial_decoder = partial_decoder_cache.get(key).ok_or_else(|| {
                         PyRuntimeError::new_err(format!("Partial decoder not found for key: {key}"))
                     })?;
-                    partial_decoder.partial_decode_into(&item.chunk_subset, target, &codec_options)
+                    if items.len() == 1 {
+                        partial_decoder.partial_decode_into(
+                            &item.chunk_subset,
+                            target,
+                            &codec_options,
+                        )
+                    } else {
+                        let boxes = items.iter().map(|i| &i.chunk_subset).collect_vec();
+                        partial_decoder.partial_decode_into(&boxes, target, &codec_options)
+                    }
                 }
                 .map_codec_err()
             };
 
-            iter_concurrent_limit!(
-                chunk_concurrent_limit,
-                chunk_descriptions,
-                try_for_each,
-                update_chunk_subset
-            )?;
-
+            if let Some(shape) = &self.inner_shape
+                && let Some(batches) = chunk_item::shared_decode_batches(&chunk_descriptions, shape)
+            {
+                iter_concurrent_limit!(
+                    chunk_concurrent_limit,
+                    batches,
+                    try_for_each,
+                    update_chunk_subset
+                )?;
+            } else {
+                iter_concurrent_limit!(
+                    chunk_concurrent_limit,
+                    chunk_descriptions,
+                    try_for_each,
+                    |item| update_chunk_subset(std::slice::from_ref(&item))
+                )?;
+            }
             Ok(())
         })
     }
