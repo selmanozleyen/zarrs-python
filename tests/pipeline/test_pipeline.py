@@ -159,3 +159,32 @@ def test_file_handle_cache(tmp_path: Path, cache_size: int) -> None:
         np.testing.assert_array_equal(z[...], ground_truth_arr)
         # Shard files stay open only while the cache is enabled.
         assert _open_fds() - before == cache_size
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_scalar_axis_at_chunk_boundary(tmp_path: Path, sharded: bool) -> None:
+    data = np.arange(20, dtype="i4").reshape(4, 5)
+    with zarr.config.set({"codec_pipeline.strict": True}):
+        arr = zarr.create_array(
+            store=tmp_path, data=data, chunks=(2, 4), shards=(4, 4) if sharded else None
+        )
+        np.testing.assert_array_equal(arr[0, :], data[0, :])
+        np.testing.assert_array_equal(arr.oindex[:, [0, 4]], data[:, [0, 4]])
+
+        if not sharded:
+            coords = ([0, 3], [0, 4])
+            np.testing.assert_array_equal(arr.vindex[coords], data[coords])
+            mask = np.zeros_like(data, dtype=bool)
+            mask[coords] = True
+            np.testing.assert_array_equal(arr[mask], data[mask])
+
+
+def test_reject_read_only_output(tmp_path: Path) -> None:
+    from zarr.core.buffer.cpu import NDBuffer
+
+    data = np.arange(4, dtype="i4")
+    with zarr.config.set({"codec_pipeline.strict": True}):
+        arr = zarr.create_array(store=tmp_path, data=data, chunks=(2,))
+        data.flags.writeable = False
+        with pytest.raises(ValueError, match="writable"):
+            arr.get_basic_selection(out=NDBuffer.from_numpy_array(data))
