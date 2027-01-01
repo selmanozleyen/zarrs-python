@@ -29,3 +29,7 @@ zarrs_object_store = "0.5.0" # object_store 0.12
 
 [profile.release]
 lto = true
+
+[patch.crates-io]
+zarrs = { git = "https://github.com/selmanozleyen/zarrs.git", rev = "8dc2e325300f53c27ecc0404bbd615d3b4d3f55d" }
+zarrs_storage = { git = "https://github.com/selmanozleyen/zarrs.git", rev = "8dc2e325300f53c27ecc0404bbd615d3b4d3f55d" }
