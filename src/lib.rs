@@ -30,6 +30,7 @@ use zarrs::storage::{ReadableStorage, ReadableWritableListableStorage, StorageHa
 
 mod chunk_item;
 mod concurrency;
+mod read_jobs;
 mod runtime;
 mod store;
 #[cfg(test)]
@@ -51,6 +52,7 @@ pub(crate) struct CodecPipelineImpl {
     /// as `readable_store`; the read-only case simply never keeps a writable view of it.
     pub(crate) writable_store: Option<ReadableWritableListableStorage>,
     pub(crate) codec_chain: Arc<CodecChain>,
+    inner_shape: Option<zarrs::array::ChunkShape>,
     pub(crate) codec_options: CodecOptions,
     pub(crate) chunk_concurrent_minimum: usize,
     pub(crate) chunk_concurrent_maximum: usize,
@@ -290,6 +292,7 @@ impl CodecPipelineImpl {
 
         Ok(Self {
             readable_store,
+            inner_shape: read_jobs::innermost_shape(&metadata_v3.codecs),
             codec_chain,
             codec_options,
             chunk_concurrent_minimum,
@@ -310,10 +313,16 @@ impl CodecPipelineImpl {
         // Get input array
         let output = Self::nparray_to_unsafe_cell_slice(value)?;
 
-        // Adjust the concurrency based on the codec chain and the first chunk description
-        let Some((chunk_concurrent_limit, codec_options)) =
+        let grid = read_jobs::read_grid(&chunk_descriptions, self.inner_shape.as_ref());
+        let (chunk_concurrent_limit, codec_options) = if grid.is_some() {
+            // Parallelise jobs, never the pieces within a job.
+            let limit = self.num_threads.min(self.chunk_concurrent_maximum).max(1);
+            (limit, self.codec_options.with_concurrent_target(1))
+        } else if let Some(limits) =
             chunk_descriptions.get_chunk_concurrent_limit_and_codec_options(self)?
-        else {
+        {
+            limits
+        } else {
             return Ok(());
         };
 
@@ -408,13 +417,22 @@ impl CodecPipelineImpl {
                 .map_codec_err()
             };
 
-            iter_concurrent_limit!(
-                chunk_concurrent_limit,
-                chunk_descriptions,
-                try_for_each,
-                update_chunk_subset
-            )?;
-
+            if let Some(grid) = grid {
+                let jobs = read_jobs::group_by_chunk(&grid, chunk_descriptions)?;
+                iter_concurrent_limit!(
+                    chunk_concurrent_limit,
+                    jobs,
+                    try_for_each,
+                    |job: Vec<ChunkItem>| { job.into_iter().try_for_each(&update_chunk_subset) }
+                )?;
+            } else {
+                iter_concurrent_limit!(
+                    chunk_concurrent_limit,
+                    chunk_descriptions,
+                    try_for_each,
+                    update_chunk_subset
+                )?;
+            }
             Ok(())
         })
     }
