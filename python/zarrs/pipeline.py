@@ -190,6 +190,9 @@ class ZarrsCodecPipeline(CodecPipeline):
             if self.impl is None:
                 raise UnsupportedMetadataError()
             _raise_error_on_non_host_buffer(out)
+            # Validation, translation and fallback must see the same projections.
+            if type(batch_info) not in (list, tuple):
+                batch_info = tuple(batch_info)
             self._raise_error_on_unsupported_batch_dtype(batch_info)
             chunks_desc = make_chunk_info_for_rust_with_indices(
                 batch_info, drop_axes, out.shape
