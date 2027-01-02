@@ -28,3 +28,56 @@ fn test_nparray_to_unsafe_cell_slice_empty() -> PyResult<()> {
         Ok(())
     })
 }
+
+#[test]
+fn shared_decodes_require_one_inner_chunk_and_adjacent_output() {
+    use crate::chunk_item::{
+        ChunkItem, can_share_decode, compressed_inner_shape, shared_decode_batches,
+    };
+    use std::num::NonZeroU64;
+    use zarrs::array::ArraySubset;
+
+    let shape_for = |name| {
+        let metadata = serde_json::from_value(serde_json::json!({
+            "name": "sharding_indexed",
+            "configuration": {
+                "chunk_shape": [8, 8],
+                "codecs": [{"name": "bytes"}, {"name": name}],
+                "index_codecs": [{"name": "bytes"}],
+                "index_location": "end"
+            }
+        }))
+        .unwrap();
+        compressed_inner_shape(&[metadata])
+    };
+    let inner = shape_for("zstd").unwrap();
+    assert_eq!(shape_for("gzip").as_ref(), Some(&inner));
+    assert!(shape_for("crc32c").is_none());
+    let item = |row, slot| ChunkItem {
+        key: zarrs::storage::StoreKey::new("c/0/0").unwrap(),
+        chunk_subset: ArraySubset::new_with_ranges(&[row..row + 2, 1..5]),
+        subset: ArraySubset::new_with_ranges(&[slot..slot + 2, 1..5]),
+        shape: vec![NonZeroU64::new(16).unwrap(); 2],
+        array_shape: vec![NonZeroU64::new(10).unwrap(); 2],
+        num_elements: 256,
+    };
+    let items = [item(3, 0), item(0, 2), item(7, 4), item(8, 6), item(10, 8)];
+    let sizes = shared_decode_batches(&items, &inner)
+        .unwrap()
+        .into_iter()
+        .map(<[_]>::len)
+        .collect::<Vec<_>>();
+    assert_eq!(sizes, [2, 1, 2]);
+    let mut other = item(0, 2);
+    other.key = zarrs::storage::StoreKey::new("c/1/0").unwrap();
+    assert!(shared_decode_batches(&[item(3, 0), other], &inner).is_none());
+    let a = item(3, 0);
+    assert!(can_share_decode(&a, &item(3, 2), &inner));
+    assert!(!can_share_decode(&a, &item(7, 2), &inner));
+    assert!(!can_share_decode(&a, &item(8, 2), &inner));
+    assert!(!can_share_decode(&a, &item(0, 3), &inner));
+    assert!(!can_share_decode(&a, &item(0, 1), &inner));
+    let mut reshaped = item(0, 2);
+    reshaped.chunk_subset = ArraySubset::new_with_ranges(&[0..4, 1..3]);
+    assert!(!can_share_decode(&a, &reshaped, &inner));
+}
