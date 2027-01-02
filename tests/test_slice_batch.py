@@ -10,7 +10,8 @@ from zarr.core.buffer.cpu import NDBuffer
 
 @pytest.mark.parametrize("codec", [ZstdCodec(), GzipCodec()])
 @pytest.mark.parametrize("starts", [(3, 0, 3, 8), (1, 7, 9, 2), (3, 0, 7, 9, 10)])
-async def test_partial_shard_slices_keep_output_order(tmp_path, starts, codec):
+@pytest.mark.parametrize("workers", [None, 1])
+async def test_partial_shard_slices_keep_output_order(tmp_path, starts, codec, workers):
     values = np.arange(16 * 8, dtype="i4").reshape(16, 8)
     array = zarr.create_array(
         tmp_path,
@@ -21,7 +22,11 @@ async def test_partial_shard_slices_keep_output_order(tmp_path, starts, codec):
         compressors=[codec],
     )
     array[:] = values
-    with zarr.config.set({"codec_pipeline.strict": True}):
+    with zarr.config.set({
+        "codec_pipeline.strict": True,
+        "codec_pipeline.read_workers": workers,
+        "codec_pipeline.decode_workers": workers,
+    }):
         a = await open_array(store=tmp_path, mode="r")
         spec = ArraySpec(
             shape=values.shape,

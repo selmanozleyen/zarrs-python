@@ -70,6 +70,8 @@ def get_codec_pipeline_impl(
                 "codec_pipeline.chunk_concurrent_maximum", None
             ),
             num_threads=config.get("threading.max_workers", None),
+            read_workers=config.get("codec_pipeline.read_workers", None),
+            decode_workers=config.get("codec_pipeline.decode_workers", None),
             direct_io=config.get("codec_pipeline.direct_io", False),
             file_handle_cache_size=config.get(
                 "codec_pipeline.file_handle_cache_size", 0

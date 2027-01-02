@@ -81,3 +81,36 @@ fn shared_decodes_require_one_inner_chunk_and_adjacent_output() {
     reshaped.chunk_subset = ArraySubset::new_with_ranges(&[0..4, 1..3]);
     assert!(!can_share_decode(&a, &reshaped, &inner));
 }
+
+#[test]
+fn one_decoder_can_overlap_the_next_fetch() -> PyResult<()> {
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    let readers = crate::concurrency::reader_pool(1).unwrap();
+    let (send, recv) = mpsc::channel();
+    let recv = Mutex::new(recv);
+    crate::concurrency::read_ahead(
+        &readers,
+        &[0, 1],
+        1,
+        |&i| {
+            assert!(readers.current_thread_index().is_some());
+            if i == 1 {
+                send.send(()).unwrap();
+            }
+            Ok(i)
+        },
+        |&i, bytes| {
+            assert_eq!(i, bytes);
+            if i == 0 {
+                assert!(readers.current_thread_index().is_none());
+                recv.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            Ok(())
+        },
+    )
+}
