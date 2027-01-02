@@ -29,6 +29,8 @@ class CodecPipelineImpl:
         chunk_concurrent_minimum: builtins.int | None = None,
         chunk_concurrent_maximum: builtins.int | None = None,
         num_threads: builtins.int | None = None,
+        read_workers: builtins.int | None = None,
+        decode_workers: builtins.int | None = None,
         direct_io: builtins.bool = False,
         file_handle_cache_size: builtins.int = 0,
     ) -> CodecPipelineImpl: ...

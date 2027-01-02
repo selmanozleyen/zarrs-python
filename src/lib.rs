@@ -47,6 +47,8 @@ pub(crate) struct CodecPipelineImpl {
     /// Read handle, deliberately the READ-ONLY type: `set`/`erase` are not in its interface,
     /// so the only way to reach a write is `writable()`.
     pub(crate) readable_store: ReadableStorage,
+    readers: Option<Arc<rayon::ThreadPool>>,
+    decode_workers: Option<usize>,
     inner_shape: Option<zarrs::array::ChunkShape>,
     /// The writable handle -- `None` when zarr-python opened the store read-only. Same object
     /// as `readable_store`; the read-only case simply never keeps a writable view of it.
@@ -235,6 +237,8 @@ impl CodecPipelineImpl {
         chunk_concurrent_minimum=None,
         chunk_concurrent_maximum=None,
         num_threads=None,
+        read_workers=None,
+        decode_workers=None,
         direct_io=false,
         file_handle_cache_size=0,
     ))]
@@ -246,9 +250,17 @@ impl CodecPipelineImpl {
         chunk_concurrent_minimum: Option<usize>,
         chunk_concurrent_maximum: Option<usize>,
         num_threads: Option<usize>,
+        read_workers: Option<usize>,
+        decode_workers: Option<usize>,
         direct_io: bool,
         file_handle_cache_size: usize,
     ) -> PyResult<Self> {
+        if read_workers == Some(0) {
+            return Err(PyValueError::new_err("read_workers must be positive"));
+        }
+        if decode_workers == Some(0) {
+            return Err(PyValueError::new_err("decode_workers must be positive"));
+        }
         store_config.direct_io(direct_io);
         store_config.file_handle_cache_size(file_handle_cache_size);
         let metadata = serde_json::from_str(array_metadata).map_py_err::<PyTypeError>()?;
@@ -289,7 +301,18 @@ impl CodecPipelineImpl {
             })
             .map_py_err::<PyTypeError>()?;
 
+        // HTTP and object stores run on the async runtime.
+        let readers = if matches!(store_config.kind, store::StoreKind::Filesystem(_)) {
+            read_workers
+                .map(concurrency::reader_pool)
+                .transpose()
+                .map_py_err::<PyRuntimeError>()?
+        } else {
+            None
+        };
         Ok(Self {
+            readers,
+            decode_workers,
             readable_store,
             inner_shape: chunk_item::compressed_inner_shape(&metadata_v3.codecs),
             codec_chain,
@@ -309,6 +332,11 @@ impl CodecPipelineImpl {
         chunk_descriptions: Vec<chunk_item::ChunkItem>, // FIXME: Ref / iterable?
         value: &Bound<'_, PyUntypedArray>,
     ) -> PyResult<()> {
+        enum ReadSource {
+            Storage,
+            Fetched(zarrs::storage::MaybeBytes),
+        }
+
         // Get input array
         let output = Self::nparray_to_unsafe_cell_slice(value)?;
 
@@ -318,6 +346,15 @@ impl CodecPipelineImpl {
         else {
             return Ok(());
         };
+
+        let chunk_concurrent_limit = self.decode_workers.map_or(chunk_concurrent_limit, |limit| {
+            let budget = limit.min(self.num_threads.max(1));
+            if chunk_concurrent_limit == 0 {
+                budget
+            } else {
+                budget.min(chunk_concurrent_limit)
+            }
+        });
 
         py.detach(move || {
             // Assemble partial decoders ahead of time and in parallel.
@@ -357,10 +394,15 @@ impl CodecPipelineImpl {
                 partial_decoder_cache.extend(key_decoder_pairs);
             }
 
+            let fetch = |item: &ChunkItem| {
+                self.readable_store
+                    .get(&item.key)
+                    .map_py_err::<PyRuntimeError>()
+            };
             // FIXME: the `decode_into` methods only support fixed length data types.
             // For variable length data types, need a codepath with non `_into` methods.
             // Collect all the subsets and copy into value on the Python side?
-            let update_chunk_subset = |items: &[ChunkItem]| {
+            let update_chunk_subset = |items: &[ChunkItem], source: ReadSource| {
                 let item = &items[0];
                 let destination = if items.len() == 1 {
                     item.subset.clone()
@@ -391,11 +433,11 @@ impl CodecPipelineImpl {
                 // See zarrs::array::Array::retrieve_chunk_subset_into
                 if is_whole_chunk(item) {
                     // See zarrs::array::Array::retrieve_chunk_into
-                    if let Some(chunk_encoded) = self
-                        .readable_store
-                        .get(&item.key)
-                        .map_py_err::<PyRuntimeError>()?
-                    {
+                    let encoded = match source {
+                        ReadSource::Fetched(bytes) => bytes,
+                        ReadSource::Storage => fetch(item)?,
+                    };
+                    if let Some(chunk_encoded) = encoded {
                         // Decode the encoded data into the output buffer
                         let chunk_encoded: Vec<u8> = chunk_encoded.into();
                         self.codec_chain.decode_into(
@@ -429,6 +471,24 @@ impl CodecPipelineImpl {
                 .map_codec_err()
             };
 
+            // Partial decoders own their range requests. Only complete objects
+            // allow the reader to fetch ahead of the decoder.
+            if let Some(readers) = &self.readers
+                && partial_decoder_cache.is_empty()
+                && chunk_descriptions.len() > 1
+            {
+                return concurrency::read_ahead(
+                    readers,
+                    &chunk_descriptions,
+                    chunk_concurrent_limit,
+                    fetch,
+                    |item, bytes| {
+                        update_chunk_subset(std::slice::from_ref(item), ReadSource::Fetched(bytes))
+                    },
+                );
+            }
+            let update_chunk_subset =
+                |items: &[ChunkItem]| update_chunk_subset(items, ReadSource::Storage);
             if let Some(shape) = &self.inner_shape
                 && let Some(batches) = chunk_item::shared_decode_batches(&chunk_descriptions, shape)
             {

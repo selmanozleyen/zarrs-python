@@ -36,12 +36,14 @@ A `NotImplementedError` will be raised if a store is not supported.
 `ZarrsCodecPipeline` options are exposed through `zarr.config`.
 
 Standard `zarr.config` options control some functionality (see the defaults in the [config.py](https://github.com/zarr-developers/zarr-python/blob/main/src/zarr/core/config.py) of `zarr-python`):
-- `threading.max_workers`: the maximum number of threads used internally by the `ZarrsCodecPipeline` on the Rust side.
+- `threading.max_workers`: the compute thread budget used by the Rust pipeline. Optional filesystem readers are separate.
   - Defaults to the number of threads in the global `rayon` thread pool if set to `None`, which is [typically the number of logical CPUs](https://docs.rs/rayon/latest/rayon/struct.ThreadPoolBuilder.html#method.num_threads).
 - `array.write_empty_chunks`: whether or not to store empty chunks.
   - Defaults to false if `None`. Note that checking for emptiness has some overhead, see [here](https://docs.rs/zarrs/latest/zarrs/config/struct.Config.html#store-empty-chunks) for more info.
 
 The `ZarrsCodecPipeline` specific options are:
+- `codec_pipeline.read_workers`: number of dedicated filesystem readers for batches of two or more complete storage objects. Defaults to `None` to use the existing execution path. Pipelines with the same positive count share a pool. HTTP and object stores use their existing async runtime.
+- `codec_pipeline.decode_workers`: maximum concurrent decode tasks per read batch, including any decode run by the final reader. Defaults to `None` for the existing chunk concurrency. A positive value can lower that limit even when `read_workers` is unset.
 - `codec_pipeline.chunk_concurrent_maximum`: the maximum number of chunks stored/retrieved concurrently.
   - Defaults to the number of logical CPUs if `None`. It is constrained by `threading.max_workers` as well.
 - `codec_pipeline.chunk_concurrent_minimum`: the minimum number of chunks retrieved/stored concurrently when balancing chunk/codec concurrency.
@@ -67,6 +69,8 @@ zarr.config.set({
         "validate_checksums": True,
         "chunk_concurrent_maximum": None,
         "chunk_concurrent_minimum": 4,
+        "read_workers": None,
+        "decode_workers": None,
         "file_handle_cache_size": 0,
         "direct_io": False,
         "strict": False,
@@ -74,9 +78,13 @@ zarr.config.set({
 })
 ```
 
-If the `ZarrsCodecPipeline` is pickled, and then un-pickled, and during that time one of `chunk_concurrent_minimum`, `chunk_concurrent_maximum`, or `num_threads` has changed, the newly un-pickled version will pick up the new value.  However, once a `ZarrsCodecPipeline` object has been instantiated, these values are then fixed.  This may change in the future as guidance from the `zarr` community becomes clear.
+If the `ZarrsCodecPipeline` is pickled, and then un-pickled, and during that time one of `chunk_concurrent_minimum`, `chunk_concurrent_maximum`, `read_workers`, `decode_workers`, or `num_threads` has changed, the newly un-pickled version will pick up the new value.  However, once a `ZarrsCodecPipeline` object has been instantiated, these values are then fixed.  This may change in the future as guidance from the `zarr` community becomes clear.
 
 ## Concurrency
+
+For example, set `codec_pipeline.read_workers` to 8 and `codec_pipeline.decode_workers` to 4 before opening an array to overlap local reads with up to four concurrent decode tasks. Reader threads are additional to the compute budget. The decode limit applies to outer tasks, and a codec can still parallelize work within a task. Both settings apply to reads only.
+
+Batches of complete objects can fetch ahead. Each reader holds at most one waiting object in addition to the objects being decoded. The last reader can decode inline if a slot is immediately available. Mixed and partial batches stay on the existing path because partial decoders issue their own range requests. The decode task limit still applies to these batches. Small or cached reads can cost more to dispatch than they save.
 
 Concurrency can be classified into two types:
 - chunk (outer) concurrency: the number of chunks retrieved/stored concurrently.
